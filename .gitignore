@@ -1,2 +1,4 @@
 instructions.md
 .claude/worktrees/
+.env*
+!.env.example
