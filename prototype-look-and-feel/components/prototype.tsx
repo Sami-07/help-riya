@@ -11,16 +11,20 @@ import { Paper } from "./looks/paper";
 import { Signal } from "./looks/signal";
 import { VariantB } from "./variant-b";
 
+// The bar switches between the first two. The three looks that changed too much are kept, reachable by address only.
 const VARIANTS = [
-  { key: "stock", name: "Stock, as it was" },
-  { key: "paper", name: "Paper" },
-  { key: "instrument", name: "Instrument" },
-  { key: "signal", name: "Signal" },
+  { key: "stock", name: "Before" },
+  { key: "refined", name: "After, tidied" },
+];
+const DROPPED = [
+  { key: "paper", name: "Paper (dropped)" },
+  { key: "instrument", name: "Instrument (dropped)" },
+  { key: "signal", name: "Signal (dropped)" },
 ];
 
 export function Prototype() {
   const nav = useNav();
-  const variant = VARIANTS.find((v) => v.key === nav.get("look")) ?? VARIANTS[1];
+  const variant = [...VARIANTS, ...DROPPED].find((v) => v.key === nav.get("look")) ?? VARIANTS[1];
   const scenario: ScenarioKey = SCENARIOS.find((s) => s.key === nav.get("scenario"))?.key ?? "recovered";
   const night = useMemo(() => buildNight(scenario), [scenario]);
   return (
@@ -37,11 +41,11 @@ function Bar({ variant, scenario }: { variant: string; scenario: ScenarioKey }) 
   const nav = useNav();
   const { night, act } = useNight();
   const index = VARIANTS.findIndex((v) => v.key === variant);
-  const current = VARIANTS[index];
+  const current = VARIANTS[index] ?? DROPPED.find((v) => v.key === variant);
   const failing = night.outages.find((o) => o.end === undefined);
 
   const to = (step: number) => {
-    const next = VARIANTS[(index + step + VARIANTS.length) % VARIANTS.length];
+    const next = VARIANTS[(Math.max(index, 0) + step + VARIANTS.length) % VARIANTS.length];
     nav.go({ look: next?.key ?? "stock", scenario }, "base");
   };
 

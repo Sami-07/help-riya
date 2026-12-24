@@ -9,7 +9,7 @@ import { hms } from "@/lib/time";
 import { useNight } from "./store";
 
 const STATE: Record<DeliveryState, { word: string; dot: string; text: string }> = {
-  delivered: { word: "Delivered", dot: "bg-good-dot", text: "text-foreground" },
+  delivered: { word: "Delivered", dot: "bg-good-dot", text: "text-foreground refined:text-muted-foreground" },
   retrying: { word: "Sending again", dot: "bg-warn animate-pulse", text: "text-warn" },
   held: { word: "Waiting", dot: "bg-warn", text: "text-warn" },
   stuck: { word: "Stuck", dot: "bg-trouble", text: "text-trouble font-medium" },

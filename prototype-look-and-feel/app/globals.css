@@ -3,6 +3,7 @@
 @import "shadcn/tailwind.css";
 
 @custom-variant dark (&:is(.dark *));
+@custom-variant refined (html:has([data-look="refined"]) &);
 
 @theme inline {
   --color-background: var(--background);
@@ -130,6 +131,36 @@
 }
 
 /* PROTOTYPE looks. The page's wrapper carries data-look, and :has() lifts the tokens to <html> so panels and dialogs, which render outside the wrapper, get them too. */
+
+/* "refined" is the layout as it was, tidied: a chosen font, greys with a little blue in them, and colour only where something is wrong. */
+html:has([data-look="refined"]) {
+  --look-sans: var(--font-schibsted);
+  --look-display: var(--font-schibsted);
+  --look-mono: var(--font-jetbrains-mono);
+  --background: oklch(0.155 0.004 260);
+  --foreground: oklch(0.975 0.002 260);
+  --card: oklch(0.205 0.005 260);
+  --card-foreground: var(--foreground);
+  --popover: oklch(0.2 0.005 260);
+  --popover-foreground: var(--foreground);
+  --primary: oklch(0.94 0.003 260);
+  --primary-foreground: oklch(0.19 0.005 260);
+  --secondary: oklch(0.265 0.006 260);
+  --secondary-foreground: var(--foreground);
+  --muted: oklch(0.265 0.006 260);
+  --muted-foreground: oklch(0.715 0.01 260);
+  --accent: oklch(0.265 0.006 260);
+  --accent-foreground: var(--foreground);
+  --border: oklch(0.9 0.02 260 / 11%);
+  --input: oklch(0.9 0.02 260 / 17%);
+  --ring: oklch(0.6 0.01 260);
+  --radius: 0.5rem;
+  --trouble: oklch(0.71 0.185 25);
+  --warn: oklch(0.83 0.155 80);
+  --good: var(--muted-foreground);
+  --good-dot: transparent;
+  --track: oklch(0.9 0.02 260 / 13%);
+}
 
 html:has([data-look="paper"]) {
   --look-sans: var(--font-instrument-sans);

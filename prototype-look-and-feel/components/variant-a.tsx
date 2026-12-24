@@ -64,12 +64,20 @@ export function VariantA() {
   );
 }
 
-const TONE = { needs: "border-red-500 text-red-400", now: "border-amber-500 text-amber-400", handled: "border-emerald-500 text-emerald-400", quiet: "border-border text-muted-foreground" };
+const TONE = { needs: "border-trouble text-trouble", now: "border-warn text-warn", handled: "border-good-dot text-good", quiet: "border-border text-muted-foreground" };
 
 function Block({ tone, kicker, children }: { tone: keyof typeof TONE; kicker: string; children: ReactNode }) {
   return (
-    <section className={cn("border-l-2 pl-5", TONE[tone].split(" ")[0])}>
-      <div className={cn("mb-2 text-xs font-semibold tracking-wider uppercase", TONE[tone].split(" ")[1])}>{kicker}</div>
+    <section
+      className={cn(
+        "border-l-2 pl-5 refined:border-l-0",
+        TONE[tone].split(" ")[0],
+        tone === "needs" || tone === "now" ? "refined:-mx-3 refined:rounded-xl refined:p-3 refined:sm:-mx-5 refined:sm:p-5" : "refined:border-t refined:border-border refined:pt-8 refined:pl-0",
+        tone === "needs" && "refined:bg-trouble/8",
+        tone === "now" && "refined:bg-warn/8",
+      )}
+    >
+      <div className={cn("mb-2 text-xs font-semibold tracking-wider uppercase refined:text-sm refined:font-medium refined:tracking-normal refined:normal-case", TONE[tone].split(" ")[1])}>{kicker}</div>
       <div className="space-y-2 text-[15px] leading-7 text-foreground">{children}</div>
     </section>
   );
@@ -233,7 +241,7 @@ function Home() {
                 <li key={app.id}>
                   <Link href={nav.href({ view: "app", id: app.id })} className="grid gap-x-4 py-2 hover:bg-muted/50 sm:grid-cols-[14rem_1fr]">
                     <span className="font-medium">{app.name}</span>
-                    <span className={status.tone === "ok" ? "text-muted-foreground" : status.tone === "failing" ? "text-amber-400" : "text-red-400"}>{status.text}</span>
+                    <span className={status.tone === "ok" ? "text-muted-foreground" : status.tone === "failing" ? "text-warn" : "text-trouble"}>{status.text}</span>
                   </Link>
                 </li>
               );
@@ -293,11 +301,11 @@ function Handled({ app, outages, links }: { app: App; outages: Outage[]; links: 
       <ul className="text-sm">
         {outages.map((outage) => (
           <li key={outage.id}>
-            <Link href={links.outage(outage.id)} className="grid grid-cols-[9.5rem_6rem_1fr] gap-x-3 py-1 hover:bg-muted/50">
+            <Link href={links.outage(outage.id)} className="grid grid-cols-[1fr_auto] gap-x-3 py-1 hover:bg-muted/50 sm:grid-cols-[12.5rem_6rem_1fr]">
               <span className="font-mono text-xs leading-6">
                 {when(outage.start, night.now)} to {hm(outage.end ?? night.now)}
               </span>
-              <span className="text-muted-foreground">{span((outage.end ?? night.now) - outage.start)}</span>
+              <span className="hidden text-muted-foreground sm:block">{span((outage.end ?? night.now) - outage.start)}</span>
               <span className="underline underline-offset-2">{outageStats(night, outage).waited} events waited</span>
             </Link>
           </li>
@@ -311,7 +319,7 @@ function Answer({ label, value, tone }: { label: string; value: string; tone?: "
   return (
     <div className="border-t pt-3">
       <div className="text-xs tracking-wide text-muted-foreground uppercase">{label}</div>
-      <div className={cn("mt-1 text-2xl font-semibold tracking-tight", tone === "bad" && "text-red-400", tone === "wait" && "text-amber-400")}>{value}</div>
+      <div className={cn("mt-1 text-2xl font-semibold tracking-tight", tone === "bad" && "text-trouble", tone === "wait" && "text-warn")}>{value}</div>
     </div>
   );
 }
@@ -558,7 +566,7 @@ function AppPage() {
       <h1 className="text-3xl font-semibold tracking-tight">{app.name}</h1>
       <p className="mt-1 font-mono text-xs break-all text-muted-foreground">{app.url}</p>
 
-      <p className={cn("mt-6 text-xl leading-snug font-semibold", status.tone === "failing" && "text-amber-400", status.tone === "paused" && "text-red-400")}>
+      <p className={cn("mt-6 text-xl leading-snug font-semibold", status.tone === "failing" && "text-warn", status.tone === "paused" && "text-trouble")}>
         {open && status.tone === "failing" ? emailLine(night, open) : `${status.text}.`}
       </p>
       <p className="mt-2 text-[15px] leading-7">
@@ -597,7 +605,7 @@ function AppPage() {
               <span className="font-medium">
                 {sender} → {app.name}
               </span>
-              <span className={app.pausedByYouAt !== undefined ? "text-red-400" : pausedByUs ? "text-amber-400" : "text-muted-foreground"}>
+              <span className={app.pausedByYouAt !== undefined ? "text-trouble" : pausedByUs ? "text-warn" : "text-muted-foreground"}>
                 {app.pausedByYouAt !== undefined ? "Paused by you. No tests are sent." : pausedByUs ? "Paused by us. One waiting event is sent as a test every minute." : "Sending"}
               </span>
               <span className="text-muted-foreground">{mine.filter((e) => e.sender === sender).length} events in 24 hours</span>

@@ -4,7 +4,7 @@ Throwaway code. It is never merged and nothing in it is production code.
 
 It answers one question: [What is the look and feel?](https://github.com/Sami-07/help-riya/issues/17)
 
-It starts from the layout chosen in [What does Riya see the morning after an outage?](https://github.com/Sami-07/help-riya/issues/16) (layout D of the branch `prototype/morning-after`) and draws it in three different looks.
+It starts from the layout chosen in [What does Riya see the morning after an outage?](https://github.com/Sami-07/help-riya/issues/16) (layout D of the branch `prototype/morning-after`) and tidies it.
 
 ## Run it
 
@@ -17,14 +17,12 @@ Then open http://localhost:3220. The yellow bar at the bottom switches between t
 
 ## The looks
 
-- `?look=stock`: the layout as it was, with the stock font, greys and buttons of a new Next.js and shadcn project. Kept for comparison.
-- `?look=paper`: a calm note from a colleague. A serif for the sentences (Newsreader), Instrument Sans for the rest, warm dark background, and one colour, ochre, only where something is wrong. Code in `components/looks/paper.tsx`.
-- `?look=instrument`: a measuring instrument. IBM Plex Sans and JetBrains Mono, blue-black, square and ruled, one orange. It adds a strip of the last 24 hours under the headline, one lane per app. Code in `components/looks/instrument.tsx`.
-- `?look=signal`: the top of the page is a band that takes the colour of the state: dark when nothing needs you, yellow while an app fails, red when you are needed. Bricolage Grotesque and Schibsted Grotesk, round shapes. Code in `components/looks/signal.tsx`.
+The yellow bar switches between two:
 
-The colours and fonts of each look are in `app/globals.css`, as the shadcn theme variables. `components/looks/shared.tsx` holds the numbers and sentences the three looks share.
+- `?look=stock` ("Before"): the layout as it was, with the stock font, greys and buttons of a new Next.js and shadcn project.
+- `?look=refined` ("After, tidied"): the same layout with small fixes only. Schibsted Grotesk and JetBrains Mono in place of Geist, greys with a little blue in them, no green anywhere, no coloured line or capital-letter label on a block, a faint red or amber background behind a block that needs you or is happening now, one sentence in place of the four number boxes in the side panel, and plain grey failure labels once a failure is over. The changes are `refined:` classes in `components/variant-a.tsx` and `components/variant-b.tsx`, and the colours are in `app/globals.css`.
 
-Each look redraws Home and the side panel of one failure. The Events page, one event's panel and the app page are the old ones, recoloured by the theme only.
+Three looks that changed the screen too much were tried first and dropped on 2026-12-24. They are still reachable by address: `?look=paper`, `?look=instrument`, `?look=signal`. Their code is in `components/looks/`.
 
 ## What is made up
 

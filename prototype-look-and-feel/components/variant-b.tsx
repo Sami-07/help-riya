@@ -19,7 +19,7 @@ import { useNav, useNight } from "./store";
 import { Briefing } from "./variant-a";
 
 const DAY = 86_400_000;
-const TONE_DOT = { ok: "bg-emerald-500", failing: "bg-amber-500", paused: "bg-red-500" };
+const TONE_DOT = { ok: "bg-good-dot", failing: "bg-warn", paused: "bg-trouble" };
 
 export function VariantB({ briefing = false }: { briefing?: boolean }) {
   const { night } = useNight();
@@ -46,14 +46,14 @@ export function VariantB({ briefing = false }: { briefing?: boolean }) {
           <span className="px-2 py-1.5 opacity-40" title="Not in this round of the prototype">
             Messages
           </span>
-          {night.apps.length > 0 && <div className="mt-4 hidden px-2 text-xs tracking-wide text-muted-foreground uppercase md:block">Apps</div>}
+          {night.apps.length > 0 && <div className="mt-4 hidden px-2 text-xs tracking-wide text-muted-foreground uppercase refined:tracking-normal refined:normal-case md:block">Apps</div>}
           {night.apps.map((app) => (
             <Link key={app.id} href={nav.href({ view: "app", id: app.id })} className={cn(item(view === "app" && nav.get("id") === app.id), "flex items-center gap-2")}>
-              <span className={cn("size-2 shrink-0 rounded-full", TONE_DOT[appStatus(night, app).tone])} />
+              <span className={cn("size-2 shrink-0 rounded-full", TONE_DOT[appStatus(night, app).tone], appStatus(night, app).tone === "ok" && "refined:hidden")} />
               <span className="truncate">{app.name}</span>
             </Link>
           ))}
-          {night.apps.length > 0 && <div className="mt-4 hidden px-2 text-xs tracking-wide text-muted-foreground uppercase md:block">Senders</div>}
+          {night.apps.length > 0 && <div className="mt-4 hidden px-2 text-xs tracking-wide text-muted-foreground uppercase refined:tracking-normal refined:normal-case md:block">Senders</div>}
           {night.apps.length > 0 &&
             SENDERS.map((sender) => {
               const last = lastEventFrom(night, sender);
@@ -72,7 +72,7 @@ export function VariantB({ briefing = false }: { briefing?: boolean }) {
         ) : (
           <>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-2 text-sm">
-              <span className={cn("size-2.5 rounded-full", o.needs > 0 ? "bg-red-500" : o.failing.length > 0 ? "bg-amber-500" : "bg-emerald-500", hide && "hidden")} />
+              <span className={cn("size-2.5 rounded-full", o.needs > 0 ? "bg-trouble" : o.failing.length > 0 ? "bg-warn" : "bg-good-dot", hide && "hidden")} />
               <span className={cn("font-medium", hide && "hidden")}>
                 {o.needs > 0
                   ? [stuck > 0 ? `${stuck} stuck event${stuck === 1 ? "" : "s"}` : "", ...o.paused.map((p) => `${p.app.name} paused by you`)].filter(Boolean).join(", ")
@@ -104,7 +104,7 @@ export function VariantB({ briefing = false }: { briefing?: boolean }) {
 
 function Cell({ children, tone, className }: { children: ReactNode; tone?: "wait" | "bad" | "dim"; className?: string }) {
   return (
-    <div className={cn("hidden text-right tabular-nums md:block", tone === "wait" && "font-medium text-amber-400", tone === "bad" && "font-semibold text-red-400", tone === "dim" && "text-muted-foreground", className)}>
+    <div className={cn("hidden text-right tabular-nums md:block", tone === "wait" && "font-medium text-warn", tone === "bad" && "font-semibold text-trouble", tone === "dim" && "text-muted-foreground", className)}>
       {children}
     </div>
   );
@@ -136,8 +136,8 @@ function Board({ briefing }: { briefing: boolean }) {
         </div>
       )}
       {!briefing && o.needs > 0 && (
-        <div className="rounded-lg border border-red-500/30 bg-red-500/10 text-sm">
-          <div className="border-b border-red-500/30 px-3 py-1.5 text-xs font-semibold tracking-wide text-red-400 uppercase">Needs you</div>
+        <div className="rounded-lg border border-trouble/30 bg-trouble/10 text-sm">
+          <div className="border-b border-trouble/30 px-3 py-1.5 text-xs font-semibold tracking-wide text-trouble uppercase">Needs you</div>
           {o.stuckByApp.map(({ app, events }) => (
             <div key={app.id} className="flex flex-wrap items-center gap-x-4 gap-y-2 px-3 py-2">
               <span className="font-medium">
@@ -172,14 +172,14 @@ function Board({ briefing }: { briefing: boolean }) {
         <h2 className="text-base font-semibold">Your apps, last 24 hours</h2>
         <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-3 w-5 rounded-sm bg-emerald-500/20" /> delivering
+            <span className="h-3 w-5 rounded-sm bg-track" /> delivering
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-3 w-2 bg-amber-500" /> every delivery failed
+            <span className="h-3 w-2 bg-warn" /> every delivery failed
           </span>
           {night.apps.some((a) => a.pausedByYouAt !== undefined) && (
             <span className="inline-flex items-center gap-1.5">
-              <span className="h-3 w-5 bg-[repeating-linear-gradient(135deg,#f87171_0_3px,transparent_3px_7px)]" /> paused by you
+              <span className="h-3 w-5 bg-[repeating-linear-gradient(135deg,var(--trouble)_0_3px,transparent_3px_7px)]" /> paused by you
             </span>
           )}
         </div>
@@ -207,7 +207,7 @@ function Board({ briefing }: { briefing: boolean }) {
           return (
             <div key={app.id} className="border-b last:border-b-0">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 bg-muted/40 px-3 py-2">
-                <span className={cn("size-2 rounded-full", TONE_DOT[status.tone])} />
+                <span className={cn("size-2 rounded-full", TONE_DOT[status.tone], status.tone === "ok" && "refined:hidden")} />
                 <Link href={nav.href({ view: "app", id: app.id })} className="font-semibold hover:underline">
                   {app.name}
                 </Link>
@@ -215,20 +215,23 @@ function Board({ briefing }: { briefing: boolean }) {
                 <span className="ml-auto max-w-full truncate font-mono text-xs text-muted-foreground">{app.url}</span>
               </div>
               {outages.length > 0 && (
-                <div className="flex flex-wrap gap-2 px-3 pt-2">
+                <div className="flex gap-2 overflow-x-auto px-3 pt-2 sm:flex-wrap">
                   {outages.map((outage) => {
                     const s = outageStats(night, outage);
                     return (
                       <Link
                         key={outage.id}
                         href={nav.href({ outage: outage.id }, "all")}
-                        className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-xs hover:bg-amber-500/20"
+                        className={cn(
+                          "shrink-0 rounded-md border border-warn/40 bg-warn/10 px-2 py-1 text-xs whitespace-nowrap hover:bg-warn/20",
+                          outage.end !== undefined && "refined:border-border refined:bg-transparent refined:hover:bg-muted",
+                        )}
                       >
                         <span className="font-mono">
                           {hm(outage.start)}–{outage.end === undefined ? "now" : hm(outage.end)}
                         </span>{" "}
                         {s.waited} waited,{" "}
-                        {outage.end === undefined ? "still failing" : s.stuck > 0 ? <b className="text-red-400">{s.stuck} stuck</b> : "all delivered"}
+                        {outage.end === undefined ? "still failing" : s.stuck > 0 ? <b className="text-trouble">{s.stuck} stuck</b> : "all delivered"}
                       </Link>
                     );
                   })}
@@ -262,19 +265,19 @@ function PairRow({ app, sender, outages, pct }: { app: App; sender: SenderName; 
       <Link href={nav.href({ view: "events", app: app.id, sender })} title={`See the events from ${sender} to ${app.name}`} className="after:absolute after:inset-0">
         {sender}
       </Link>
-      <div className="pointer-events-none relative h-5 overflow-hidden rounded-sm bg-emerald-500/20">
+      <div className="pointer-events-none relative h-5 overflow-hidden rounded-sm bg-track">
         {gaps.map((x) => (
           <Link
             key={x.id}
             href={nav.href({ outage: x.id }, "all")}
             title={`Every delivery failed from ${hm(x.start)} to ${x.end === undefined ? "now" : hm(x.end)}. Click to see what happened.`}
-            className="pointer-events-auto absolute inset-y-0 z-10 min-w-2 bg-amber-500 hover:bg-amber-600"
+            className="pointer-events-auto absolute inset-y-0 z-10 min-w-2 bg-warn hover:brightness-110"
             style={{ left: pct(x.start), right: `calc(100% - ${pct(x.end ?? night.now)})` }}
           />
         ))}
         {app.pausedByYouAt !== undefined && (
           <div
-            className="absolute inset-y-0 right-0 bg-[repeating-linear-gradient(135deg,#f87171_0_3px,transparent_3px_7px)]"
+            className="absolute inset-y-0 right-0 bg-[repeating-linear-gradient(135deg,var(--trouble)_0_3px,transparent_3px_7px)]"
             style={{ left: pct(app.pausedByYouAt) }}
             title="Paused by you"
           />
@@ -284,14 +287,14 @@ function PairRow({ app, sender, outages, pct }: { app: App; sender: SenderName; 
       <Cell>{count(["delivered"])}</Cell>
       <Cell tone={waiting > 0 ? "wait" : "dim"}>{waiting}</Cell>
       <Cell tone={stuck > 0 ? "bad" : "dim"}>{stuck}</Cell>
-      <div className={cn("hidden items-center gap-1 text-xs md:flex", newest?.ok === false ? "text-red-400" : "text-muted-foreground")}>
+      <div className={cn("hidden items-center gap-1 text-xs md:flex", newest?.ok === false ? "text-trouble" : "text-muted-foreground")}>
         <span className="truncate">{newest ? `${newest.reply}, ${hm(newest.at)}` : ""}</span>
         <ChevronRight className="ml-auto size-4 shrink-0 text-muted-foreground/60" />
       </div>
       <div className="col-span-2 mt-1 text-xs text-muted-foreground md:hidden">
         {events.length} arrived, {count(["delivered"])} delivered
-        {waiting > 0 && <span className="font-medium text-amber-400">, {waiting} waiting</span>}
-        {stuck > 0 && <span className="font-semibold text-red-400">, {stuck} stuck</span>}
+        {waiting > 0 && <span className="font-medium text-warn">, {waiting} waiting</span>}
+        {stuck > 0 && <span className="font-semibold text-trouble">, {stuck} stuck</span>}
       </div>
     </div>
   );
@@ -301,7 +304,7 @@ function Stat({ label, value, tone }: { label: string; value: ReactNode; tone?: 
   return (
     <div className="rounded-md border px-3 py-2">
       <div className="text-xs text-muted-foreground">{label}</div>
-      <div className={cn("text-lg font-semibold tabular-nums", tone === "bad" && "text-red-400", tone === "wait" && "text-amber-400")}>{value}</div>
+      <div className={cn("text-lg font-semibold tabular-nums", tone === "bad" && "text-trouble", tone === "wait" && "text-warn")}>{value}</div>
     </div>
   );
 }
@@ -330,7 +333,16 @@ function OutagePanel() {
           </SheetDescription>
         </SheetHeader>
         <div className="space-y-5 px-4 pb-28">
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <p className="hidden text-base refined:block">
+            {s.waited} event{s.waited === 1 ? "" : "s"} {over ? "waited" : s.waited === 1 ? "is waiting" : "are waiting"}. {s.delivered} {s.delivered === 1 ? "was" : "were"} delivered
+            {s.stuck > 0 && (
+              <>
+                , <span className="font-semibold text-trouble">{s.stuck} {s.stuck === 1 ? "is" : "are"} stuck</span>
+              </>
+            )}
+            .{s.customers > 0 && ` They belong to ${s.noEmail > 0 ? "at least " : ""}${s.customers} customer${s.customers === 1 ? "" : "s"}.`}
+          </p>
+          <div className="grid grid-cols-2 gap-2 refined:hidden sm:grid-cols-4">
             <Stat label={over ? "Waited" : "Waiting"} value={s.waited} tone={over ? undefined : "wait"} />
             <Stat label="Delivered" value={s.delivered} />
             <Stat label="Stuck" value={s.stuck} tone={s.stuck > 0 ? "bad" : undefined} />
@@ -666,7 +678,12 @@ export function AppView() {
             )}
           </div>
         </div>
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <p className="hidden refined:block">
+          {mine.length} events arrived in the last 24 hours. {mine.length - waiting.length - stuck.length} were delivered
+          {waiting.length > 0 && <span className="font-medium text-warn">, {waiting.length} {waiting.length === 1 ? "is" : "are"} waiting</span>}
+          {stuck.length > 0 && <span className="font-semibold text-trouble">, {stuck.length} {stuck.length === 1 ? "is" : "are"} stuck</span>}.
+        </p>
+        <div className="grid grid-cols-2 gap-2 refined:hidden sm:grid-cols-4">
           <Stat label="Arrived, 24 hours" value={mine.length} />
           <Stat label="Delivered" value={mine.length - waiting.length - stuck.length} />
           <Stat label="Waiting" value={waiting.length} tone={waiting.length > 0 ? "wait" : undefined} />
