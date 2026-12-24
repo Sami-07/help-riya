@@ -1,0 +1,122 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../generated"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum SenderKind {
+  stripe
+  shopify
+  github
+  other
+}
+
+enum AppKind {
+  own_url
+  test_app
+}
+
+enum TestAppSwitch {
+  working
+  slow
+  too_slow
+  failing
+}
+
+enum DeliveryState {
+  waiting
+  delivered
+  stuck
+  not_sent
+}
+
+model Account {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  clerkUserId  String   @unique
+  email        String
+  timeZone     String?
+  hasRealInbox Boolean
+  senders      Sender[]
+  apps         App[]
+  events       Event[]
+}
+
+model Sender {
+  id        String     @id @default(uuid(7)) @db.Uuid
+  accountId String     @db.Uuid
+  account   Account    @relation(fields: [accountId], references: [id])
+  kind      SenderKind
+  name      String
+  token     String     @unique
+  routes    Route[]
+  events    Event[]
+}
+
+model App {
+  id                          String         @id @default(uuid(7)) @db.Uuid
+  accountId                   String         @db.Uuid
+  account                     Account        @relation(fields: [accountId], references: [id])
+  name                        String
+  kind                        AppKind
+  url                         String
+  testAppToken                String?        @unique
+  testAppSwitch               TestAppSwitch?
+  minutesBeforeFailingMessage Int            @default(30)
+  pausedByOwnerAt             DateTime?      @db.Timestamptz(3)
+  routes                      Route[]
+  deliveries                  Delivery[]
+}
+
+model Route {
+  id          String     @id @default(uuid(7)) @db.Uuid
+  senderId    String     @db.Uuid
+  sender      Sender     @relation(fields: [senderId], references: [id])
+  appId       String     @db.Uuid
+  app         App        @relation(fields: [appId], references: [id])
+  isOn        Boolean    @default(true)
+  turnedOffAt DateTime?  @db.Timestamptz(3)
+  deliveries  Delivery[]
+
+  @@unique([senderId, appId])
+}
+
+model Event {
+  id            String     @id @default(uuid(7)) @db.Uuid
+  accountId     String     @db.Uuid
+  account       Account    @relation(fields: [accountId], references: [id])
+  senderId      String     @db.Uuid
+  sender        Sender     @relation(fields: [senderId], references: [id])
+  receivedAt    DateTime   @db.Timestamptz(3)
+  body          Bytes
+  /// A list of [name, value] pairs.
+  headers       Json
+  bodyText      String?
+  type          String?
+  senderEventId String?
+  customerEmail String?
+  deliveries    Delivery[]
+}
+
+model Delivery {
+  id         String        @id @default(uuid(7)) @db.Uuid
+  /// Rises with every delivery saved. The lowest is the oldest.
+  number     Int           @unique @default(autoincrement())
+  eventId    String        @db.Uuid
+  event      Event         @relation(fields: [eventId], references: [id])
+  routeId    String        @db.Uuid
+  route      Route         @relation(fields: [routeId], references: [id])
+  appId      String        @db.Uuid
+  app        App           @relation(fields: [appId], references: [id])
+  state      DeliveryState @default(waiting)
+  triesLeft  Int
+  nextTryAt  DateTime?     @db.Timestamptz(3)
+  resentAt   DateTime[]    @db.Timestamptz(3)
+  /// The one pg-boss job that may send this delivery next.
+  jobId      String?       @db.Uuid
+  finishedAt DateTime?     @db.Timestamptz(3)
+
+  @@unique([eventId, routeId])
+}
