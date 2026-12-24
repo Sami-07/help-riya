@@ -1,0 +1,10 @@
+packages:
+  - dashboard
+  - receiver
+  - worker
+  - test-app
+  - database
+allowBuilds:
+  '@prisma/engines': true
+  esbuild: true
+  prisma: true
