@@ -388,7 +388,7 @@ function OutagePanel() {
   );
 }
 
-function EventPanel() {
+export function EventPanel() {
   const { night } = useNight();
   const nav = useNav();
   const id = nav.get("ev");
@@ -483,7 +483,7 @@ function Chip({ href, on, children }: { href: string; on: boolean; children: Rea
   );
 }
 
-function Events() {
+export function Events() {
   const { night } = useNight();
   const nav = useNav();
   const filter = {
@@ -621,7 +621,7 @@ function Events() {
   );
 }
 
-function AppView() {
+export function AppView() {
   const { night, act } = useNight();
   const nav = useNav();
   const app = appOf(night, nav.get("id") ?? "");

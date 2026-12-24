@@ -1,9 +1,9 @@
 {
-  "name": "prototype-morning-after",
+  "name": "prototype-look-and-feel",
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev --port 3210",
+    "dev": "next dev --port 3220",
     "build": "next build",
     "start": "next start",
     "lint": "eslint"

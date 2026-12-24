@@ -9,10 +9,10 @@ import { hms } from "@/lib/time";
 import { useNight } from "./store";
 
 const STATE: Record<DeliveryState, { word: string; dot: string; text: string }> = {
-  delivered: { word: "Delivered", dot: "bg-emerald-500", text: "text-foreground" },
-  retrying: { word: "Sending again", dot: "bg-amber-500 animate-pulse", text: "text-amber-400" },
-  held: { word: "Waiting", dot: "bg-amber-500", text: "text-amber-400" },
-  stuck: { word: "Stuck", dot: "bg-red-500", text: "text-red-400 font-medium" },
+  delivered: { word: "Delivered", dot: "bg-good-dot", text: "text-foreground" },
+  retrying: { word: "Sending again", dot: "bg-warn animate-pulse", text: "text-warn" },
+  held: { word: "Waiting", dot: "bg-warn", text: "text-warn" },
+  stuck: { word: "Stuck", dot: "bg-trouble", text: "text-trouble font-medium" },
 };
 
 export function StateWord({ state, className }: { state: DeliveryState; className?: string }) {
@@ -38,7 +38,7 @@ export function History({ lines }: { lines: Line[] }) {
           ) : (
             <div className="min-w-0">
               <span>{l.label}</span>
-              <span className={l.ok ? "text-emerald-400" : "text-red-400"}>
+              <span className={l.ok ? "text-good" : "text-trouble"}>
                 {l.ok ? ": " : ": failed, "}
                 {l.reply}
               </span>
@@ -116,9 +116,9 @@ export function Headers({ ev }: { ev: Ev }) {
   );
 }
 
-type ButtonLook = { variant?: "default" | "outline" | "secondary" | "ghost"; size?: "default" | "sm" | "xs" | "lg" };
+type ButtonLook = { variant?: "default" | "outline" | "secondary" | "ghost"; size?: "default" | "sm" | "xs" | "lg"; className?: string };
 
-export function Resend({ ids, appId, children, variant = "default", size = "default" }: { ids: string[]; appId: string; children: ReactNode } & ButtonLook) {
+export function Resend({ ids, appId, children, variant = "default", size = "default", className }: { ids: string[]; appId: string; children: ReactNode } & ButtonLook) {
   const { night, resendNow } = useNight();
   const [open, setOpen] = useState(false);
   const app = appOf(night, appId);
@@ -126,7 +126,7 @@ export function Resend({ ids, appId, children, variant = "default", size = "defa
   const count = `${ids.length} event${many ? "s" : ""}`;
   return (
     <>
-      <Button variant={variant} size={size} disabled={ids.length === 0} onClick={() => (many ? setOpen(true) : resendNow(ids, appId))}>
+      <Button variant={variant} size={size} className={className} disabled={ids.length === 0} onClick={() => (many ? setOpen(true) : resendNow(ids, appId))}>
         {children}
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>

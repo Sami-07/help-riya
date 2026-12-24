@@ -1,33 +1,34 @@
 "use client";
 
-// PROTOTYPE, to be thrown away. Four layouts of what Riya sees the morning after an outage,
-// switchable with ?variant=A|B|C|D, in six states switchable with ?scenario=. D was chosen: B with the top of A.
+// PROTOTYPE, to be thrown away. Three looks for the chosen layout, next to the stock look it started with,
+// switchable with ?look=stock|paper|instrument|signal, in six states switchable with ?scenario=.
 import { useEffect, useMemo } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { buildNight, SCENARIOS, type ScenarioKey } from "@/lib/night";
 import { NightProvider, useNav, useNight } from "./store";
-import { VariantA } from "./variant-a";
+import { Instrument } from "./looks/instrument";
+import { Paper } from "./looks/paper";
+import { Signal } from "./looks/signal";
 import { VariantB } from "./variant-b";
-import { VariantC } from "./variant-c";
 
 const VARIANTS = [
-  { key: "A", name: "The briefing" },
-  { key: "B", name: "The board" },
-  { key: "C", name: "The inbox" },
-  { key: "D", name: "B's board, A's top" },
+  { key: "stock", name: "Stock, as it was" },
+  { key: "paper", name: "Paper" },
+  { key: "instrument", name: "Instrument" },
+  { key: "signal", name: "Signal" },
 ];
 
 export function Prototype() {
   const nav = useNav();
-  const variant = VARIANTS.find((v) => v.key === nav.get("variant")) ?? VARIANTS[0];
+  const variant = VARIANTS.find((v) => v.key === nav.get("look")) ?? VARIANTS[1];
   const scenario: ScenarioKey = SCENARIOS.find((s) => s.key === nav.get("scenario"))?.key ?? "recovered";
   const night = useMemo(() => buildNight(scenario), [scenario]);
   return (
     <NightProvider key={scenario} initial={night}>
-      <div className="pb-24">
-        {variant?.key === "B" ? <VariantB /> : variant?.key === "C" ? <VariantC /> : variant?.key === "D" ? <VariantB briefing /> : <VariantA />}
+      <div className="pb-24" data-look={variant?.key}>
+        {variant?.key === "paper" ? <Paper /> : variant?.key === "instrument" ? <Instrument /> : variant?.key === "signal" ? <Signal /> : <VariantB briefing />}
       </div>
-      {process.env.NODE_ENV !== "production" && <Bar variant={variant?.key ?? "A"} scenario={scenario} />}
+      {process.env.NODE_ENV !== "production" && <Bar variant={variant?.key ?? "stock"} scenario={scenario} />}
     </NightProvider>
   );
 }
@@ -41,7 +42,7 @@ function Bar({ variant, scenario }: { variant: string; scenario: ScenarioKey }) 
 
   const to = (step: number) => {
     const next = VARIANTS[(index + step + VARIANTS.length) % VARIANTS.length];
-    nav.go({ variant: next?.key ?? "A", scenario }, "base");
+    nav.go({ look: next?.key ?? "stock", scenario }, "base");
   };
 
   useEffect(() => {
@@ -57,16 +58,16 @@ function Bar({ variant, scenario }: { variant: string; scenario: ScenarioKey }) 
 
   return (
     <div className="fixed inset-x-0 bottom-3 z-[60] flex justify-center px-2">
-      <div className="flex max-w-full flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-2xl bg-black px-3 py-2 font-mono text-xs text-white shadow-xl ring-2 ring-yellow-300">
+      <div className="flex max-w-full flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-2xl bg-black px-3 py-2 font-[family-name:var(--font-geist-mono)] text-xs text-white shadow-xl ring-2 ring-yellow-300">
         <span className="rounded bg-yellow-300 px-1.5 py-0.5 font-semibold text-black">PROTOTYPE</span>
         <span className="flex items-center gap-1">
-          <button type="button" aria-label="Previous layout" className="rounded p-1 hover:bg-white/15" onClick={() => to(-1)}>
+          <button type="button" aria-label="Previous look" className="rounded p-1 hover:bg-white/15" onClick={() => to(-1)}>
             <ChevronLeft className="size-4" />
           </button>
           <span className="min-w-44 text-center">
-            {current?.key} ({current?.name})
+            {current?.name}
           </span>
-          <button type="button" aria-label="Next layout" className="rounded p-1 hover:bg-white/15" onClick={() => to(1)}>
+          <button type="button" aria-label="Next look" className="rounded p-1 hover:bg-white/15" onClick={() => to(1)}>
             <ChevronRight className="size-4" />
           </button>
         </span>
@@ -75,7 +76,7 @@ function Bar({ variant, scenario }: { variant: string; scenario: ScenarioKey }) 
           <select
             className="rounded bg-white/10 px-1.5 py-1 text-white [&>option]:text-black"
             value={scenario}
-            onChange={(e) => nav.go({ variant, scenario: e.target.value }, "base")}
+            onChange={(e) => nav.go({ look: variant, scenario: e.target.value }, "base")}
           >
             {SCENARIOS.map((s) => (
               <option key={s.key} value={s.key}>

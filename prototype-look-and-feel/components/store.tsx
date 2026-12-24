@@ -56,7 +56,7 @@ export function useNight() {
   return store;
 }
 
-const KEPT = ["variant", "scenario"];
+const KEPT = ["look", "scenario"];
 
 export function useNav() {
   const params = useSearchParams();
