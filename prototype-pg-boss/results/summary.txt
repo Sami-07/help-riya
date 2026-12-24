@@ -1,0 +1,11 @@
+CASE 1 PASSED: Saved together: an event, its deliveries and their jobs are one step
+CASE 2 PASSED: A delivery that works
+CASE 3 PASSED: One event failing alone while others work
+CASE 4 PASSED: The pause: held events, one test per interval, a different event each time, then slower, then stopped
+CASE 5 PASSED: Coming back: a test is accepted, the pair resumes, held events go out
+CASE 6 PASSED: Failing again during catch-up
+CASE 7 PASSED: A late reply does not change the count or the pause
+CASE 8 PASSED: The worker is killed mid-delivery, and mid-test
+CASE 9 PASSED: A slow app beside a healthy one, 100 events each
+CASE 10 PASSED: Riya's controls: re-send one, re-send 300, re-send into a pause, pause by hand, try now
+Most database connections the worker held in these cases: Prisma 6, pg-boss 4, together 10 (Supabase allows 15 in session mode)

@@ -1,0 +1,16 @@
+CASE 3: One event failing alone while others work
+  times: reply limit 3s (decided 10s), retry gaps 3/6/9/12s (decided 10/60/300/1800s), test every 5s (decided 60s)
+  limits: 2 at once per app, 10 in total; worker pools: Prisma 6, pg-boss 4
+  evt-bad: stuck, 5 tries, all failure/failure/failure/failure/failure
+  gaps between its tries: 4.5s, 7.5s, 10.8s, 13.6s. Decided 10s, 60s, 300s, 1800s, shortened here to 3s, 6s, 9s, 12s. The extra is the time one try takes from this machine.
+  pair: sending, pause number 0 (0 means it was never paused), seen paused while running: false
+  14 other events, each delivered with exactly one request: true
+  requests the app received for evt-bad: 5
+  -- after (+52.8s)
+  pair stripe->orders: sending, failures in a row 0, pause number 0, test job no
+    deliveries: 15 in all, delivered 14, stuck 1, waiting with a job 0, waiting with no job (held) 0; tries recorded 19
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  CHECK passed: 19 requests each match one recorded try, 19 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  worker stopped. Most database connections it held: Prisma 2, pg-boss 4, together 6
+CASE 3 PASSED: One event failing alone while others work
+

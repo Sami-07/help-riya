@@ -1,0 +1,23 @@
+{
+  "name": "prototype-pg-boss-prisma8",
+  "private": true,
+  "type": "module",
+  "description": "THROWAWAY PROTOTYPE for ticket 25. Checks the pg-boss and Prisma 8.0.1 pairing. Never merged.",
+  "dependencies": {
+    "@prisma/orm-family-sql": "8.0.1",
+    "@prisma/orm-framework": "8.0.1",
+    "@prisma/orm-postgres": "8.0.1",
+    "@prisma/orm-target-postgres": "8.0.1",
+    "@prisma/orm-toolchain": "8.0.1",
+    "pg": "8.23.1",
+    "pg-boss": "12.43.0",
+    "prisma": "8.0.1",
+    "temporal-polyfill": "^1.0.9"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
+    "tsx": "4.23.16",
+    "typescript": "7.1.2"
+  }
+}

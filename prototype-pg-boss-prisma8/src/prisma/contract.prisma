@@ -1,0 +1,14 @@
+// use prisma-8
+// THROWAWAY PROTOTYPE for ticket 25. One scratch table, to check the pg-boss and Prisma 8.0.1 pairing.
+
+capabilities {
+  +postgres17
+  +postgresDriver
+}
+
+namespace prototype_wipe_me {
+  model Note {
+    id String @id
+    @@map("p8_note")
+  }
+}

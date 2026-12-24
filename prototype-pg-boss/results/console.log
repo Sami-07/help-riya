@@ -1,0 +1,309 @@
+CASE 1: Saved together: an event, its deliveries and their jobs are one step
+  times: reply limit 3s (decided 10s), retry gaps 3/6/9/12s (decided 10/60/300/1800s), test every 5s (decided 60s)
+  limits: 2 at once per app, 10 in total; worker pools: Prisma 6, pg-boss 4
+  No worker is running. The save goes through port 6543, as the Vercel function would.
+  save of evt-undone was undone after the event, 2 deliveries and 2 jobs were written: Error: undone on purpose
+  after the undone save: {"events":0,"deliveries":0,"jobs":0}
+  after a good save of one event for two apps: {"events":1,"deliveries":2,"jobs":2}
+  -- tables (+3.0s)
+  pair stripe->emails: sending, failures in a row 0, pause number 0, test job no
+    evt-saved: waiting, job yes, tries left 5 | no tries
+  pair stripe->orders: sending, failures in a row 0, pause number 0, test job no
+    evt-saved: waiting, job yes, tries left 5 | no tries
+  pg-boss jobs not finished: 2 (waiting 2, to retry 0, running 0; of them tests 0)
+  each delivery points at its own job: true
+CASE 1 PASSED: Saved together: an event, its deliveries and their jobs are one step
+
+CASE 2: A delivery that works
+  times: reply limit 3s (decided 10s), retry gaps 3/6/9/12s (decided 10/60/300/1800s), test every 5s (decided 60s)
+  limits: 2 at once per app, 10 in total; worker pools: Prisma 6, pg-boss 4
+  -- after (+9.3s)
+  pair stripe->orders: sending, failures in a row 0, pause number 0, test job no
+    evt-1: delivered, job no, tries left 4 | normal success 200 +6.2s
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  app orders received: evt-1 +6.6s
+  CHECK passed: 1 requests each match one recorded try, 1 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  worker stopped. Most database connections it held: Prisma 1, pg-boss 4, together 5
+CASE 2 PASSED: A delivery that works
+
+CASE 3: One event failing alone while others work
+  times: reply limit 3s (decided 10s), retry gaps 3/6/9/12s (decided 10/60/300/1800s), test every 5s (decided 60s)
+  limits: 2 at once per app, 10 in total; worker pools: Prisma 6, pg-boss 4
+  evt-bad: stuck, 5 tries, all failure/failure/failure/failure/failure
+  gaps between its tries: 4.5s, 7.5s, 10.8s, 13.6s. Decided 10s, 60s, 300s, 1800s, shortened here to 3s, 6s, 9s, 12s. The extra is the time one try takes from this machine.
+  pair: sending, pause number 0 (0 means it was never paused), seen paused while running: false
+  14 other events, each delivered with exactly one request: true
+  requests the app received for evt-bad: 5
+  -- after (+52.8s)
+  pair stripe->orders: sending, failures in a row 0, pause number 0, test job no
+    deliveries: 15 in all, delivered 14, stuck 1, waiting with a job 0, waiting with no job (held) 0; tries recorded 19
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  CHECK passed: 19 requests each match one recorded try, 19 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  worker stopped. Most database connections it held: Prisma 2, pg-boss 4, together 6
+CASE 3 PASSED: One event failing alone while others work
+
+CASE 4: The pause: held events, one test per interval, a different event each time, then slower, then stopped
+  times: reply limit 3s (decided 10s), retry gaps 3/6/9/12s (decided 10/60/300/1800s), test every 5s (decided 60s)
+  limits: 2 at once per app, 10 in total; worker pools: Prisma 6, pg-boss 4
+  -- just after the third failed try in a row (+14.4s)
+  pair stripe->orders: paused, failures in a row 3, pause number 1, test job yes
+    evt-001: waiting, job no, tries left 3 | normal failure 500 +6.6s | normal failure 500 +11.1s
+    evt-002: waiting, job no, tries left 4 | normal failure 500 +7.5s
+    evt-003: waiting, job no, tries left 4 | normal failure 500 +10.3s
+  pg-boss jobs not finished: 1 (waiting 1, to retry 0, running 0; of them tests 1)
+  app orders received: evt-001 +7.0s, evt-002 +7.8s, evt-003 +10.6s, evt-001 +11.4s
+  -- two more events arrived during the pause (+19.4s)
+  pair stripe->orders: paused, failures in a row 3, pause number 1, test job yes
+    evt-001: waiting, job no, tries left 3 | normal failure 500 +6.6s | normal failure 500 +11.1s | test failure 500 +16.8s
+    evt-002: waiting, job no, tries left 4 | normal failure 500 +7.5s
+    evt-003: waiting, job no, tries left 4 | normal failure 500 +10.3s
+    late-001: waiting, job no, tries left 5 | no tries
+    late-002: waiting, job no, tries left 5 | no tries
+  pg-boss jobs not finished: 1 (waiting 1, to retry 0, running 0; of them tests 1)
+  app orders received: evt-001 +7.0s, evt-002 +7.8s, evt-003 +10.6s, evt-001 +11.4s, evt-001 +17.1s
+  now watching tests until they stop. Decided: every 60s, after 1800s every 300s, stop after 259200s.
+  Shortened here: every 5s, after 30s every 10s, stop after 60s.
+  tests, as "event, seconds since the pause started": evt-001 5.0 | evt-002 11.3 | evt-003 17.7 | late-001 24.1 | late-002 30.4 | evt-001 41.9 | evt-002 53.2
+  requests the app received after the pause started: 7, of them tests: 7, normal tries started after the pause: 0
+  no two tests in a row used the same event: true; all 5 held events were used: true
+  -- after testing stopped (+79.3s)
+  pair stripe->orders: paused, failures in a row 3, pause number 1, test job no, testing stopped
+    evt-001: waiting, job no, tries left 3 | normal failure 500 +6.6s | normal failure 500 +11.1s | test failure 500 +16.8s | test failure 500 +53.7s
+    evt-002: waiting, job no, tries left 4 | normal failure 500 +7.5s | test failure 500 +23.1s | test failure 500 +65.0s
+    evt-003: waiting, job no, tries left 4 | normal failure 500 +10.3s | test failure 500 +29.5s
+    late-001: waiting, job no, tries left 5 | test failure 500 +36.0s
+    late-002: waiting, job no, tries left 5 | test failure 500 +42.2s
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  app orders received: evt-001 +7.0s, evt-002 +7.8s, evt-003 +10.6s, evt-001 +11.4s, evt-001 +17.1s, evt-002 +23.5s, evt-003 +29.8s, late-001 +36.3s, late-002 +42.5s, evt-001 +54.1s, evt-002 +65.3s
+  CHECK passed: 11 requests each match one recorded try, 11 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  worker stopped. Most database connections it held: Prisma 2, pg-boss 4, together 6
+CASE 4 PASSED: The pause: held events, one test per interval, a different event each time, then slower, then stopped
+
+CASE 5: Coming back: a test is accepted, the pair resumes, held events go out
+  times: reply limit 3s (decided 10s), retry gaps 3/6/9/12s (decided 10/60/300/1800s), test every 5s (decided 60s)
+  limits: 2 at once per app, 10 in total; worker pools: Prisma 6, pg-boss 4
+  -- paused with 8 events held (+14.1s)
+  pair stripe->orders: paused, failures in a row 3, pause number 1, test job yes
+    evt-001: waiting, job no, tries left 3 | normal failure 500 +6.3s | normal failure 500 +10.9s
+    evt-002: waiting, job no, tries left 4 | normal failure 500 +7.2s
+    evt-003: waiting, job no, tries left 4 | normal failure 500 +10.1s
+    evt-004: waiting, job no, tries left 5 | no tries
+    evt-005: waiting, job no, tries left 5 | no tries
+    evt-006: waiting, job no, tries left 5 | no tries
+    evt-007: waiting, job no, tries left 5 | no tries
+    evt-008: waiting, job no, tries left 5 | no tries
+  pg-boss jobs not finished: 1 (waiting 1, to retry 0, running 0; of them tests 1)
+  app orders received: evt-001 +6.6s, evt-002 +7.5s, evt-003 +10.4s, evt-001 +11.2s
+  the app is switched to working at +14.7s
+  -- after (+31.4s)
+  pair stripe->orders: sending, failures in a row 0, pause number 1, test job no
+    evt-001: delivered, job no, tries left 3 | normal failure 500 +6.3s | normal failure 500 +10.9s | test success 200 +16.5s
+    evt-002: delivered, job no, tries left 4 | normal failure 500 +7.2s | normal success 200 +19.0s
+    evt-003: delivered, job no, tries left 4 | normal failure 500 +10.1s | normal success 200 +19.8s
+    evt-004: delivered, job no, tries left 4 | normal success 200 +22.0s
+    evt-005: delivered, job no, tries left 4 | normal success 200 +22.8s
+    evt-006: delivered, job no, tries left 4 | normal success 200 +25.0s
+    evt-007: delivered, job no, tries left 4 | normal success 200 +25.8s
+    evt-008: delivered, job no, tries left 4 | normal success 200 +28.0s
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  app orders received: evt-001 +6.6s, evt-002 +7.5s, evt-003 +10.4s, evt-001 +11.2s, evt-001 +16.8s, evt-002 +19.3s, evt-003 +20.1s, evt-004 +22.3s, evt-005 +23.1s, evt-006 +25.3s, evt-007 +26.1s, evt-008 +28.3s
+  order the events went out in after the switch: evt-001, evt-002, evt-003, evt-004, evt-005, evt-006, evt-007, evt-008
+  oldest first after the test, which is the first one: true (2 go out at a time, so neighbours may swap)
+  CHECK passed: 12 requests each match one recorded try, 12 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  worker stopped. Most database connections it held: Prisma 2, pg-boss 4, together 6
+CASE 5 PASSED: Coming back: a test is accepted, the pair resumes, held events go out
+
+CASE 6: Failing again during catch-up
+  times: reply limit 3s (decided 10s), retry gaps 3/6/9/12s (decided 10/60/300/1800s), test every 5s (decided 60s)
+  limits: 2 at once per app, 10 in total; worker pools: Prisma 6, pg-boss 4
+  at +15.4s the app starts accepting, but only 4 requests (the test and 3 more), then fails again
+  -- paused again (+30.3s)
+  pair stripe->orders: paused, failures in a row 3, pause number 2, test job yes
+    evt-001: delivered, job no, tries left 3 | normal failure 500 +6.3s | normal failure 500 +10.9s | test success 200 +16.5s
+    evt-002: delivered, job no, tries left 4 | normal failure 500 +7.2s | normal success 200 +19.3s
+    evt-003: delivered, job no, tries left 4 | normal failure 500 +10.0s | normal success 200 +20.0s
+    evt-004: delivered, job no, tries left 4 | normal success 200 +22.3s
+    evt-005: waiting, job no, tries left 4 | normal failure 500 +23.0s
+    evt-006: waiting, job no, tries left 4 | normal failure 500 +25.6s
+    evt-007: waiting, job no, tries left 4 | normal failure 500 +26.3s
+    evt-008: waiting, job no, tries left 5 | no tries
+    evt-009: waiting, job no, tries left 5 | no tries
+    evt-010: waiting, job no, tries left 5 | no tries
+  pg-boss jobs not finished: 1 (waiting 1, to retry 0, running 0; of them tests 1)
+  app orders received: evt-001 +6.6s, evt-002 +7.5s, evt-003 +10.3s, evt-001 +11.2s, evt-001 +16.8s, evt-002 +19.6s, evt-003 +20.3s, evt-004 +22.6s, evt-005 +23.3s, evt-006 +25.9s, evt-007 +26.6s
+  delivered 4, held again 6
+  a test of the second pause went out at +32.6s
+  CHECK passed: 12 requests each match one recorded try, 11 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  -- after the app is fixed for good (+51.1s)
+  pair stripe->orders: sending, failures in a row 0, pause number 2, test job no
+    deliveries: 10 in all, delivered 10, stuck 0, waiting with a job 0, waiting with no job (held) 0; tries recorded 18
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  CHECK passed: 18 requests each match one recorded try, 18 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  worker stopped. Most database connections it held: Prisma 2, pg-boss 4, together 6
+CASE 6 PASSED: Failing again during catch-up
+
+CASE 7: A late reply does not change the count or the pause
+  times: reply limit 3s (decided 10s), retry gaps 3/6/9/12s (decided 10/60/300/1800s), test every 5s (decided 60s)
+  limits: 2 at once per app, 10 in total; worker pools: Prisma 6, pg-boss 4
+  for this case only: the worker waits up to 30s for a reply and runs 4 at once per app, so two slow requests can be in the air while three fast ones fail
+  -- paused, with two requests still in the air (+17.0s)
+  pair stripe->orders: paused, failures in a row 3, pause number 1, test job yes
+    slow-ok: waiting, job yes, tries left 4 | normal IN THE AIR +6.2s
+    slow-fail: waiting, job yes, tries left 4 | normal IN THE AIR +7.2s
+    fail-001: waiting, job no, tries left 3 | normal failure 500 +10.4s | normal failure 500 +14.8s
+    fail-003: waiting, job no, tries left 4 | normal failure 500 +11.2s
+    fail-002: waiting, job no, tries left 4 | normal failure 500 +14.0s
+  pg-boss jobs not finished: 3 (waiting 1, to retry 0, running 2; of them tests 1)
+  app orders received: slow-ok +6.6s, slow-fail +7.5s, fail-001 +10.7s, fail-003 +11.5s, fail-002 +14.3s, fail-001 +15.1s
+  -- after both late replies were recorded (+25.0s)
+  pair stripe->orders: paused, failures in a row 3, pause number 1, test job yes
+    slow-ok: delivered, job no, tries left 4 | normal success 200 +6.2s
+    slow-fail: waiting, job no, tries left 4 | normal failure 500 +7.2s
+    fail-001: waiting, job no, tries left 3 | normal failure 500 +10.4s | normal failure 500 +14.8s | test failure 500 +20.5s
+    fail-003: waiting, job no, tries left 4 | normal failure 500 +11.2s
+    fail-002: waiting, job no, tries left 4 | normal failure 500 +14.0s
+  pg-boss jobs not finished: 1 (waiting 1, to retry 0, running 0; of them tests 1)
+  app orders received: slow-ok +6.6s, slow-fail +7.5s, fail-001 +10.7s, fail-003 +11.5s, fail-002 +14.3s, fail-001 +15.1s, fail-001 +20.8s
+  pair before the late replies: paused, count 3, pause number 1, paused at +15.5s
+  pair after the late replies:  paused, count 3, pause number 1, paused at +15.5s  -> unchanged: true
+  slow-ok: delivered, its try: success, recorded at +20.9s
+  slow-fail: waiting, job no (held), its try: failure
+  CHECK passed: 7 requests each match one recorded try, 7 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  worker stopped. Most database connections it held: Prisma 2, pg-boss 4, together 6
+CASE 7 PASSED: A late reply does not change the count or the pause
+
+CASE 8: The worker is killed mid-delivery, and mid-test
+  times: reply limit 3s (decided 10s), retry gaps 3/6/9/12s (decided 10/60/300/1800s), test every 5s (decided 60s)
+  limits: 2 at once per app, 10 in total; worker pools: Prisma 6, pg-boss 4
+  the app received evt-kill at +6.5s and the worker was killed at +6.7s, before the reply
+  -- right after the kill (+6.7s)
+  pair stripe->orders: sending, failures in a row 0, pause number 0, test job no
+    evt-kill: waiting, job yes, tries left 4 | normal IN THE AIR +6.2s
+  pg-boss jobs not finished: 1 (waiting 0, to retry 0, running 1; of them tests 0)
+  app orders received: evt-kill +6.5s
+  a new worker was ready at +11.0s
+  -- after (+32.9s)
+  pair stripe->orders: sending, failures in a row 0, pause number 0, test job no
+    evt-kill: delivered, job no, tries left 3 | normal no_reply_recorded +6.2s | normal success 200 +29.8s
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  app orders received: evt-kill +6.5s, evt-kill +30.1s
+  sent again 23.4s after the kill, 19.1s after the new worker was ready
+  not shortened: pg-boss gives up on a running job after 20s and looks for such jobs every 5s
+  both requests carried the same event ID: true; note on the first try: "No reply recorded. Our worker restarted. Sent again."
+  CHECK passed: 2 requests each match one recorded try, 2 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  -- second half: killed in the middle of a test
+  worker stopped. Most database connections it held: Prisma 1, pg-boss 4, together 5
+  the worker was killed at +17.7s with a test in the air
+  -- after (+46.0s)
+  pair stripe->orders: sending, failures in a row 0, pause number 1, test job no
+    evt-001: delivered, job no, tries left 4 | normal failure 500 +6.4s | normal failure 500 +11.3s | test no_reply_recorded +16.9s | normal success 200 +41.5s
+    evt-002: delivered, job no, tries left 4 | normal failure 500 +7.5s | test success 200 +38.9s
+    evt-003: delivered, job no, tries left 4 | normal failure 500 +10.6s | normal success 200 +42.4s
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  app orders received: evt-001 +6.8s, evt-002 +7.9s, evt-003 +10.9s, evt-001 +11.6s, evt-001 +17.2s, evt-002 +39.2s, evt-001 +41.8s, evt-003 +42.7s
+  the test that was in the air is recorded as: no_reply_recorded; the next test went out 21.2s after the kill and was accepted
+  CHECK passed: 8 requests each match one recorded try, 8 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  worker stopped. Most database connections it held: Prisma 2, pg-boss 4, together 6
+CASE 8 PASSED: The worker is killed mid-delivery, and mid-test
+
+CASE 9: A slow app beside a healthy one, 100 events each
+  times: reply limit 3s (decided 10s), retry gaps 3/6/9/12s (decided 10/60/300/1800s), test every 5s (decided 60s)
+  limits: 2 at once per app, 10 in total; worker pools: Prisma 6, pg-boss 4
+  "slow" answers OK after 1.5s (real 5s), "too slow" after 4.5s (real 15s), and the worker waits 3s (real 10s)
+  all 200 events for the two slow apps were saved by +27.9s, before the worker starts, so both have a full backlog
+  -- after (+236.5s)
+  pair github->tooslow: paused, failures in a row 3, pause number 1, test job no, testing stopped
+    deliveries: 100 in all, delivered 0, stuck 0, waiting with a job 0, waiting with no job (held) 100; tries recorded 9
+  pair shopify->slow: sending, failures in a row 0, pause number 0, test job no
+    deliveries: 100 in all, delivered 100, stuck 0, waiting with a job 0, waiting with no job (held) 0; tries recorded 100
+  pair stripe->healthy: sending, failures in a row 0, pause number 0, test job no
+    deliveries: 92 in all, delivered 92, stuck 0, waiting with a job 0, waiting with no job (held) 0; tries recorded 92
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  healthy app: 92 events, seconds from saved to received: fastest 1.0, middle 1.2, 95 in 100 within 1.6, slowest 1.9
+  most requests the worker had open at once, measured at the apps: healthy 1, slow 2, too slow 2, all together 5
+  limits: 2 per app, 10 in total. Three apps at 2 each is 6, so the total limit was not what held them here.
+  slow app: each of its 100 events received exactly once: true
+  too slow app: its pair is paused after 3 tries in a row got no reply in time
+  CHECK passed: 201 requests each match one recorded try, 201 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  -- second half: what happens when the total limit is reached
+  worker stopped. Most database connections it held: Prisma 5, pg-boss 4, together 9
+  for this half only the total limit is 2, the same as the limit per app, so one slow app can fill it
+  the 5 healthy events waited 38.9s, 39.2s, 40.1s, 40.5s, 40.8s. The slow app got its last event at +64.6s, the healthy app its first at +67.8s.
+  most open at once: slow 2, all together 2
+  CHECK passed: 25 requests each match one recorded try, 25 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  worker stopped. Most database connections it held: Prisma 2, pg-boss 4, together 6
+CASE 9 PASSED: A slow app beside a healthy one, 100 events each
+
+CASE 10: Riya's controls: re-send one, re-send 300, re-send into a pause, pause by hand, try now
+  times: reply limit 3s (decided 10s), retry gaps 3/6/9/12s (decided 10/60/300/1800s), test every 5s (decided 60s)
+  limits: 2 at once per app, 10 in total; worker pools: Prisma 6, pg-boss 4
+  -- a) one delivered event re-sent (+13.6s)
+  pair stripe->orders: sending, failures in a row 0, pause number 0, test job no
+    evt-1: delivered, job no, tries left 4, re-sent 1x | normal success 200 +6.3s | normal success 200 +10.0s
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  app orders received: evt-1 +6.6s, evt-1 +10.3s
+  a) same event ID both times: true; history has a second line marked as after re-send 1: true
+  CHECK passed: 2 requests each match one recorded try, 2 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  -- c) re-send into a paused pair, d) pause by hand, e) try now
+  -- c) evt-1 re-sent while its pair is paused (+28.5s)
+  pair stripe->orders: paused, failures in a row 3, pause number 1, test job yes
+    evt-1: waiting, job no, tries left 4, re-sent 2x | normal success 200 +6.3s | normal success 200 +10.0s | test failure 500 +27.1s
+    evt-p-001: waiting, job no, tries left 4 | normal failure 500 +17.8s
+    evt-p-002: waiting, job no, tries left 4 | normal failure 500 +20.0s
+    evt-p-003: waiting, job no, tries left 4 | normal failure 500 +20.8s
+  pg-boss jobs not finished: 1 (waiting 1, to retry 0, running 0; of them tests 1)
+  app orders received: evt-1 +6.6s, evt-1 +10.3s, evt-p-001 +18.1s, evt-p-002 +20.3s, evt-p-003 +21.1s, evt-1 +27.4s
+  c) evt-1 is waiting with no job and 0 normal tries since, so it waits with the held events: true
+  d) paused by hand at +31.4s. Watching for 15s, which is 3 test intervals.
+  -- d) during the hand pause (+46.4s)
+  pair stripe->orders: paused + paused by hand, failures in a row 3, pause number 2, test job no
+    evt-1: waiting, job no, tries left 4, re-sent 2x | normal success 200 +6.3s | normal success 200 +10.0s | test failure 500 +27.1s
+    evt-p-001: waiting, job no, tries left 4 | normal failure 500 +17.8s
+    evt-p-002: waiting, job no, tries left 4 | normal failure 500 +20.0s
+    evt-p-003: waiting, job no, tries left 4 | normal failure 500 +20.8s
+    evt-during-hand-pause: waiting, job no, tries left 5 | no tries
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  app orders received: evt-1 +6.6s, evt-1 +10.3s, evt-p-001 +18.1s, evt-p-002 +20.3s, evt-p-003 +21.1s, evt-1 +27.4s
+  d) requests the app received during the hand pause, tests included: 0
+  CHECK passed: 6 requests each match one recorded try, 6 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  d) resumed by hand at +50.3s, while the app is still failing
+  e) waiting until the pause is 30s old, when tests are 10s apart, so "try now" is easy to tell from the next planned test
+  e) "try now" was pressed right after a failed test, with the next planned one 10s away. A test reached the app 2.3s after the press.
+  -- e) after try now, the pair resumed and caught up (+101.6s)
+  pair stripe->orders: sending, failures in a row 0, pause number 3, test job no
+    deliveries: 5 in all, delivered 5, stuck 0, waiting with a job 0, waiting with no job (held) 0; tries recorded 20
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  CHECK passed: 20 requests each match one recorded try, 20 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  -- b) re-send 300 at once
+  worker stopped. Most database connections it held: Prisma 2, pg-boss 4, together 6
+  300 deliveries were written straight into the tables as already delivered (60 events, 5 apps), to have something to re-send
+  re-send of 300 in one step took 1.8s
+  right after: 300 deliveries waiting with a job and a fresh 5 tries, 300 jobs
+  -- b) after (+119.5s)
+  pair stripe->a: sending, failures in a row 0, pause number 0, test job no
+    deliveries: 60 in all, delivered 60, stuck 0, waiting with a job 0, waiting with no job (held) 0; tries recorded 60
+  pair stripe->b: sending, failures in a row 0, pause number 0, test job no
+    deliveries: 60 in all, delivered 60, stuck 0, waiting with a job 0, waiting with no job (held) 0; tries recorded 60
+  pair stripe->c: sending, failures in a row 0, pause number 0, test job no
+    deliveries: 60 in all, delivered 60, stuck 0, waiting with a job 0, waiting with no job (held) 0; tries recorded 60
+  pair stripe->d: sending, failures in a row 0, pause number 0, test job no
+    deliveries: 60 in all, delivered 60, stuck 0, waiting with a job 0, waiting with no job (held) 0; tries recorded 60
+  pair stripe->e: sending, failures in a row 0, pause number 0, test job no
+    deliveries: 60 in all, delivered 60, stuck 0, waiting with a job 0, waiting with no job (held) 0; tries recorded 60
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  each of the 5 apps received each of the 60 events exactly once: true; most open at once: per app 1, all together 3 (limits 2 and 10)
+  CHECK passed: 300 requests each match one recorded try, 300 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  worker stopped. Most database connections it held: Prisma 6, pg-boss 4, together 10
+CASE 10 PASSED: Riya's controls: re-send one, re-send 300, re-send into a pause, pause by hand, try now
+
+CASE 1 PASSED: Saved together: an event, its deliveries and their jobs are one step
+CASE 2 PASSED: A delivery that works
+CASE 3 PASSED: One event failing alone while others work
+CASE 4 PASSED: The pause: held events, one test per interval, a different event each time, then slower, then stopped
+CASE 5 PASSED: Coming back: a test is accepted, the pair resumes, held events go out
+CASE 6 PASSED: Failing again during catch-up
+CASE 7 PASSED: A late reply does not change the count or the pause
+CASE 8 PASSED: The worker is killed mid-delivery, and mid-test
+CASE 9 PASSED: A slow app beside a healthy one, 100 events each
+CASE 10 PASSED: Riya's controls: re-send one, re-send 300, re-send into a pause, pause by hand, try now
+Most database connections the worker held in these cases: Prisma 6, pg-boss 4, together 10 (Supabase allows 15 in session mode)

@@ -1,0 +1,37 @@
+CASE 4: The pause: held events, one test per interval, a different event each time, then slower, then stopped
+  times: reply limit 3s (decided 10s), retry gaps 3/6/9/12s (decided 10/60/300/1800s), test every 5s (decided 60s)
+  limits: 2 at once per app, 10 in total; worker pools: Prisma 6, pg-boss 4
+  -- just after the third failed try in a row (+14.4s)
+  pair stripe->orders: paused, failures in a row 3, pause number 1, test job yes
+    evt-001: waiting, job no, tries left 3 | normal failure 500 +6.6s | normal failure 500 +11.1s
+    evt-002: waiting, job no, tries left 4 | normal failure 500 +7.5s
+    evt-003: waiting, job no, tries left 4 | normal failure 500 +10.3s
+  pg-boss jobs not finished: 1 (waiting 1, to retry 0, running 0; of them tests 1)
+  app orders received: evt-001 +7.0s, evt-002 +7.8s, evt-003 +10.6s, evt-001 +11.4s
+  -- two more events arrived during the pause (+19.4s)
+  pair stripe->orders: paused, failures in a row 3, pause number 1, test job yes
+    evt-001: waiting, job no, tries left 3 | normal failure 500 +6.6s | normal failure 500 +11.1s | test failure 500 +16.8s
+    evt-002: waiting, job no, tries left 4 | normal failure 500 +7.5s
+    evt-003: waiting, job no, tries left 4 | normal failure 500 +10.3s
+    late-001: waiting, job no, tries left 5 | no tries
+    late-002: waiting, job no, tries left 5 | no tries
+  pg-boss jobs not finished: 1 (waiting 1, to retry 0, running 0; of them tests 1)
+  app orders received: evt-001 +7.0s, evt-002 +7.8s, evt-003 +10.6s, evt-001 +11.4s, evt-001 +17.1s
+  now watching tests until they stop. Decided: every 60s, after 1800s every 300s, stop after 259200s.
+  Shortened here: every 5s, after 30s every 10s, stop after 60s.
+  tests, as "event, seconds since the pause started": evt-001 5.0 | evt-002 11.3 | evt-003 17.7 | late-001 24.1 | late-002 30.4 | evt-001 41.9 | evt-002 53.2
+  requests the app received after the pause started: 7, of them tests: 7, normal tries started after the pause: 0
+  no two tests in a row used the same event: true; all 5 held events were used: true
+  -- after testing stopped (+79.3s)
+  pair stripe->orders: paused, failures in a row 3, pause number 1, test job no, testing stopped
+    evt-001: waiting, job no, tries left 3 | normal failure 500 +6.6s | normal failure 500 +11.1s | test failure 500 +16.8s | test failure 500 +53.7s
+    evt-002: waiting, job no, tries left 4 | normal failure 500 +7.5s | test failure 500 +23.1s | test failure 500 +65.0s
+    evt-003: waiting, job no, tries left 4 | normal failure 500 +10.3s | test failure 500 +29.5s
+    late-001: waiting, job no, tries left 5 | test failure 500 +36.0s
+    late-002: waiting, job no, tries left 5 | test failure 500 +42.2s
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  app orders received: evt-001 +7.0s, evt-002 +7.8s, evt-003 +10.6s, evt-001 +11.4s, evt-001 +17.1s, evt-002 +23.5s, evt-003 +29.8s, late-001 +36.3s, late-002 +42.5s, evt-001 +54.1s, evt-002 +65.3s
+  CHECK passed: 11 requests each match one recorded try, 11 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  worker stopped. Most database connections it held: Prisma 2, pg-boss 4, together 6
+CASE 4 PASSED: The pause: held events, one test per interval, a different event each time, then slower, then stopped
+

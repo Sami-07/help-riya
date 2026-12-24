@@ -1,0 +1,28 @@
+CASE 9: A slow app beside a healthy one, 100 events each
+  times: reply limit 3s (decided 10s), retry gaps 3/6/9/12s (decided 10/60/300/1800s), test every 5s (decided 60s)
+  limits: 2 at once per app, 10 in total; worker pools: Prisma 6, pg-boss 4
+  "slow" answers OK after 1.5s (real 5s), "too slow" after 4.5s (real 15s), and the worker waits 3s (real 10s)
+  all 200 events for the two slow apps were saved by +27.9s, before the worker starts, so both have a full backlog
+  -- after (+236.5s)
+  pair github->tooslow: paused, failures in a row 3, pause number 1, test job no, testing stopped
+    deliveries: 100 in all, delivered 0, stuck 0, waiting with a job 0, waiting with no job (held) 100; tries recorded 9
+  pair shopify->slow: sending, failures in a row 0, pause number 0, test job no
+    deliveries: 100 in all, delivered 100, stuck 0, waiting with a job 0, waiting with no job (held) 0; tries recorded 100
+  pair stripe->healthy: sending, failures in a row 0, pause number 0, test job no
+    deliveries: 92 in all, delivered 92, stuck 0, waiting with a job 0, waiting with no job (held) 0; tries recorded 92
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  healthy app: 92 events, seconds from saved to received: fastest 1.0, middle 1.2, 95 in 100 within 1.6, slowest 1.9
+  most requests the worker had open at once, measured at the apps: healthy 1, slow 2, too slow 2, all together 5
+  limits: 2 per app, 10 in total. Three apps at 2 each is 6, so the total limit was not what held them here.
+  slow app: each of its 100 events received exactly once: true
+  too slow app: its pair is paused after 3 tries in a row got no reply in time
+  CHECK passed: 201 requests each match one recorded try, 201 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  -- second half: what happens when the total limit is reached
+  worker stopped. Most database connections it held: Prisma 5, pg-boss 4, together 9
+  for this half only the total limit is 2, the same as the limit per app, so one slow app can fill it
+  the 5 healthy events waited 38.9s, 39.2s, 40.1s, 40.5s, 40.8s. The slow app got its last event at +64.6s, the healthy app its first at +67.8s.
+  most open at once: slow 2, all together 2
+  CHECK passed: 25 requests each match one recorded try, 25 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  worker stopped. Most database connections it held: Prisma 2, pg-boss 4, together 6
+CASE 9 PASSED: A slow app beside a healthy one, 100 events each
+

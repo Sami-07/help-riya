@@ -1,0 +1,114 @@
+// THROWAWAY PROTOTYPE for ticket 25. Tables live in a scratch schema that is dropped at the end.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated"
+}
+
+datasource db {
+  provider = "postgresql"
+  schemas  = ["prototype_wipe_me"]
+}
+
+enum PairState {
+  sending
+  paused
+
+  @@schema("prototype_wipe_me")
+}
+
+enum DeliveryState {
+  waiting
+  delivered
+  stuck
+
+  @@schema("prototype_wipe_me")
+}
+
+enum TryKind {
+  normal
+  test
+
+  @@schema("prototype_wipe_me")
+}
+
+enum TryOutcome {
+  success
+  failure
+  no_reply_recorded
+
+  @@schema("prototype_wipe_me")
+}
+
+model App {
+  id    String @id
+  url   String
+  pairs Pair[]
+
+  @@schema("prototype_wipe_me")
+}
+
+model Pair {
+  id                String     @id
+  sender            String
+  appId             String
+  app               App        @relation(fields: [appId], references: [id])
+  state             PairState  @default(sending)
+  failuresInARow    Int        @default(0)
+  // Riya's own pause covers every pair of the app, so it is kept on each pair.
+  handPaused        Boolean    @default(false)
+  pausedAt          DateTime?
+  // Goes up at every pause. A try remembers the number it started under, which is how a late reply is told apart.
+  pauseNumber       Int        @default(0)
+  testJobId         String?
+  lastTestedSeq     Int        @default(0)
+  testingStoppedAt  DateTime?
+  deliveries        Delivery[]
+
+  @@schema("prototype_wipe_me")
+}
+
+model Event {
+  id         String     @id
+  sender     String
+  payload    Json
+  receivedAt DateTime   @default(now())
+  deliveries Delivery[]
+
+  @@schema("prototype_wipe_me")
+}
+
+model Delivery {
+  id        String        @id @default(uuid())
+  seq       Int           @unique @default(autoincrement())
+  eventId   String
+  event     Event         @relation(fields: [eventId], references: [id])
+  pairId    String
+  pair      Pair          @relation(fields: [pairId], references: [id])
+  state     DeliveryState @default(waiting)
+  triesLeft Int           @default(5)
+  resends   Int           @default(0)
+  // The one pg-boss job that will send this delivery next. Empty while the delivery is held, delivered or stuck.
+  jobId     String?
+  tries     Try[]
+
+  @@index([pairId, state])
+  @@schema("prototype_wipe_me")
+}
+
+model Try {
+  id          String      @id @default(uuid())
+  deliveryId  String
+  delivery    Delivery    @relation(fields: [deliveryId], references: [id])
+  kind        TryKind
+  afterResend Int
+  pauseNumber Int
+  startedAt   DateTime    @default(now())
+  finishedAt  DateTime?
+  outcome     TryOutcome?
+  statusCode  Int?
+  note        String?
+
+  @@index([deliveryId])
+  @@schema("prototype_wipe_me")
+}

@@ -1,0 +1,22 @@
+{
+  "name": "prototype-pg-boss",
+  "private": true,
+  "type": "module",
+  "description": "THROWAWAY PROTOTYPE for ticket 25. Never merged. Not the product.",
+  "scripts": {
+    "cases": "node --env-file=../.env --import tsx run.ts"
+  },
+  "dependencies": {
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "pg": "8.23.1",
+    "pg-boss": "12.43.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
+    "prisma": "7.10.1",
+    "tsx": "4.23.16",
+    "typescript": "7.1.2"
+  }
+}

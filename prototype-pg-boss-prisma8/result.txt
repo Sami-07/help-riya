@@ -1,0 +1,6 @@
+1. pg-boss's own Prisma adapter, fromPrisma(tx), inside a Prisma 8 transaction
+   failed: tx.$queryRawUnsafe is not a function
+   after: {"notes":0,"jobs":0}
+2. Prisma 8 and pg-boss given the same pg connection, with begin and commit sent by us
+   after rollback: {"notes":0,"jobs":0}
+   after commit: {"notes":1,"jobs":1}

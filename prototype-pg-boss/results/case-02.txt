@@ -1,0 +1,12 @@
+CASE 2: A delivery that works
+  times: reply limit 3s (decided 10s), retry gaps 3/6/9/12s (decided 10/60/300/1800s), test every 5s (decided 60s)
+  limits: 2 at once per app, 10 in total; worker pools: Prisma 6, pg-boss 4
+  -- after (+9.3s)
+  pair stripe->orders: sending, failures in a row 0, pause number 0, test job no
+    evt-1: delivered, job no, tries left 4 | normal success 200 +6.2s
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  app orders received: evt-1 +6.6s
+  CHECK passed: 1 requests each match one recorded try, 1 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  worker stopped. Most database connections it held: Prisma 1, pg-boss 4, together 5
+CASE 2 PASSED: A delivery that works
+

@@ -1,0 +1,34 @@
+CASE 5: Coming back: a test is accepted, the pair resumes, held events go out
+  times: reply limit 3s (decided 10s), retry gaps 3/6/9/12s (decided 10/60/300/1800s), test every 5s (decided 60s)
+  limits: 2 at once per app, 10 in total; worker pools: Prisma 6, pg-boss 4
+  -- paused with 8 events held (+14.1s)
+  pair stripe->orders: paused, failures in a row 3, pause number 1, test job yes
+    evt-001: waiting, job no, tries left 3 | normal failure 500 +6.3s | normal failure 500 +10.9s
+    evt-002: waiting, job no, tries left 4 | normal failure 500 +7.2s
+    evt-003: waiting, job no, tries left 4 | normal failure 500 +10.1s
+    evt-004: waiting, job no, tries left 5 | no tries
+    evt-005: waiting, job no, tries left 5 | no tries
+    evt-006: waiting, job no, tries left 5 | no tries
+    evt-007: waiting, job no, tries left 5 | no tries
+    evt-008: waiting, job no, tries left 5 | no tries
+  pg-boss jobs not finished: 1 (waiting 1, to retry 0, running 0; of them tests 1)
+  app orders received: evt-001 +6.6s, evt-002 +7.5s, evt-003 +10.4s, evt-001 +11.2s
+  the app is switched to working at +14.7s
+  -- after (+31.4s)
+  pair stripe->orders: sending, failures in a row 0, pause number 1, test job no
+    evt-001: delivered, job no, tries left 3 | normal failure 500 +6.3s | normal failure 500 +10.9s | test success 200 +16.5s
+    evt-002: delivered, job no, tries left 4 | normal failure 500 +7.2s | normal success 200 +19.0s
+    evt-003: delivered, job no, tries left 4 | normal failure 500 +10.1s | normal success 200 +19.8s
+    evt-004: delivered, job no, tries left 4 | normal success 200 +22.0s
+    evt-005: delivered, job no, tries left 4 | normal success 200 +22.8s
+    evt-006: delivered, job no, tries left 4 | normal success 200 +25.0s
+    evt-007: delivered, job no, tries left 4 | normal success 200 +25.8s
+    evt-008: delivered, job no, tries left 4 | normal success 200 +28.0s
+  pg-boss jobs not finished: 0 (waiting 0, to retry 0, running 0; of them tests 0)
+  app orders received: evt-001 +6.6s, evt-002 +7.5s, evt-003 +10.4s, evt-001 +11.2s, evt-001 +16.8s, evt-002 +19.3s, evt-003 +20.1s, evt-004 +22.3s, evt-005 +23.1s, evt-006 +25.3s, evt-007 +26.1s, evt-008 +28.3s
+  order the events went out in after the switch: evt-001, evt-002, evt-003, evt-004, evt-005, evt-006, evt-007, evt-008
+  oldest first after the test, which is the first one: true (2 go out at a time, so neighbours may swap)
+  CHECK passed: 12 requests each match one recorded try, 12 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  worker stopped. Most database connections it held: Prisma 2, pg-boss 4, together 6
+CASE 5 PASSED: Coming back: a test is accepted, the pair resumes, held events go out
+

@@ -1,0 +1,30 @@
+CASE 7: A late reply does not change the count or the pause
+  times: reply limit 3s (decided 10s), retry gaps 3/6/9/12s (decided 10/60/300/1800s), test every 5s (decided 60s)
+  limits: 2 at once per app, 10 in total; worker pools: Prisma 6, pg-boss 4
+  for this case only: the worker waits up to 30s for a reply and runs 4 at once per app, so two slow requests can be in the air while three fast ones fail
+  -- paused, with two requests still in the air (+17.0s)
+  pair stripe->orders: paused, failures in a row 3, pause number 1, test job yes
+    slow-ok: waiting, job yes, tries left 4 | normal IN THE AIR +6.2s
+    slow-fail: waiting, job yes, tries left 4 | normal IN THE AIR +7.2s
+    fail-001: waiting, job no, tries left 3 | normal failure 500 +10.4s | normal failure 500 +14.8s
+    fail-003: waiting, job no, tries left 4 | normal failure 500 +11.2s
+    fail-002: waiting, job no, tries left 4 | normal failure 500 +14.0s
+  pg-boss jobs not finished: 3 (waiting 1, to retry 0, running 2; of them tests 1)
+  app orders received: slow-ok +6.6s, slow-fail +7.5s, fail-001 +10.7s, fail-003 +11.5s, fail-002 +14.3s, fail-001 +15.1s
+  -- after both late replies were recorded (+25.0s)
+  pair stripe->orders: paused, failures in a row 3, pause number 1, test job yes
+    slow-ok: delivered, job no, tries left 4 | normal success 200 +6.2s
+    slow-fail: waiting, job no, tries left 4 | normal failure 500 +7.2s
+    fail-001: waiting, job no, tries left 3 | normal failure 500 +10.4s | normal failure 500 +14.8s | test failure 500 +20.5s
+    fail-003: waiting, job no, tries left 4 | normal failure 500 +11.2s
+    fail-002: waiting, job no, tries left 4 | normal failure 500 +14.0s
+  pg-boss jobs not finished: 1 (waiting 1, to retry 0, running 0; of them tests 1)
+  app orders received: slow-ok +6.6s, slow-fail +7.5s, fail-001 +10.7s, fail-003 +11.5s, fail-002 +14.3s, fail-001 +15.1s, fail-001 +20.8s
+  pair before the late replies: paused, count 3, pause number 1, paused at +15.5s
+  pair after the late replies:  paused, count 3, pause number 1, paused at +15.5s  -> unchanged: true
+  slow-ok: delivered, its try: success, recorded at +20.9s
+  slow-fail: waiting, job no (held), its try: failure
+  CHECK passed: 7 requests each match one recorded try, 7 tries with an outcome each match one request, no delivery is left with nothing to send it, no job is left for a finished delivery
+  worker stopped. Most database connections it held: Prisma 2, pg-boss 4, together 6
+CASE 7 PASSED: A late reply does not change the count or the pause
+
