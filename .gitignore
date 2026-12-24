@@ -2,3 +2,5 @@ instructions.md
 .claude/worktrees/
 .env*
 !.env.example
+node_modules/
+database/generated/

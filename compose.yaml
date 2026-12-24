@@ -1,0 +1,12 @@
+name: catchup
+services:
+  postgres:
+    image: postgres:17
+    ports:
+      - 127.0.0.1:15432:5432
+    environment:
+      POSTGRES_PASSWORD: postgres
+    healthcheck:
+      test: pg_isready --username postgres --host 127.0.0.1
+      interval: 1s
+      retries: 60

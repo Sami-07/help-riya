@@ -1,0 +1,29 @@
+{
+  "name": "catchup",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.9.0",
+  "engines": {
+    "node": "22.x"
+  },
+  "scripts": {
+    "test": "docker compose up --detach --wait && vitest run",
+    "typecheck": "tsc",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
+    "database": "workspace:*",
+    "eslint": "^10.17.0",
+    "pg": "^8.23.1",
+    "prettier": "3.10.3",
+    "receiver": "workspace:*",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.77.0",
+    "vitest": "^5.1.2"
+  }
+}
