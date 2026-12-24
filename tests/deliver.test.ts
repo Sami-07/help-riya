@@ -18,6 +18,7 @@ import {
   test,
 } from "vitest";
 import { checkNothingDisagrees } from "./check-nothing-disagrees.ts";
+import { openGate } from "./gate.ts";
 import { createOwnDatabase } from "./own-database.ts";
 import { playApps } from "./play-apps.ts";
 import { startWorker } from "./start-worker.ts";
@@ -580,6 +581,107 @@ test("a try that the database refuses to start is started again without a rush",
     state: "delivered",
     triesLeft: 4,
   });
+});
+
+test("a reply is still saved when the database was away for longer than the 20 seconds of a job", async () => {
+  const [app, lastTry] = [apps.add(), apps.add()];
+  const { post, events, finished } = await sendTo([app.url, lastTry.url]);
+  await post();
+  await prisma.delivery.updateMany({
+    where: { app: { url: lastTry.url } },
+    data: { triesLeft: 1 },
+  });
+  // Refuses the saving for longer than the cut, so that pg-boss gives the jobs out again before the replies are saved.
+  await pool.query(`
+    create function refuse() returns trigger language plpgsql as $$ begin raise 'refused by the test'; end $$;
+    create trigger refuse before update on "Try" for each row when (new.outcome = 'success') execute function refuse()`);
+  const gate = await openGate(databaseUrl);
+  const answer = { status: 200, afterMs: 500 };
+  app.answer = lastTry.answer = () => answer;
+  worker = await startWorker(gate.url);
+  try {
+    await until(() => app.open + lastTry.open === 2);
+    gate.shut();
+    await sleep(21_000);
+    gate.open();
+    await until(async () => {
+      const { rows } = await pool.query(
+        "select id from pgboss.job where state = 'active' and retry_count > 0",
+      );
+      return rows.length === 2;
+    });
+    await sleep(500);
+  } finally {
+    await pool.query("drop function refuse cascade");
+  }
+  await finished();
+  await until(async () => (await openJobs()).length === 0);
+  await worker.stop();
+  await gate.close();
+
+  expect([app.requests.length, lastTry.requests.length]).toEqual([1, 1]);
+  const [event] = await events();
+  for (const delivery of event?.deliveries ?? [])
+    expect(delivery).toMatchObject({
+      state: "delivered",
+      tries: [{ outcome: "success", replyCode: 200 }],
+    });
+}, 60_000);
+
+test("events that waited 21 days for a stopped worker are all delivered", async () => {
+  const app = apps.add();
+  const { post, finished } = await sendTo([app.url]);
+  for (let sent = 0; sent < 10; sent += 1) await post();
+  await pool.query(`
+    update pgboss.job set start_after = start_after - interval '21 days',
+      created_on = created_on - interval '21 days', keep_until = keep_until - interval '21 days';
+    update pgboss.queue set maintain_on = now() - interval '21 days'`);
+  await runWorker();
+  await finished();
+
+  expect(app.requests).toHaveLength(10);
+});
+
+test("a job that the delivery does not expect sends nothing", async () => {
+  const working = apps.add();
+  const failing = apps.add();
+  failing.switch = "failing";
+  const { post, events } = await sendTo([working.url, failing.url]);
+  await runWorker({ secondsBetweenTries: [600, 600, 600, 600] });
+  await post();
+  const triesOf = async () =>
+    (await events())[0]?.deliveries.map(({ tries }) => tries[0]?.outcome);
+  await expect.poll(triesOf).toEqual(["success", "failure"]);
+
+  const [event] = await events();
+  for (const { id } of event?.deliveries ?? [])
+    await pool.query(
+      "insert into pgboss.job (name, data) values ('deliveries', $1)",
+      [{ deliveryId: id }],
+    );
+  // Only the failing app's next try, 10 minutes from now, is left.
+  await until(async () => (await openJobs()).length === 1);
+
+  expect(working.requests).toHaveLength(1);
+  expect(failing.requests).toHaveLength(1);
+  expect(await events()).toEqual([event]);
+});
+
+test("a password in an app's URL does not end up in the reason of a try", async () => {
+  const app = apps.add();
+  const { post, onlyDelivery } = await sendTo([
+    app.url.replace("http://", "http://riya:s3cret@"),
+  ]);
+  await runWorker({ secondsBetweenTries: [600, 600, 600, 600] });
+  await post();
+  await until(
+    async () => (await onlyDelivery()).delivery.tries[0]?.outcome === "failure",
+  );
+
+  expect((await onlyDelivery()).delivery.tries[0]?.reason).toBe(
+    "the app's URL has a user name or password in it, and those cannot be sent",
+  );
+  expect(worker?.errors()).not.toContain("s3cret");
 });
 
 test("a slow app with 100 events waiting does not hold up a healthy one", async () => {

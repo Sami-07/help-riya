@@ -41,7 +41,7 @@ export async function send(event: SavedEvent, url: string) {
     return {
       outcome: "failure" as const,
       replyCode: null,
-      reason: inWords(error, signal),
+      reason: inWords(error, url, signal),
       replyText: null,
       startedAt,
       finishedAt: new Date(),
@@ -81,7 +81,11 @@ async function readStart(body: ReadableStream<Uint8Array> | null) {
     .join("");
 }
 
-function inWords(error: unknown, signal: AbortSignal) {
+function inWords(error: unknown, url: string, signal: AbortSignal) {
+  // fetch refuses such a URL, and its message repeats the password.
+  const { username, password } = URL.parse(url) ?? {};
+  if (username || password)
+    return "the app's URL has a user name or password in it, and those cannot be sent";
   const cause = error instanceof Error ? (error.cause ?? error) : error;
   const code =
     cause instanceof Error && "code" in cause ? String(cause.code) : "";
@@ -92,6 +96,10 @@ function inWords(error: unknown, signal: AbortSignal) {
       return "the connection was refused";
     case "ENOTFOUND":
       return "the address was not found";
+    case "ETIMEDOUT":
+    case "ENETUNREACH":
+    case "EHOSTUNREACH":
+      return "the address could not be reached";
     case "ECONNRESET":
     case "UND_ERR_SOCKET":
       return "the connection was closed before an answer";

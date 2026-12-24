@@ -1,3 +1,4 @@
+import { setDefaultAutoSelectFamilyAttemptTimeout } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   connectionTo,
@@ -45,6 +46,9 @@ boss.on("error", (error) => {
 boss.on("warning", (warning) => {
   console.error("pg-boss warns:", warning.message);
 });
+
+// Node gives each address of an app only 250 ms to connect, which is too little for an app far away.
+setDefaultAutoSelectFamilyAttemptTimeout(3_000);
 
 await boss.start();
 await boss.work<DeliveryJob>(

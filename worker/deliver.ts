@@ -10,12 +10,19 @@ const ASK_DATABASE_AGAIN_AFTER_MS = 1_000;
 // 33 sends share 6 connections, so a step may have to wait for one.
 const TRANSACTION = { maxWait: 5_000, timeout: 5_000 };
 
+// The deliveries this worker is sending, or whose reply it is still saving.
+const underWay = new Map<string, Promise<void>>();
+
 /** One try: save that it started, send the event, save how it went. No transaction is open while the app is asked. */
 export async function deliver(
   prisma: ReturnType<typeof createPrisma>,
   boss: PgBoss,
   job: Job<DeliveryJob>,
 ) {
+  const { deliveryId } = job.data;
+  // pg-boss gives a job out again after 20 seconds, also when this worker is alive and still holds the reply.
+  await underWay.get(deliveryId);
+
   const started = await start(prisma, job).catch(async (error: unknown) => {
     console.error("A try was not started:", error);
     // pg-boss gives a failed job out again at once.
@@ -23,15 +30,26 @@ export async function deliver(
     throw error;
   });
   if (!started) return;
-  const result = await send(started.event, started.url);
 
+  const sending = sendAndSave(prisma, boss, job, started);
+  underWay.set(deliveryId, sending);
+  await sending;
+  underWay.delete(deliveryId);
+}
+
+async function sendAndSave(
+  prisma: ReturnType<typeof createPrisma>,
+  boss: PgBoss,
+  job: Job<DeliveryJob>,
+  { tryId, event, url }: NonNullable<Awaited<ReturnType<typeof start>>>,
+) {
+  const result = await send(event, url);
   // The app has the event by now. Saving again is safe, and giving up would send it a second time.
   for (;;) {
     try {
-      await finish(prisma, boss, job, started.tryId, result);
+      await finish(prisma, boss, job, tryId, result);
       return;
     } catch (error) {
-      if (job.signal.aborted) throw error;
       console.error("A reply was not saved, saving it again:", error);
       await sleep(ASK_DATABASE_AGAIN_AFTER_MS);
     }
