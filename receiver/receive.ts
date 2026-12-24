@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { attachDatabasePool, waitUntil } from "@vercel/functions";
-import { connectionTo, createPrisma } from "database/client";
+import { createPrisma, openPool } from "database/client";
 import { DELIVERY_QUEUE, type DeliveryJob } from "database/queue";
 import { rules } from "database/rules";
-import pg from "pg";
 import { fromPrisma, PgBoss } from "pg-boss";
 import { readEvent } from "./read-event.ts";
 
@@ -12,26 +11,24 @@ const REACH_POSTGRES_WITHIN_MS = 3_000;
 const TRY_POSTGRES_AGAIN_AFTER_MS = 250;
 // Shopify counts an answer after 5 seconds as a failure.
 const ANSWER_WITHIN_MS = 4_500;
+// Earlier than the answer, so that a commit sent at the last moment normally lands before the sender is told 503.
+const COMMIT_WITHIN_MS = 4_000;
 // A query config, so that only this query gets the short limit.
 const PING = { text: "select 1", query_timeout: 1_000 };
 
 export function createReceiver(connectionString: string) {
-  const pool = new pg.Pool({
-    ...connectionTo(connectionString),
+  const limits = {
     connectionTimeoutMillis: REACH_POSTGRES_WITHIN_MS,
     query_timeout: REACH_POSTGRES_WITHIN_MS,
-  });
+  };
+  const pool = openPool(connectionString, limits);
+  // pg-boss may look a queue up while each connection of the other pool is held by a save that waits for the answer.
+  const queuePool = openPool(connectionString, { ...limits, max: 1 });
   attachDatabasePool(pool);
-  pool.on("error", (error) => {
-    console.error("A database connection was lost:", error);
-  });
-  // Prisma gives a connection back after a rollback that got no answer. The next save would commit the one still open on it.
-  pool.on("release", (_error, client) => {
-    if (client.getTransactionStatus() !== "I") void client.end();
-  });
+  attachDatabasePool(queuePool);
   const prisma = createPrisma(pool);
   const boss = new PgBoss({
-    db: { executeSql: (text, values) => pool.query(text, values) },
+    db: { executeSql: (text, values) => queuePool.query(text, values) },
     migrate: false,
     supervise: false,
     schedule: false,
@@ -121,8 +118,9 @@ export function createReceiver(connectionString: string) {
           })),
           { db: fromPrisma(tx) },
         );
-        // The sender has been told 503 by now, so it will send this event again.
-        if (Date.now() > receivedAt.getTime() + ANSWER_WITHIN_MS)
+        // The sender is about to be told 503 and will send this event again. A commit that then takes longer than
+        // the time left can still save it twice.
+        if (Date.now() > receivedAt.getTime() + COMMIT_WITHIN_MS)
           throw new Error("Saving took too long");
       },
       { maxWait: ANSWER_WITHIN_MS, timeout: ANSWER_WITHIN_MS },
@@ -168,7 +166,7 @@ export function createReceiver(connectionString: string) {
     close: async () => {
       await boss.stop();
       await prisma.$disconnect();
-      await pool.end();
+      await Promise.all([pool.end(), queuePool.end()]);
     },
   };
 }

@@ -384,6 +384,23 @@ test("a save that Postgres holds up is answered with a 503 in under 5 seconds an
   expect(await eventsOf(sender.id)).toEqual([]);
 });
 
+test("a save whose commit is still on its way at 4.5 seconds is not kept after the 503", async () => {
+  const { sender } = await newRoute();
+  await pool.query(`
+    create function dawdle() returns trigger language plpgsql as $$ begin perform pg_sleep(tg_argv[0]::float); return new; end $$;
+    create trigger dawdle before insert on "Event" for each row execute function dawdle(2.1);
+    create trigger dawdle before insert on "Delivery" for each row execute function dawdle(2.1);
+    create constraint trigger dawdle_at_commit after insert on "Event" deferrable initially deferred
+      for each row execute function dawdle(0.6)`);
+  try {
+    expect((await post(`/stripe/${sender.token}`, "{}")).status).toBe(503);
+    await sleep(1_000);
+  } finally {
+    await pool.query("drop function dawdle cascade");
+  }
+  expect(await eventsOf(sender.id)).toEqual([]);
+});
+
 test("a body that arrives too slowly is answered with a 503 in under 5 seconds and is not saved later", async () => {
   const { sender } = await newRoute();
   const upload = httpRequest(`${served.url}/stripe/${sender.token}`, {
@@ -515,6 +532,7 @@ describe("when the connection to Postgres is bad", () => {
   async function listenInFrontOfPostgres(port = 0) {
     const connections = new Set<() => void>();
     let silenceOn: string | undefined;
+    let cutOn: string | undefined;
     const proxy = await listen((socket) => {
       const postgres = connect(
         Number(new URL(inject("databaseUrl")).port),
@@ -525,6 +543,11 @@ describe("when the connection to Postgres is bad", () => {
       postgres.on("error", () => socket.destroy());
       socket.on("close", () => postgres.destroy());
       socket.on("data", (data) => {
+        if (cutOn && data.includes(cutOn)) {
+          cutOn = undefined;
+          socket.destroy();
+          return;
+        }
         if (silenceOn && data.includes(silenceOn)) silent = true;
         if (!silent) postgres.write(data);
       });
@@ -539,6 +562,9 @@ describe("when the connection to Postgres is bad", () => {
       },
       silenceConnectionsThatSend: (sql: string | undefined) => {
         silenceOn = sql;
+      },
+      cutNextConnectionThatSends: (sql: string) => {
+        cutOn = sql;
       },
     };
   }
@@ -605,6 +631,21 @@ describe("when the connection to Postgres is bad", () => {
       await proxy.close();
     },
   );
+
+  test("10 events at once are saved although the query that loads the queues failed at the start", async () => {
+    const { sender } = await newRoute();
+    const proxy = await listenInFrontOfPostgres();
+    const receiver = await receiverThrough(proxy.port);
+    proxy.cutNextConnectionThatSends("FROM pgboss.queue");
+
+    const answers = await Promise.all(
+      Array.from({ length: 10 }, () => receiver.post(sender.token)),
+    );
+    expect(answers.map(({ status }) => status)).toEqual(Array(10).fill(200));
+
+    await receiver.close();
+    await proxy.close();
+  });
 
   test("connections that went silent in the middle of a save are replaced too", async () => {
     const { sender } = await newRoute();
