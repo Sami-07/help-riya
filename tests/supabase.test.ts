@@ -1,5 +1,4 @@
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import {
   cpSync,
   mkdtempSync,
@@ -16,52 +15,33 @@ import { serve } from "receiver/serve";
 import { expect, test } from "vitest";
 import { checkNothingDisagrees } from "./check-nothing-disagrees.ts";
 import { playApps } from "./play-apps.ts";
+import { inScratchSchemas } from "./scratch-schemas.ts";
 import { startWorker } from "./start-worker.ts";
 
 /**
  * The one test that goes to the real Supabase database, with the URLs in `.env`. It is run by hand:
- * `SUPABASE_RUN=1 pnpm vitest run tests/supabase.test.ts`. It works in two schemas of its own and drops them.
+ * `SUPABASE_RUN=1 pnpm vitest run tests/supabase.test.ts`. See `inScratchSchemas` for what it may touch.
  */
 test.runIf(process.env.SUPABASE_RUN)(
   "events are saved through port 6543 and delivered through port 5432",
   async () => {
     if (!process.env.DIRECT_URL) process.loadEnvFile(".env");
-    const scratch = `scratch_${randomBytes(4).toString("hex")}`;
-    const pooled = inSchema(process.env.DATABASE_URL, scratch);
-    const direct = inSchema(process.env.DIRECT_URL, scratch);
-    const schemas = schemasOf(direct);
-    const pool = openPool(direct, { max: 2 });
-    const listSchemas = async () => {
-      const { rows } = await pool.query<{ nspname: string }>(
-        "select nspname from pg_namespace where nspname !~ '^pg_(toast_)?temp_' order by nspname",
-      );
-      return rows.map(({ nspname }) => nspname);
-    };
-    const before = await listSchemas();
+    const { DATABASE_URL: pooled, DIRECT_URL: direct } = process.env;
+    if (!pooled || !direct)
+      throw new Error("A database URL is missing from .env");
+    const { before, after } = await inScratchSchemas(
+      { pooled, direct },
+      async (scratch, pool) => {
+        migrate(scratch.direct);
+        await deliverThroughBothPorts(scratch.pooled, scratch.direct, pool);
+      },
+    );
     console.log("Schemas before:", before.join(", "));
-
-    try {
-      migrate(direct);
-      expect(await listSchemas()).toEqual(
-        [...before, schemas.tables, schemas.queue].sort(),
-      );
-      await deliverThroughBothPorts(pooled, direct, pool);
-    } finally {
-      await pool.query(`drop schema if exists ${schemas.tables} cascade`);
-      await pool.query(`drop schema if exists ${schemas.queue} cascade`);
-      const after = await listSchemas();
-      console.log("Schemas after:", after.join(", "));
-      await pool.end();
-      expect(after).toEqual(before);
-    }
+    console.log("Schemas after: ", after.join(", "));
+    expect(after).toEqual(before);
   },
   180_000,
 );
-
-function inSchema(databaseUrl: string | undefined, schema: string) {
-  if (!databaseUrl) throw new Error("A database URL is missing from .env");
-  return `${databaseUrl}&schema=${schema}`;
-}
 
 function migrate(databaseUrl: string) {
   const env = { ...process.env, DIRECT_URL: databaseUrl, DO_NOT_TRACK: "1" };
