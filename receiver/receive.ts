@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { createPrisma } from 'database/client'
+import { connectionTo, createPrisma } from 'database/client'
 import { DELIVERY_QUEUE, type DeliveryJob } from 'database/queue'
 import { rules } from 'database/rules'
 import pg from 'pg'
@@ -11,11 +11,21 @@ const REACH_POSTGRES_WITHIN_MS = 3_000
 const TRY_POSTGRES_AGAIN_AFTER_MS = 250
 // Shopify counts an answer after 5 seconds as a failure.
 const ANSWER_WITHIN_MS = 4_500
+// Vercel's credential for this project, which it adds to each request. It is not the sender's and must not be stored.
+const VERCEL_TOKEN_HEADER = 'x-vercel-oidc-token'
 
 export function createReceiver(connectionString: string) {
-  const pool = new pg.Pool({ connectionString, connectionTimeoutMillis: REACH_POSTGRES_WITHIN_MS })
+  const pool = new pg.Pool({
+    ...connectionTo(connectionString),
+    connectionTimeoutMillis: REACH_POSTGRES_WITHIN_MS,
+    query_timeout: REACH_POSTGRES_WITHIN_MS,
+  })
   pool.on('error', (error) => {
     console.error('A database connection was lost:', error)
+  })
+  // Prisma gives a connection back after a rollback that got no answer. Ending it here keeps the pool from using it again.
+  pool.on('release', (_error, client) => {
+    if (client.getTransactionStatus() !== 'I') void client.end()
   })
   const prisma = createPrisma(pool)
   const boss = new PgBoss({
@@ -47,8 +57,9 @@ export function createReceiver(connectionString: string) {
     }
   }
 
-  async function save(kind: string, token: string, headers: Headers, body: Uint8Array<ArrayBuffer>, receivedAt: Date) {
-    const answerBy = Date.now() + ANSWER_WITHIN_MS
+  async function save(kind: string, token: string, request: Request, receivedAt: Date) {
+    const { headers } = request
+    const body = new Uint8Array(await request.arrayBuffer())
     const sender = await findSender(token)
     if (sender?.kind !== kind) return false
 
@@ -60,7 +71,7 @@ export function createReceiver(connectionString: string) {
             senderId: sender.id,
             receivedAt,
             body,
-            headers: [...headers],
+            headers: [...headers].filter(([name]) => name !== VERCEL_TOKEN_HEADER),
             ...readEvent(sender.kind, headers, body),
           },
           select: { id: true },
@@ -88,7 +99,7 @@ export function createReceiver(connectionString: string) {
           { db: fromPrisma(tx) },
         )
         // The sender has been told 503 by now, so it will send this event again.
-        if (Date.now() > answerBy) throw new Error('Saving took too long')
+        if (Date.now() > receivedAt.getTime() + ANSWER_WITHIN_MS) throw new Error('Saving took too long')
       },
       { maxWait: ANSWER_WITHIN_MS, timeout: ANSWER_WITHIN_MS },
     )
@@ -104,13 +115,12 @@ export function createReceiver(connectionString: string) {
       const [, kind, token, ...rest] = new URL(request.url).pathname.split('/')
       if (!kind || !token || rest.length > 0) return notFound()
 
-      const body = new Uint8Array(await request.arrayBuffer())
       const answered = new AbortController()
       try {
         const saved = await Promise.race([
-          save(kind, token, request.headers, body, receivedAt),
+          save(kind, token, request, receivedAt),
           sleep(ANSWER_WITHIN_MS, undefined, { signal: answered.signal }).then(() => {
-            throw new Error('Postgres did not answer in time')
+            throw new Error('The event did not arrive and get saved in time')
           }),
         ])
         return saved ? new Response('Received') : notFound()

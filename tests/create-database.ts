@@ -15,7 +15,7 @@ const server = 'postgresql://postgres:postgres@127.0.0.1:15432'
 export default async function createDatabase(project: TestProject) {
   const name = `catchup_test_${randomUUID().replaceAll('-', '')}`
   await onServer(`create database ${name}`)
-  const databaseUrl = `${server}/${name}`
+  const databaseUrl = `${server}/${name}?sslmode=disable`
   execSync('pnpm --filter database run migrate', {
     env: { ...process.env, DIRECT_URL: databaseUrl, DO_NOT_TRACK: '1' },
     stdio: ['ignore', 'ignore', 'inherit'],

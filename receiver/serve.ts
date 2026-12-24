@@ -1,12 +1,11 @@
 import { once } from 'node:events'
 import { createServer, type IncomingMessage } from 'node:http'
-import { buffer } from 'node:stream/consumers'
+import { Readable } from 'node:stream'
 
 /** Serves the receiver over HTTP on this machine. On Vercel the platform does this part. */
 export async function serve(answer: (request: Request) => Promise<Response>, port = 0) {
   const server = createServer((incoming, outgoing) => {
-    toRequest(incoming)
-      .then(answer)
+    answer(toRequest(incoming))
       .then(async (response) => {
         outgoing.writeHead(response.status, Object.fromEntries(response.headers))
         outgoing.end(await response.text())
@@ -27,15 +26,16 @@ export async function serve(answer: (request: Request) => Promise<Response>, por
   }
 }
 
-async function toRequest(incoming: IncomingMessage) {
+function toRequest(incoming: IncomingMessage) {
   const headers = new Headers()
   for (const [name, values] of Object.entries(incoming.headersDistinct)) {
     for (const value of values ?? []) headers.append(name, value)
   }
-  const body = await buffer(incoming)
+  const { method = 'GET' } = incoming
   return new Request(new URL(incoming.url ?? '/', `http://${incoming.headers.host ?? '127.0.0.1'}`), {
-    method: incoming.method ?? 'GET',
+    method,
     headers,
-    body: body.length > 0 ? new Uint8Array(body) : null,
+    body: method === 'GET' || method === 'HEAD' ? null : Readable.toWeb(incoming),
+    duplex: 'half',
   })
 }

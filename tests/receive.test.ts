@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
+import { request as httpRequest, type IncomingMessage } from 'node:http'
 import { connect, createServer, type Socket } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { addApp, addSender, createAccount } from 'database/account'
@@ -113,6 +114,15 @@ test('the body is kept byte for byte, also when it is not text', async () => {
   expect(event?.body).toEqual(body)
   expect(event?.bodyText).toBeNull()
   expect(event?.deliveries).toHaveLength(1)
+})
+
+test("the host's own token is not saved with the sender's headers", async () => {
+  const { sender } = await newRoute()
+  await post(`/stripe/${sender.token}`, '{}', { 'X-Vercel-OIDC-Token': 'secret', 'Stripe-Signature': 't=1,v1=abc' })
+
+  const [event] = await eventsOf(sender.id)
+  expect(JSON.stringify(event?.headers)).toContain('stripe-signature')
+  expect(JSON.stringify(event?.headers)).not.toContain('secret')
 })
 
 test('a body that is not JSON, an event with no email and a repeated event are each saved', async () => {
@@ -248,32 +258,59 @@ test.each([
 
 test('a save that Postgres holds up is answered with a 503 in under 5 seconds and is not saved later', async () => {
   const { sender } = await newRoute()
-  const locker = await pool.connect()
-  await locker.query('begin; lock table "Event"')
+  await pool.query(`
+    create function dawdle() returns trigger language plpgsql as $$ begin perform pg_sleep(2.4); return new; end $$;
+    create trigger dawdle before insert on "Event" for each row execute function dawdle();
+    create trigger dawdle before insert on "Delivery" for each row execute function dawdle()`)
   const startedAt = performance.now()
   try {
     expect((await post(`/stripe/${sender.token}`, '{}')).status).toBe(503)
     expect(performance.now() - startedAt).toBeLessThan(5_000)
+    await sleep(1_000)
   } finally {
-    await locker.query('commit')
-    locker.release()
+    await pool.query('drop function dawdle cascade')
   }
-  await sleep(500)
   expect(await eventsOf(sender.id)).toEqual([])
 })
 
-describe('when Postgres cannot be reached', () => {
-  async function postThrough(databasePort: number, token: string) {
+test('a body that arrives too slowly is answered with a 503 in under 5 seconds and is not saved later', async () => {
+  const { sender } = await newRoute()
+  const upload = httpRequest(`${served.url}/stripe/${sender.token}`, {
+    method: 'POST',
+    headers: { 'Content-Length': 2 },
+  })
+  const startedAt = performance.now()
+  const answered = once(upload, 'response', { signal: AbortSignal.timeout(6_000) })
+  upload.write('{')
+  const [answer] = (await answered) as [IncomingMessage]
+  expect(answer.statusCode).toBe(503)
+  expect(performance.now() - startedAt).toBeLessThan(5_000)
+
+  upload.end('}')
+  await sleep(500)
+  upload.destroy()
+  expect(await eventsOf(sender.id)).toEqual([])
+})
+
+describe('when the connection to Postgres is bad', () => {
+  /** Serves a receiver that reaches Postgres on another port. */
+  async function receiverThrough(databasePort: number, query = '?sslmode=disable') {
     const databaseUrl = new URL(inject('databaseUrl'))
     databaseUrl.port = String(databasePort)
+    databaseUrl.search = query
     const cutOff = createReceiver(databaseUrl.href)
     const { url, close } = await serve(cutOff.fetch)
-    const startedAt = performance.now()
-    const { status } = await fetch(`${url}/stripe/${token}`, { method: 'POST', body: '{}' })
-    const seconds = (performance.now() - startedAt) / 1000
-    await close()
-    await cutOff.close()
-    return { status, seconds }
+    return {
+      async post(token: string) {
+        const startedAt = performance.now()
+        const { status } = await fetch(`${url}/stripe/${token}`, { method: 'POST', body: '{}' })
+        return { status, seconds: (performance.now() - startedAt) / 1000 }
+      },
+      async close() {
+        await close()
+        await cutOff.close()
+      },
+    }
   }
 
   async function listen(onConnection: (socket: Socket) => void, port = 0) {
@@ -295,6 +332,35 @@ describe('when Postgres cannot be reached', () => {
     return { port: address.port, close }
   }
 
+  /** Stands between a receiver and Postgres. A connection it silences stays open and never answers again. */
+  async function listenInFrontOfPostgres(port = 0) {
+    const connections = new Set<() => void>()
+    let silenceOn: string | undefined
+    const proxy = await listen((socket) => {
+      const postgres = connect(Number(new URL(inject('databaseUrl')).port), '127.0.0.1')
+      let silent = false
+      connections.add(() => (silent = true))
+      postgres.on('error', () => socket.destroy())
+      socket.on('close', () => postgres.destroy())
+      socket.on('data', (data) => {
+        if (silenceOn && data.includes(silenceOn)) silent = true
+        if (!silent) postgres.write(data)
+      })
+      postgres.on('data', (data) => {
+        if (!silent) socket.write(data)
+      })
+    }, port)
+    return {
+      ...proxy,
+      silenceOpenConnections: () => {
+        for (const silence of connections) silence()
+      },
+      silenceConnectionsThatSend: (sql: string | undefined) => {
+        silenceOn = sql
+      },
+    }
+  }
+
   async function freePort() {
     const { port, close } = await listen(() => undefined)
     await close()
@@ -303,7 +369,9 @@ describe('when Postgres cannot be reached', () => {
 
   test('it answers 503 after about 3 seconds when the connection is refused', async () => {
     const { sender } = await newRoute()
-    const { status, seconds } = await postThrough(await freePort(), sender.token)
+    const receiver = await receiverThrough(await freePort())
+    const { status, seconds } = await receiver.post(sender.token)
+    await receiver.close()
     expect(status).toBe(503)
     expect(seconds).toBeGreaterThan(2.5)
     expect(seconds).toBeLessThan(4)
@@ -312,7 +380,9 @@ describe('when Postgres cannot be reached', () => {
   test('it answers 503 after about 3 seconds when nothing answers', async () => {
     const { sender } = await newRoute()
     const silent = await listen(() => undefined)
-    const { status, seconds } = await postThrough(silent.port, sender.token)
+    const receiver = await receiverThrough(silent.port)
+    const { status, seconds } = await receiver.post(sender.token)
+    await receiver.close()
     await silent.close()
     expect(status).toBe(503)
     expect(seconds).toBeGreaterThan(2.5)
@@ -322,15 +392,64 @@ describe('when Postgres cannot be reached', () => {
   test('it saves the event when Postgres is back within those 3 seconds', async () => {
     const { sender } = await newRoute()
     const port = await freePort()
-    const answer = postThrough(port, sender.token)
+    const receiver = await receiverThrough(port)
+    const answer = receiver.post(sender.token)
     await sleep(1_000)
-    const back = await listen((socket) => {
-      const postgres = connect(Number(new URL(inject('databaseUrl')).port), '127.0.0.1')
-      postgres.on('error', () => socket.destroy())
-      socket.pipe(postgres).pipe(socket)
-    }, port)
+    const back = await listenInFrontOfPostgres(port)
     expect((await answer).status).toBe(200)
+    await receiver.close()
     await back.close()
     expect(await eventsOf(sender.id)).toHaveLength(1)
+  })
+
+  test('connections that went silent are replaced, so later events are saved', async () => {
+    const { sender } = await newRoute()
+    const proxy = await listenInFrontOfPostgres()
+    const receiver = await receiverThrough(proxy.port)
+    const postTen = async () => (await Promise.all(Array.from({ length: 10 }, () => receiver.post(sender.token)))).map(({ status }) => status)
+    expect(await postTen()).toEqual(Array(10).fill(200))
+
+    proxy.silenceOpenConnections()
+    expect(await postTen()).toEqual(Array(10).fill(503))
+    expect(await postTen()).toEqual(Array(10).fill(200))
+
+    await receiver.close()
+    await proxy.close()
+  })
+
+  test('connections that went silent in the middle of a save are replaced too', async () => {
+    const { sender } = await newRoute()
+    const proxy = await listenInFrontOfPostgres()
+    const receiver = await receiverThrough(proxy.port)
+    const postTen = async () => (await Promise.all(Array.from({ length: 10 }, () => receiver.post(sender.token)))).map(({ status }) => status)
+
+    proxy.silenceConnectionsThatSend('INSERT INTO "public"."Event"')
+    expect(await postTen()).toEqual(Array(10).fill(503))
+    proxy.silenceConnectionsThatSend(undefined)
+    await sleep(2_500)
+    expect(await postTen()).toEqual(Array(10).fill(200))
+
+    await receiver.close()
+    await proxy.close()
+  })
+
+  test('nothing is sent over a connection that is not encrypted', async () => {
+    const { sender } = await newRoute()
+    const received: Buffer[] = []
+    const plain = await listen((socket) => {
+      socket.on('data', (data: Buffer) => {
+        received.push(data)
+        socket.write('N')
+      })
+    })
+    const receiver = await receiverThrough(plain.port, '?pgbouncer=true')
+    expect((await receiver.post(sender.token)).status).toBe(503)
+    await receiver.close()
+    await plain.close()
+
+    // The 8 bytes with which a Postgres client asks "can we encrypt?". This server answers no.
+    const askToEncrypt = Buffer.from([0, 0, 0, 8, 4, 210, 22, 47])
+    expect(received.length).toBeGreaterThan(0)
+    for (const data of received) expect(data).toEqual(askToEncrypt)
   })
 })
