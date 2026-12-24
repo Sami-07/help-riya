@@ -386,11 +386,11 @@ test("a body that arrives too slowly is answered with a 503 in under 5 seconds a
     headers: { "Content-Length": 2 },
   });
   const startedAt = performance.now();
-  const answered = once(upload, "response", {
-    signal: AbortSignal.timeout(6_000),
+  const answered = new Promise<IncomingMessage>((resolve, reject) => {
+    upload.on("response", resolve).on("error", reject);
   });
   upload.write("{");
-  const [answer] = (await answered) as [IncomingMessage];
+  const answer = await answered;
   expect(answer.statusCode).toBe(503);
   expect(performance.now() - startedAt).toBeLessThan(5_000);
 
