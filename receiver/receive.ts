@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
+import { attachDatabasePool, waitUntil } from "@vercel/functions";
 import { connectionTo, createPrisma } from "database/client";
 import { DELIVERY_QUEUE, type DeliveryJob } from "database/queue";
 import { rules } from "database/rules";
@@ -11,8 +12,8 @@ const REACH_POSTGRES_WITHIN_MS = 3_000;
 const TRY_POSTGRES_AGAIN_AFTER_MS = 250;
 // Shopify counts an answer after 5 seconds as a failure.
 const ANSWER_WITHIN_MS = 4_500;
-// Vercel's credential for this project, which it adds to each request. It is not the sender's and must not be stored.
-const VERCEL_TOKEN_HEADER = "x-vercel-oidc-token";
+// A query config, so that only this query gets the short limit.
+const PING = { text: "select 1", query_timeout: 1_000 };
 
 export function createReceiver(connectionString: string) {
   const pool = new pg.Pool({
@@ -20,6 +21,7 @@ export function createReceiver(connectionString: string) {
     connectionTimeoutMillis: REACH_POSTGRES_WITHIN_MS,
     query_timeout: REACH_POSTGRES_WITHIN_MS,
   });
+  attachDatabasePool(pool);
   pool.on("error", (error) => {
     console.error("A database connection was lost:", error);
   });
@@ -39,11 +41,22 @@ export function createReceiver(connectionString: string) {
     console.error("pg-boss failed:", error);
   });
 
+  // A connection can go silent without closing. When one has, the other idle ones probably have too.
+  async function dropDeadConnections() {
+    try {
+      await pool.query(PING);
+    } catch (error) {
+      while (pool.idleCount > 0) (await pool.connect()).release(true);
+      throw error;
+    }
+  }
+
   // Asks again until Postgres answers or the time is up. Nothing is written here, so asking again is safe.
   async function findSender(token: string) {
     const giveUpAt = Date.now() + REACH_POSTGRES_WITHIN_MS;
     for (;;) {
       try {
+        await dropDeadConnections();
         const sender = await prisma.sender.findUnique({
           where: { token },
           include: {
@@ -81,9 +94,7 @@ export function createReceiver(connectionString: string) {
             senderId: sender.id,
             receivedAt,
             body,
-            headers: [...headers].filter(
-              ([name]) => name !== VERCEL_TOKEN_HEADER,
-            ),
+            headers: [...headers].filter(([name]) => !isAddedByVercel(name)),
             ...readEvent(sender.kind, headers, body),
           },
           select: { id: true },
@@ -132,9 +143,12 @@ export function createReceiver(connectionString: string) {
       if (!kind || !token || rest.length > 0) return notFound();
 
       const answered = new AbortController();
+      const saving = save(kind, token, request, receivedAt);
+      // After a 503 the save may still have to be undone, and Vercel may stop the function once it has answered.
+      waitUntil(saving.catch(() => undefined));
       try {
         const saved = await Promise.race([
-          save(kind, token, request, receivedAt),
+          saving,
           sleep(ANSWER_WITHIN_MS, undefined, { signal: answered.signal }).then(
             () => {
               throw new Error("The event did not arrive and get saved in time");
@@ -157,6 +171,14 @@ export function createReceiver(connectionString: string) {
       await pool.end();
     },
   };
+}
+
+// Some of these hold a credential of ours, so none is stored. `x-vercel-signature` is how Vercel signs its own webhooks.
+function isAddedByVercel(name: string) {
+  return (
+    name === "forwarded" ||
+    (name.startsWith("x-vercel-") && name !== "x-vercel-signature")
+  );
 }
 
 function notFound() {

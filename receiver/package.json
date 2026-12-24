@@ -6,6 +6,7 @@
     "./*": "./*.ts"
   },
   "dependencies": {
+    "@vercel/functions": "4.0.8",
     "database": "workspace:*",
     "pg": "^8.23.1",
     "pg-boss": "12.43.0"

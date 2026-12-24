@@ -8,13 +8,16 @@ export async function serve(
   port = 0,
 ) {
   const server = createServer((incoming, outgoing) => {
-    answer(toRequest(incoming))
+    const request = toRequest(incoming);
+    answer(request)
       .then(async (response) => {
         outgoing.writeHead(
           response.status,
           Object.fromEntries(response.headers),
         );
         outgoing.end(await response.text());
+        // A body that nobody read would block the next request on this connection.
+        if (!request.bodyUsed) await request.arrayBuffer();
       })
       .catch((error: unknown) =>
         outgoing.destroy(error instanceof Error ? error : undefined),

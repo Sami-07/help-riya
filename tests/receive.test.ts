@@ -1,8 +1,10 @@
+import { exec } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { request as httpRequest, type IncomingMessage } from "node:http";
+import { Agent, request as httpRequest, type IncomingMessage } from "node:http";
 import { connect, createServer, type Socket } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
+import { promisify } from "node:util";
 import { addApp, addSender, createAccount } from "database/account";
 import { createPrisma, type SenderKind } from "database/client";
 import { rules } from "database/rules";
@@ -159,16 +161,19 @@ test("the body is kept byte for byte, also when it is not text", async () => {
   expect(event?.deliveries).toHaveLength(1);
 });
 
-test("the host's own token is not saved with the sender's headers", async () => {
-  const { sender } = await newRoute();
-  await post(`/stripe/${sender.token}`, "{}", {
+test("what Vercel adds for itself is not saved, and a signature that Vercel sent as the sender is", async () => {
+  const { sender } = await newRoute("other");
+  await post(`/other/${sender.token}`, "{}", {
     "X-Vercel-OIDC-Token": "secret",
-    "Stripe-Signature": "t=1,v1=abc",
+    "X-Vercel-SC-Headers": '{"Authorization":"Bearer secret"}',
+    "X-Vercel-Proxy-Signature": "Bearer secret",
+    Forwarded: "for=203.0.113.7;proto=https;sig=secret",
+    "X-Vercel-Signature": "abc",
   });
 
   const [event] = await eventsOf(sender.id);
-  expect(JSON.stringify(event?.headers)).toContain("stripe-signature");
   expect(JSON.stringify(event?.headers)).not.toContain("secret");
+  expect(event?.headers).toContainEqual(["x-vercel-signature", "abc"]);
 });
 
 test("a body that is not JSON, an event with no email and a repeated event are each saved", async () => {
@@ -400,7 +405,66 @@ test("a body that arrives too slowly is answered with a 503 in under 5 seconds a
   expect(await eventsOf(sender.id)).toEqual([]);
 });
 
+test("Vercel is asked to keep the function alive until a save that was given up on is undone", async () => {
+  const { sender } = await newRoute();
+  const kept: Promise<unknown>[] = [];
+  const vercel = Symbol.for("@vercel/request-context");
+  Reflect.set(globalThis, vercel, {
+    get: () => ({ waitUntil: (work: Promise<unknown>) => kept.push(work) }),
+  });
+  await pool.query(`
+    create function dawdle() returns trigger language plpgsql as $$ begin perform pg_sleep(2.4); return new; end $$;
+    create trigger dawdle before insert on "Event" for each row execute function dawdle();
+    create trigger dawdle before insert on "Delivery" for each row execute function dawdle()`);
+  try {
+    expect((await post(`/stripe/${sender.token}`, "{}")).status).toBe(503);
+    expect(kept).toHaveLength(1);
+    await Promise.allSettled(kept);
+    const { rows } = await pool.query(
+      "select state from pg_stat_activity where datname = current_database() and xact_start is not null and pid <> pg_backend_pid()",
+    );
+    expect(rows).toEqual([]);
+  } finally {
+    Reflect.deleteProperty(globalThis, vercel);
+    await pool.query("drop function dawdle cascade");
+  }
+});
+
+test("a request with a large body that is refused does not break the next one on the same connection", async () => {
+  const { sender } = await newRoute();
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  const send = (method: string, body: Buffer) =>
+    new Promise<number | undefined>((resolve, reject) => {
+      httpRequest(
+        `${served.url}/stripe/${sender.token}`,
+        { method, agent },
+        (answer) =>
+          answer.resume().on("end", () => {
+            resolve(answer.statusCode);
+          }),
+      )
+        .on("error", reject)
+        .end(body);
+    });
+  expect(await send("PUT", Buffer.alloc(1_000_000))).toBe(405);
+  expect(await send("POST", Buffer.from("{}"))).toBe(200);
+  agent.destroy();
+});
+
+test.each([
+  "?sslmode=no-verify",
+  "?sslmode=require&uselibpqcompat=true",
+  "?pgbouncer=true&ssl=0",
+])("a database URL with %s is refused", (query) => {
+  expect(() =>
+    createReceiver(`postgresql://user:password@localhost/postgres${query}`),
+  ).toThrow("turns off");
+});
+
 describe("when the connection to Postgres is bad", () => {
+  // The 8 bytes with which a Postgres client asks "can we encrypt?". The servers below answer no.
+  const askToEncrypt = Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]);
+
   /** Serves a receiver that reaches Postgres on another port. */
   async function receiverThrough(
     databasePort: number,
@@ -520,25 +584,27 @@ describe("when the connection to Postgres is bad", () => {
     expect(await eventsOf(sender.id)).toHaveLength(1);
   });
 
-  test("connections that went silent are replaced, so later events are saved", async () => {
-    const { sender } = await newRoute();
-    const proxy = await listenInFrontOfPostgres();
-    const receiver = await receiverThrough(proxy.port);
-    const postTen = async () =>
-      (
-        await Promise.all(
-          Array.from({ length: 10 }, () => receiver.post(sender.token)),
-        )
-      ).map(({ status }) => status);
-    expect(await postTen()).toEqual(Array(10).fill(200));
+  test.each([1, 10])(
+    "when all 10 open connections went silent, %i events at once are saved over new ones",
+    async (events) => {
+      const { sender } = await newRoute();
+      const proxy = await listenInFrontOfPostgres();
+      const receiver = await receiverThrough(proxy.port);
+      const post = async (count: number) =>
+        (
+          await Promise.all(
+            Array.from({ length: count }, () => receiver.post(sender.token)),
+          )
+        ).map(({ status }) => status);
+      expect(await post(10)).toEqual(Array(10).fill(200));
 
-    proxy.silenceOpenConnections();
-    expect(await postTen()).toEqual(Array(10).fill(503));
-    expect(await postTen()).toEqual(Array(10).fill(200));
+      proxy.silenceOpenConnections();
+      expect(await post(events)).toEqual(Array(events).fill(200));
 
-    await receiver.close();
-    await proxy.close();
-  });
+      await receiver.close();
+      await proxy.close();
+    },
+  );
 
   test("connections that went silent in the middle of a save are replaced too", async () => {
     const { sender } = await newRoute();
@@ -575,8 +641,27 @@ describe("when the connection to Postgres is bad", () => {
     await receiver.close();
     await plain.close();
 
-    // The 8 bytes with which a Postgres client asks "can we encrypt?". This server answers no.
-    const askToEncrypt = Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]);
+    expect(received.length).toBeGreaterThan(0);
+    for (const data of received) expect(data).toEqual(askToEncrypt);
+  });
+
+  test("a migration sends nothing over a connection that is not encrypted", async () => {
+    const received: Buffer[] = [];
+    const plain = await listen((socket) => {
+      socket.on("data", (data: Buffer) => {
+        received.push(data);
+        socket.write("N");
+      });
+    });
+    const migrate = promisify(exec)("pnpm --filter database run migrate", {
+      env: {
+        ...process.env,
+        DIRECT_URL: `postgresql://user:password@127.0.0.1:${String(plain.port)}/postgres?sslmode=verify-full`,
+        DO_NOT_TRACK: "1",
+      },
+    });
+    await expect(migrate).rejects.toThrow();
+    await plain.close();
     expect(received.length).toBeGreaterThan(0);
     for (const data of received) expect(data).toEqual(askToEncrypt);
   });
