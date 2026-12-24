@@ -9,4 +9,4 @@ export const rules = {
   checkingStopsAfterSeconds: 3 * 24 * 60 * 60,
   openTriesPerApp: 3,
   openTriesInTotal: 33,
-}
+};
