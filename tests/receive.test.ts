@@ -1,0 +1,336 @@
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { connect, createServer, type Socket } from 'node:net'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { addApp, addSender, createAccount } from 'database/account'
+import { createPrisma, type SenderKind } from 'database/client'
+import { rules } from 'database/rules'
+import pg from 'pg'
+import { createReceiver } from 'receiver/receive'
+import { serve } from 'receiver/serve'
+import { afterAll, beforeAll, describe, expect, inject, test } from 'vitest'
+
+const pool = new pg.Pool({ connectionString: inject('databaseUrl') })
+const prisma = createPrisma(pool)
+const receiver = createReceiver(inject('databaseUrl'))
+let served: Awaited<ReturnType<typeof serve>>
+
+beforeAll(async () => {
+  served = await serve(receiver.fetch)
+})
+
+afterAll(async () => {
+  await served.close()
+  await receiver.close()
+  await prisma.$disconnect()
+  await pool.end()
+})
+
+const newAccount = () =>
+  createAccount(prisma, { clerkUserId: `user_${randomUUID()}`, email: 'riya@shop.in', hasRealInbox: true })
+
+const post = (path: string, body: string | Uint8Array<ArrayBuffer>, headers: Record<string, string> = {}) =>
+  fetch(served.url + path, { method: 'POST', body, headers })
+
+const eventsOf = (senderId: string) =>
+  prisma.event.findMany({ where: { senderId }, orderBy: { id: 'asc' }, include: { deliveries: { orderBy: { number: 'asc' } } } })
+
+async function newSender(kind: SenderKind = 'stripe') {
+  const account = await newAccount()
+  return addSender(prisma, { accountId: account.id, kind, name: 'A sender' })
+}
+
+async function newRoute(kind: SenderKind = 'stripe') {
+  const sender = await newSender(kind)
+  const app = await addApp(prisma, { accountId: sender.accountId, name: 'Orders app', url: 'https://orders.shop.in' })
+  return { sender, app }
+}
+
+async function countRows() {
+  const { rows } = await pool.query<{ events: number; deliveries: number; jobs: number }>(
+    `select (select count(*)::int from "Event") as events,
+            (select count(*)::int from "Delivery") as deliveries,
+            (select count(*)::int from pgboss.job) as jobs`,
+  )
+  return rows[0]
+}
+
+type JobRow = { id: string; data: unknown; group_id: string; priority: number; state: string }
+
+async function jobsOf(deliveries: { id: string }[]) {
+  const { rows } = await pool.query<JobRow>(
+    `select id, data, group_id, priority, state from pgboss.job where name = 'deliveries' and data ->> 'deliveryId' = any($1)`,
+    [deliveries.map((delivery) => delivery.id)],
+  )
+  return rows
+}
+
+test('an event is saved with one delivery per app and one job per delivery, and only then answered', async () => {
+  const account = await newAccount()
+  const stripe = await addSender(prisma, { accountId: account.id, kind: 'stripe', name: 'Stripe' })
+  const orders = await addApp(prisma, { accountId: account.id, name: 'Orders app', url: 'https://orders.shop.in/events' })
+  const analytics = await addApp(prisma, { accountId: account.id, name: 'Analytics app', url: 'https://analytics.shop.in' })
+
+  const body = '{"id":"evt_1","type":"payment_intent.succeeded","data":{"object":{"receipt_email":"Meera@shop.in"}}}'
+  const answer = await post(`/stripe/${stripe.token}`, body, { 'Stripe-Signature': 't=1,v1=abc' })
+  expect(answer.status).toBe(200)
+
+  const [event, ...others] = await eventsOf(stripe.id)
+  expect(others).toEqual([])
+  expect(event).toMatchObject({
+    accountId: account.id,
+    bodyText: body,
+    type: 'payment_intent.succeeded',
+    senderEventId: 'evt_1',
+    customerEmail: 'meera@shop.in',
+  })
+  expect(event?.headers).toContainEqual(['stripe-signature', 't=1,v1=abc'])
+  expect(event?.id[14]).toBe('7')
+
+  const deliveries = event?.deliveries ?? []
+  expect(deliveries.map((delivery) => delivery.appId).sort()).toEqual([orders.id, analytics.id].sort())
+  for (const delivery of deliveries) expect(delivery).toMatchObject({ state: 'waiting', triesLeft: 5 })
+
+  const jobs = await jobsOf(deliveries)
+  expect(jobs).toHaveLength(2)
+  for (const delivery of deliveries) {
+    expect(jobs).toContainEqual({
+      id: delivery.jobId,
+      data: { deliveryId: delivery.id },
+      group_id: delivery.appId,
+      priority: -delivery.number,
+      state: 'created',
+    })
+  }
+})
+
+test('the body is kept byte for byte, also when it is not text', async () => {
+  const { sender } = await newRoute('other')
+  const body = Uint8Array.of(0x00, 0xff, 0xfe, 0xc3, 0x28, 0x0d, 0x0a, 0x00)
+  expect((await post(`/other/${sender.token}`, body)).status).toBe(200)
+
+  const [event] = await eventsOf(sender.id)
+  expect(event?.body).toEqual(body)
+  expect(event?.bodyText).toBeNull()
+  expect(event?.deliveries).toHaveLength(1)
+})
+
+test('a body that is not JSON, an event with no email and a repeated event are each saved', async () => {
+  const { sender } = await newRoute()
+  const bodies = ['not JSON', '{"id":"evt_2","type":"payout.paid"}', '{"id":"evt_2","type":"payout.paid"}', '']
+  for (const body of bodies) expect((await post(`/stripe/${sender.token}`, body)).status).toBe(200)
+
+  const events = await eventsOf(sender.id)
+  expect(events.map((event) => [event.bodyText, event.senderEventId, event.customerEmail])).toEqual([
+    ['not JSON', null, null],
+    ['{"id":"evt_2","type":"payout.paid"}', 'evt_2', null],
+    ['{"id":"evt_2","type":"payout.paid"}', 'evt_2', null],
+    ['', null, null],
+  ])
+  expect(await jobsOf(events.flatMap((event) => event.deliveries))).toHaveLength(4)
+})
+
+test('only a POST to the receiving URL of a sender is accepted, and nothing else is saved', async () => {
+  const { sender } = await newRoute()
+  const before = await countRows()
+
+  for (const method of ['GET', 'PUT', 'DELETE']) {
+    const answer = await fetch(`${served.url}/stripe/${sender.token}`, { method })
+    expect(answer.status).toBe(405)
+    expect(await answer.text()).toBe('This URL only accepts events.')
+  }
+  const wrongPaths = [
+    '/stripe/k7Qm2xVb9TfLw4Zr8NcJ6pHd',
+    `/shopify/${sender.token}`,
+    `/paypal/${sender.token}`,
+    `/stripe/${sender.token.slice(1)}`,
+    `/stripe/${sender.token}/more`,
+    `/${sender.token}`,
+    '/stripe/',
+    '/',
+  ]
+  for (const path of wrongPaths) expect((await post(path, '{}')).status, path).toBe(404)
+
+  expect(await countRows()).toEqual(before)
+})
+
+test('a route that is off gets no delivery, and the other route still does', async () => {
+  const { sender, app } = await newRoute()
+  const other = await addApp(prisma, { accountId: sender.accountId, name: 'Analytics app', url: 'https://analytics.shop.in' })
+  await prisma.route.updateMany({ where: { appId: app.id }, data: { isOn: false, turnedOffAt: new Date() } })
+
+  expect((await post(`/stripe/${sender.token}`, '{}')).status).toBe(200)
+  const [event] = await eventsOf(sender.id)
+  expect(event?.deliveries.map((delivery) => delivery.appId)).toEqual([other.id])
+})
+
+test('a sender that goes to no app still has its event saved', async () => {
+  const sender = await newSender('github')
+  expect((await post(`/github/${sender.token}`, '{}')).status).toBe(200)
+
+  const [event] = await eventsOf(sender.id)
+  expect(event?.deliveries).toEqual([])
+})
+
+test('an app paused by its owner still gets a delivery', async () => {
+  const { sender, app } = await newRoute()
+  await prisma.app.update({ where: { id: app.id }, data: { pausedByOwnerAt: new Date() } })
+  expect((await post(`/stripe/${sender.token}`, '{}')).status).toBe(200)
+
+  const [event] = await eventsOf(sender.id)
+  expect(event?.deliveries).toHaveLength(1)
+})
+
+test('events never reach another account', async () => {
+  const mine = await newRoute()
+  const theirs = await newRoute()
+  await post(`/stripe/${mine.sender.token}`, '{}')
+
+  const [event] = await eventsOf(mine.sender.id)
+  expect(event?.accountId).toBe(mine.sender.accountId)
+  expect(event?.deliveries.map((delivery) => delivery.appId)).toEqual([mine.app.id])
+  expect(await eventsOf(theirs.sender.id)).toEqual([])
+})
+
+test('a sender has its own token of 24 letters and digits, and goes to an app once', async () => {
+  const { sender, app } = await newRoute()
+  const second = await addSender(prisma, { accountId: sender.accountId, kind: 'stripe', name: 'Second Stripe' })
+  expect(sender.token).toMatch(/^[A-Za-z0-9]{24}$/)
+  expect(second.token).not.toBe(sender.token)
+
+  await expect(prisma.sender.update({ where: { id: second.id }, data: { token: sender.token } })).rejects.toThrow('token')
+  await expect(prisma.route.create({ data: { senderId: sender.id, appId: app.id } })).rejects.toThrow('appId')
+})
+
+test('a sender and an app added at the same moment always get their route', async () => {
+  const account = await newAccount()
+  const added = Array.from({ length: 5 }, (_, i) => [
+    addSender(prisma, { accountId: account.id, kind: 'stripe', name: `Sender ${String(i)}` }),
+    addApp(prisma, { accountId: account.id, name: `App ${String(i)}`, url: 'https://orders.shop.in' }),
+  ])
+  await Promise.all(added.flat())
+  expect(await prisma.route.count({ where: { sender: { accountId: account.id }, isOn: true } })).toBe(25)
+})
+
+test('a test can change the numbers of the rules', async () => {
+  const { sender } = await newRoute()
+  const decided = rules.triesPerDelivery
+  rules.triesPerDelivery = 2
+  try {
+    await post(`/stripe/${sender.token}`, '{}')
+  } finally {
+    rules.triesPerDelivery = decided
+  }
+  const [event] = await eventsOf(sender.id)
+  expect(event?.deliveries).toMatchObject([{ triesLeft: 2 }])
+})
+
+test.each([
+  ['the job is saved', 'create trigger refuse before insert on pgboss.job'],
+  ['the transaction commits', 'create constraint trigger refuse after insert on "Event" deferrable initially deferred'],
+])('a save that fails when %s leaves no event, no delivery and no job', async (_when, trigger) => {
+  const { sender } = await newRoute()
+  const before = await countRows()
+
+  await pool.query(`
+    create function refuse() returns trigger language plpgsql as $$ begin raise exception 'refused by the test'; end $$;
+    ${trigger} for each row execute function refuse()`)
+  try {
+    expect((await post(`/stripe/${sender.token}`, '{}')).status).toBe(503)
+    expect(await countRows()).toEqual(before)
+  } finally {
+    await pool.query('drop function refuse cascade')
+  }
+
+  expect((await post(`/stripe/${sender.token}`, '{}')).status).toBe(200)
+  expect(await eventsOf(sender.id)).toHaveLength(1)
+})
+
+test('a save that Postgres holds up is answered with a 503 in under 5 seconds and is not saved later', async () => {
+  const { sender } = await newRoute()
+  const locker = await pool.connect()
+  await locker.query('begin; lock table "Event"')
+  const startedAt = performance.now()
+  try {
+    expect((await post(`/stripe/${sender.token}`, '{}')).status).toBe(503)
+    expect(performance.now() - startedAt).toBeLessThan(5_000)
+  } finally {
+    await locker.query('commit')
+    locker.release()
+  }
+  await sleep(500)
+  expect(await eventsOf(sender.id)).toEqual([])
+})
+
+describe('when Postgres cannot be reached', () => {
+  async function postThrough(databasePort: number, token: string) {
+    const databaseUrl = new URL(inject('databaseUrl'))
+    databaseUrl.port = String(databasePort)
+    const cutOff = createReceiver(databaseUrl.href)
+    const { url, close } = await serve(cutOff.fetch)
+    const startedAt = performance.now()
+    const { status } = await fetch(`${url}/stripe/${token}`, { method: 'POST', body: '{}' })
+    const seconds = (performance.now() - startedAt) / 1000
+    await close()
+    await cutOff.close()
+    return { status, seconds }
+  }
+
+  async function listen(onConnection: (socket: Socket) => void, port = 0) {
+    const sockets = new Set<Socket>()
+    const server = createServer((socket) => {
+      sockets.add(socket)
+      socket.on('error', () => socket.destroy())
+      onConnection(socket)
+    })
+    server.listen(port, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (address === null || typeof address === 'string') throw new Error('The server has no port')
+    const close = async () => {
+      for (const socket of sockets) socket.destroy()
+      server.close()
+      await once(server, 'close')
+    }
+    return { port: address.port, close }
+  }
+
+  async function freePort() {
+    const { port, close } = await listen(() => undefined)
+    await close()
+    return port
+  }
+
+  test('it answers 503 after about 3 seconds when the connection is refused', async () => {
+    const { sender } = await newRoute()
+    const { status, seconds } = await postThrough(await freePort(), sender.token)
+    expect(status).toBe(503)
+    expect(seconds).toBeGreaterThan(2.5)
+    expect(seconds).toBeLessThan(4)
+  })
+
+  test('it answers 503 after about 3 seconds when nothing answers', async () => {
+    const { sender } = await newRoute()
+    const silent = await listen(() => undefined)
+    const { status, seconds } = await postThrough(silent.port, sender.token)
+    await silent.close()
+    expect(status).toBe(503)
+    expect(seconds).toBeGreaterThan(2.5)
+    expect(seconds).toBeLessThan(4)
+  })
+
+  test('it saves the event when Postgres is back within those 3 seconds', async () => {
+    const { sender } = await newRoute()
+    const port = await freePort()
+    const answer = postThrough(port, sender.token)
+    await sleep(1_000)
+    const back = await listen((socket) => {
+      const postgres = connect(Number(new URL(inject('databaseUrl')).port), '127.0.0.1')
+      postgres.on('error', () => socket.destroy())
+      socket.pipe(postgres).pipe(socket)
+    }, port)
+    expect((await answer).status).toBe(200)
+    await back.close()
+    expect(await eventsOf(sender.id)).toHaveLength(1)
+  })
+})

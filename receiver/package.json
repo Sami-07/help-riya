@@ -1,0 +1,16 @@
+{
+  "name": "receiver",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./*": "./*.ts"
+  },
+  "dependencies": {
+    "database": "workspace:*",
+    "pg": "^8.23.1",
+    "pg-boss": "12.43.0"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1"
+  }
+}
