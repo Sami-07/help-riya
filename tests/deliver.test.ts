@@ -1,0 +1,646 @@
+import { createHmac, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
+import { addApp, addSender, createAccount } from "database/account";
+import { createPrisma, type SenderKind } from "database/client";
+import { findEvent } from "database/event";
+import type { rules } from "database/rules";
+import pg from "pg";
+import { createReceiver } from "receiver/receive";
+import { serve } from "receiver/serve";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  expect,
+  test,
+} from "vitest";
+import { checkNothingDisagrees } from "./check-nothing-disagrees.ts";
+import { createOwnDatabase } from "./own-database.ts";
+import { playApps } from "./play-apps.ts";
+import { startWorker } from "./start-worker.ts";
+
+const databaseUrl = await createOwnDatabase();
+const pool = new pg.Pool({ connectionString: databaseUrl });
+const prisma = createPrisma(pool);
+const receiver = createReceiver(databaseUrl);
+let served: Awaited<ReturnType<typeof serve>>;
+let apps: Awaited<ReturnType<typeof playApps>>;
+let worker: Awaited<ReturnType<typeof startWorker>> | undefined;
+
+beforeAll(async () => {
+  served = await serve(receiver.fetch);
+});
+
+beforeEach(async () => {
+  apps = await playApps();
+});
+
+afterEach(async () => {
+  await worker?.stop();
+  worker = undefined;
+  try {
+    await checkNothingDisagrees(prisma, pool, apps);
+  } finally {
+    await apps.close();
+    await pool.query('truncate "Account" cascade; delete from pgboss.job');
+  }
+});
+
+afterAll(async () => {
+  await served.close();
+  await receiver.close();
+  await prisma.$disconnect();
+  await pool.end();
+});
+
+/** An account with one sender whose events go to each of the given URLs. */
+async function sendTo(urls: string[], kind: SenderKind = "stripe") {
+  const account = await createAccount(prisma, {
+    clerkUserId: `user_${randomUUID()}`,
+    email: "riya@shop.in",
+    hasRealInbox: true,
+  });
+  const sender = await addSender(prisma, {
+    accountId: account.id,
+    kind,
+    name: "A sender",
+  });
+  for (const url of urls)
+    await addApp(prisma, { accountId: account.id, name: "An app", url });
+
+  const post = async (
+    body: string | Uint8Array<ArrayBuffer> = "{}",
+    headers: Record<string, string> = {},
+  ) => {
+    const reply = await fetch(`${served.url}/${kind}/${sender.token}`, {
+      method: "POST",
+      body,
+      headers,
+    });
+    expect(reply.status).toBe(200);
+  };
+  const events = async () => {
+    const saved = await prisma.event.findMany({
+      where: { accountId: account.id },
+      orderBy: { id: "asc" },
+      select: { id: true },
+    });
+    return Promise.all(
+      saved.map(async ({ id }) => {
+        const event = await findEvent(prisma, account.id, id);
+        if (!event) throw new Error("The event is gone");
+        return event;
+      }),
+    );
+  };
+  return {
+    post,
+    events,
+    /** The only delivery of the only event. */
+    onlyDelivery: async () => {
+      const [event] = await events();
+      const [delivery] = event?.deliveries ?? [];
+      if (!event || !delivery) throw new Error("There is no delivery");
+      return { event, delivery };
+    },
+    /** Waits until no delivery of the account is Waiting. */
+    finished: () =>
+      until(async () => {
+        const waiting = await prisma.delivery.count({
+          where: { event: { accountId: account.id }, state: "waiting" },
+        });
+        return waiting === 0;
+      }),
+  };
+}
+
+async function runWorker(changedRules: Partial<typeof rules> = {}) {
+  worker = await startWorker(databaseUrl, changedRules);
+  return worker;
+}
+
+const until = (isTrue: () => boolean | Promise<boolean>, timeout = 12_000) =>
+  expect.poll(isTrue, { timeout, interval: 50 }).toBe(true);
+
+const openJobs = async () => {
+  const { rows } = await pool.query<{ id: string }>(
+    "select id from pgboss.job where state < 'completed'",
+  );
+  return rows;
+};
+
+test("an event reaches its app in one request and is then Delivered", async () => {
+  const app = apps.add();
+  const { post, finished, onlyDelivery } = await sendTo([app.url]);
+  await runWorker();
+  await post('{"id":"evt_1"}');
+  await finished();
+
+  const { event, delivery } = await onlyDelivery();
+  expect(app.requests).toHaveLength(1);
+  expect(app.requests[0]).toMatchObject({ method: "POST", eventId: event.id });
+  expect(delivery).toMatchObject({
+    state: "delivered",
+    finishedAt: expect.any(Date) as Date,
+    nextTryAt: null,
+    jobId: null,
+    tries: [
+      {
+        kind: "normal",
+        resend: 0,
+        pauseNumber: 0,
+        outcome: "success",
+        replyCode: 200,
+        reason: null,
+        replyText: "OK",
+      },
+    ],
+  });
+  expect(await openJobs()).toEqual([]);
+});
+
+const hmac = (
+  secret: string,
+  encoding: "hex" | "base64",
+  ...signed: (string | Buffer)[]
+) => {
+  const digest = createHmac("sha256", secret);
+  for (const part of signed) digest.update(part);
+  return digest.digest(encoding);
+};
+
+// Bytes that no JSON or text library gives back the same: odd spaces, an escape, a number with zeros, a byte that is not UTF-8.
+const oddBody = Buffer.concat([
+  Buffer.from(
+    '{ "id" : "evt_1",\r\n\t"total":1.00, "name":"Ri\\u0079a \u20b9" }  \n',
+  ),
+  Buffer.from([0xff]),
+]);
+const secret = "It's a Secret to Everybody";
+
+test.each<{
+  kind: SenderKind;
+  sign: (body: Buffer) => Record<string, string>;
+  isSigned: (headers: Record<string, unknown>, body: Buffer) => boolean;
+}>([
+  {
+    // https://docs.stripe.com/webhooks?verify=verify-manually#verify-manually
+    kind: "stripe",
+    sign: (body) => {
+      const time = String(Math.floor(Date.now() / 1000));
+      return {
+        "Stripe-Signature": `t=${time},v1=${hmac(secret, "hex", `${time}.`, body)},v0=${"0".repeat(64)}`,
+      };
+    },
+    isSigned: (headers, body) => {
+      const entries = String(headers["stripe-signature"]).split(",");
+      const time = entries.find((entry) => entry.startsWith("t="))?.slice(2);
+      return entries.includes(
+        `v1=${hmac(secret, "hex", `${time ?? ""}.`, body)}`,
+      );
+    },
+  },
+  {
+    // https://shopify.dev/docs/apps/build/webhooks/verify-deliveries#hmac-verification
+    kind: "shopify",
+    sign: (body) => ({ "X-Shopify-Hmac-Sha256": hmac(secret, "base64", body) }),
+    isSigned: (headers, body) =>
+      headers["x-shopify-hmac-sha256"] === hmac(secret, "base64", body),
+  },
+  {
+    // https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries
+    kind: "github",
+    sign: (body) => ({
+      "X-Hub-Signature-256": `sha256=${hmac(secret, "hex", body)}`,
+    }),
+    isSigned: (headers, body) =>
+      headers["x-hub-signature-256"] === `sha256=${hmac(secret, "hex", body)}`,
+  },
+])(
+  "a signature from $kind still checks out at the app",
+  async ({ kind, sign, isSigned }) => {
+    const app = apps.add();
+    const { post, finished } = await sendTo([app.url], kind);
+    await runWorker();
+    await post(new Uint8Array(oddBody), sign(oddBody));
+    await finished();
+
+    const [request] = app.requests;
+    expect(request?.body.equals(oddBody)).toBe(true);
+    expect(isSigned(request?.headers ?? {}, request?.body ?? Buffer.of())).toBe(
+      true,
+    );
+    expect(isSigned(request?.headers ?? {}, Buffer.from("{}"))).toBe(false);
+  },
+);
+
+test("the signatures in these tests are made as GitHub's published example is", () => {
+  // https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries#testing-the-webhook-payload-validation
+  expect(hmac(secret, "hex", "Hello, World!")).toBe(
+    "757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17",
+  );
+});
+
+test("the app gets the sender's headers and ours, and none of the connection's or our hosts'", async () => {
+  const app = apps.add();
+  const { post, finished, onlyDelivery } = await sendTo([app.url]);
+  await post("{}", {
+    "Content-Type": "application/json; charset=utf-8",
+    "User-Agent": "Stripe/1.0 (+https://stripe.com/docs/webhooks)",
+    "X-Custom": "a, b",
+    "Catchup-Event-Id": "made up by the sender",
+  });
+  // The receiver's own server and fetch do not let these through, so they are put on the saved event.
+  const { event } = await onlyDelivery();
+  const added = Object.entries({
+    host: "hooks.trycatchup.cloud",
+    "content-length": "9999",
+    connection: "close",
+    "transfer-encoding": "chunked",
+    expect: "100-continue",
+    "keep-alive": "timeout=5",
+    upgrade: "h2c",
+    "x-forwarded-for": "203.0.113.7",
+    "x-forwarded-host": "hooks.trycatchup.cloud",
+    "x-forwarded-proto": "https",
+    "x-real-ip": "203.0.113.7",
+    "x-vercel-id": "bom1::abc",
+    forwarded: "for=203.0.113.7",
+  });
+  await prisma.event.update({
+    where: { id: event.id },
+    data: {
+      headers: [
+        ...(Array.isArray(event.headers) ? event.headers : []),
+        ...added,
+      ],
+    },
+  });
+  await runWorker();
+  await finished();
+
+  const headers = app.requests[0]?.headers ?? {};
+  expect(headers).toMatchObject({
+    "content-type": "application/json; charset=utf-8",
+    "user-agent": "Stripe/1.0 (+https://stripe.com/docs/webhooks)",
+    "x-custom": "a, b",
+    "catchup-event-id": event.id,
+    "catchup-received-at": event.receivedAt.toISOString(),
+    host: new URL(app.url).host,
+    "content-length": "2",
+  });
+  const received = Object.entries(headers).map(
+    ([name, value]) => `${name}: ${String(value)}`,
+  );
+  for (const [name, value] of added)
+    expect(received).not.toContain(`${name}: ${value}`);
+});
+
+test("an event that keeps failing gets 5 tries at the set gaps and is Stuck, and the others get through", async () => {
+  const app = apps.add();
+  const { post, events, finished } = await sendTo([app.url]);
+  const secondsBetweenTries = [1, 2, 3, 4];
+  await runWorker({ secondsBetweenTries });
+  app.answer = ({ body }) =>
+    body.toString() === "bad"
+      ? { status: 429, headers: { "Retry-After": "0" } }
+      : undefined;
+  await post("bad");
+  for (let number = 0; number < 5; number += 1) {
+    await post(`good ${String(number)}`);
+    await sleep(500);
+  }
+  await until(async () => (await openJobs()).length === 0, 14_000);
+  await finished();
+
+  const requests = app.requests.filter(({ body }) => body.toString() === "bad");
+  expect(requests).toHaveLength(5);
+  secondsBetweenTries.forEach((gap, index) => {
+    const waited = (requests[index + 1]?.at ?? 0) - (requests[index]?.at ?? 0);
+    expect(waited).toBeGreaterThanOrEqual(gap * 1000);
+    expect(waited).toBeLessThan(gap * 1000 + 700);
+  });
+  const [bad, ...good] = (await events()).map(
+    ({ deliveries }) => deliveries[0],
+  );
+  expect(bad).toMatchObject({
+    state: "stuck",
+    triesLeft: 0,
+    nextTryAt: null,
+    finishedAt: bad?.tries[4]?.finishedAt,
+  });
+  expect(
+    bad?.tries.map(({ outcome, replyCode }) => [outcome, replyCode]),
+  ).toEqual(Array(5).fill(["failure", 429]));
+  expect(good).toHaveLength(5);
+  for (const delivery of good) {
+    expect(delivery?.state).toBe("delivered");
+    expect(delivery?.tries).toHaveLength(1);
+  }
+}, 25_000);
+
+test("an answer after the 10-second wait is a failure and the request is cancelled", async () => {
+  const app = apps.add();
+  app.switch = "too slow";
+  const { post, onlyDelivery } = await sendTo([app.url]);
+  await runWorker({ secondsBetweenTries: [600, 600, 600, 600] });
+  await post();
+  await until(
+    async () => (await onlyDelivery()).delivery.tries[0]?.outcome === "failure",
+  );
+
+  const { delivery } = await onlyDelivery();
+  expect(delivery.tries).toMatchObject([
+    { replyCode: null, replyText: null, reason: "no answer within 10 seconds" },
+  ]);
+  const [request] = app.requests;
+  // The app would have answered after 15 seconds.
+  const openFor = (request?.closedAt ?? Infinity) - (request?.at ?? 0);
+  expect(openFor).toBeGreaterThan(9_500);
+  expect(openFor).toBeLessThan(11_000);
+}, 20_000);
+
+test("a redirect is a failure and is not followed", async () => {
+  const app = apps.add();
+  const elsewhere = apps.add();
+  app.answer = () => ({ status: 307, headers: { Location: elsewhere.url } });
+  const { post, onlyDelivery, finished } = await sendTo([app.url]);
+  await runWorker({ secondsBetweenTries: [1, 1, 1, 1] });
+  await post();
+  await finished();
+
+  expect(elsewhere.requests).toHaveLength(0);
+  const { delivery } = await onlyDelivery();
+  expect(delivery.state).toBe("stuck");
+  expect(delivery.tries[0]).toMatchObject({
+    outcome: "failure",
+    replyCode: 307,
+    reason: null,
+  });
+});
+
+test("an app that cannot be reached is a failure with its reason in words", async () => {
+  // The port of a server that has just closed.
+  const closed = await playApps();
+  const refused = closed.add().url;
+  await closed.close();
+  const hangingUp = createServer((socket) =>
+    socket.once("data", () => socket.destroy()),
+  ).listen(0, "127.0.0.1");
+  await once(hangingUp, "listening");
+  const address = hangingUp.address();
+  const port =
+    address !== null && typeof address === "object" ? address.port : 0;
+
+  const { post, events } = await sendTo([
+    refused,
+    `http://127.0.0.1:${String(port)}/`,
+    "http://no-such-host.invalid/",
+    "not a URL",
+  ]);
+  await runWorker({ secondsBetweenTries: [600, 600, 600, 600] });
+  await post();
+  const tries = async () =>
+    (await events()).flatMap(({ deliveries }) =>
+      deliveries.flatMap((delivery) => delivery.tries),
+    );
+  await until(
+    async () =>
+      (await tries()).filter(({ outcome }) => outcome === "failure").length ===
+      4,
+  );
+  hangingUp.close();
+
+  const [event] = await events();
+  expect(
+    event?.deliveries.map((delivery) => delivery.tries[0]?.reason),
+  ).toEqual([
+    "the connection was refused",
+    "the connection was closed before an answer",
+    "the address was not found",
+    "the request failed: Invalid URL",
+  ]);
+});
+
+test("the first 2,000 characters of a reply are kept, and no more of it is waited for", async () => {
+  const long = apps.add();
+  long.answer = () => ({
+    status: 200,
+    body: "\u20b9".repeat(1_999) + "\u{1F600}" + "x".repeat(100_000),
+    staysOpen: true,
+  });
+  const zero = apps.add();
+  zero.answer = () => ({ status: 200, body: "a\0b" });
+  const { post, events, finished } = await sendTo([long.url, zero.url]);
+  await runWorker();
+  await post();
+  await finished();
+
+  const [event] = await events();
+  const [first, second] = event?.deliveries ?? [];
+  expect(first?.tries[0]?.replyText).toBe("\u20b9".repeat(1_999) + "\u{1F600}");
+  expect(first?.tries[0]).toMatchObject({ outcome: "success" });
+  expect(second?.tries[0]?.replyText).toBe("a\uFFFDb");
+  await until(() => long.open === 0);
+});
+
+test("a body that is not JSON, an event with no email and the same event twice are each passed on", async () => {
+  const app = apps.add();
+  const { post, finished } = await sendTo([app.url]);
+  await runWorker();
+  const bodies = [
+    "not JSON",
+    '{"id":"evt_2","type":"payout.paid"}',
+    '{"id":"evt_2","type":"payout.paid"}',
+    "",
+  ];
+  for (const body of bodies) await post(body);
+  await finished();
+
+  expect(app.requests.map(({ body }) => body.toString()).sort()).toEqual(
+    [...bodies].sort(),
+  );
+  expect(new Set(app.requests.map(({ eventId }) => eventId)).size).toBe(4);
+});
+
+test("a worker killed before it saved the reply leaves the event to be sent again", async () => {
+  const app = apps.add();
+  app.switch = "too slow";
+  const { post, onlyDelivery, finished } = await sendTo([app.url]);
+  const first = await runWorker();
+  await post();
+  await until(() => app.requests.length === 1);
+  await first.kill();
+  app.switch = "working";
+  await runWorker();
+  await until(() => app.requests.length === 2, 30_000);
+  await finished();
+
+  const [before, after] = app.requests;
+  expect(after?.eventId).toBe(before?.eventId);
+  const waited = (after?.at ?? 0) - (before?.at ?? 0);
+  console.log(`Sent again after ${String(waited)} ms`);
+  expect(waited).toBeGreaterThanOrEqual(19_900);
+  expect(waited).toBeLessThan(25_500);
+  const { delivery } = await onlyDelivery();
+  expect(delivery).toMatchObject({
+    state: "delivered",
+    triesLeft: 3,
+    tries: [
+      {
+        outcome: "no_reply_recorded",
+        finishedAt: null,
+        replyCode: null,
+        reason: "No reply recorded. Our worker restarted. Sent again.",
+      },
+      { outcome: "success" },
+    ],
+  });
+}, 45_000);
+
+test("a worker killed on the last try leaves the delivery Stuck", async () => {
+  const app = apps.add();
+  app.switch = "too slow";
+  const { post, onlyDelivery, finished } = await sendTo([app.url]);
+  const { event } = await post().then(onlyDelivery);
+  await prisma.delivery.updateMany({
+    where: { eventId: event.id },
+    data: { triesLeft: 1 },
+  });
+  const first = await runWorker();
+  await until(() => app.requests.length === 1);
+  await first.kill();
+  await runWorker();
+  await until(
+    async () => (await onlyDelivery()).delivery.state !== "waiting",
+    30_000,
+  );
+  await finished();
+
+  expect(app.requests).toHaveLength(1);
+  expect((await onlyDelivery()).delivery).toMatchObject({
+    state: "stuck",
+    finishedAt: expect.any(Date) as Date,
+    tries: [
+      {
+        outcome: "no_reply_recorded",
+        reason: "No reply recorded. Our worker restarted.",
+      },
+    ],
+  });
+}, 45_000);
+
+test("a reply that the database refuses at first is saved a moment later, and the event is not sent again", async () => {
+  const app = apps.add();
+  const { post, onlyDelivery, finished } = await sendTo([app.url]);
+  await pool.query(`
+    create function refuse() returns trigger language plpgsql as $$ begin raise 'refused by the test'; end $$;
+    create trigger refuse before update on "Try" for each row execute function refuse()`);
+  try {
+    await runWorker();
+    await post();
+    await until(
+      () => worker?.errors().includes("refused by the test") ?? false,
+    );
+  } finally {
+    await pool.query("drop function refuse cascade");
+  }
+  await finished();
+
+  expect(app.requests).toHaveLength(1);
+  expect((await onlyDelivery()).delivery).toMatchObject({
+    state: "delivered",
+    tries: [{ outcome: "success" }],
+  });
+});
+
+test("a try that the database refuses to start is started again without a rush", async () => {
+  const app = apps.add();
+  const { post, onlyDelivery, finished } = await sendTo([app.url]);
+  await pool.query(`
+    create function refuse() returns trigger language plpgsql as $$ begin raise 'refused by the test'; end $$;
+    create trigger refuse before insert on "Try" for each row execute function refuse()`);
+  try {
+    await runWorker();
+    await post();
+    await sleep(3_000);
+  } finally {
+    await pool.query("drop function refuse cascade");
+  }
+  await finished();
+
+  const refusals = worker?.errors().match(/A try was not started/g) ?? [];
+  expect(refusals.length).toBeGreaterThanOrEqual(1);
+  expect(refusals.length).toBeLessThanOrEqual(4);
+  expect(app.requests).toHaveLength(1);
+  expect((await onlyDelivery()).delivery).toMatchObject({
+    state: "delivered",
+    triesLeft: 4,
+  });
+});
+
+test("a slow app with 100 events waiting does not hold up a healthy one", async () => {
+  const slow = apps.add();
+  slow.answer = () => ({ status: 200, afterMs: 300 });
+  const healthy = apps.add();
+  const toSlow = await sendTo([slow.url]);
+  const toHealthy = await sendTo([healthy.url]);
+  for (let batch = 0; batch < 10; batch += 1)
+    await Promise.all(Array.from({ length: 10 }, () => toSlow.post()));
+  await runWorker();
+  await until(() => slow.requests.length > 0);
+  for (let sent = 0; sent < 20; sent += 1) {
+    await toHealthy.post();
+    await sleep(100);
+  }
+  await toHealthy.finished();
+  expect(slow.requests.length).toBeLessThan(90);
+  const waits = (await toHealthy.events()).map(
+    ({ receivedAt, deliveries }) =>
+      (deliveries[0]?.tries[0]?.startedAt.getTime() ?? Infinity) -
+      receivedAt.getTime(),
+  );
+  console.log(`Healthy app, longest wait ${String(Math.max(...waits))} ms`);
+  expect(Math.max(...waits)).toBeLessThan(500);
+
+  await toSlow.finished();
+  expect(slow.requests).toHaveLength(100);
+  expect(slow.mostOpen).toBe(3);
+}, 40_000);
+
+test("never more than 33 sends are open in total, and 3 for each app", async () => {
+  const slow = Array.from({ length: 12 }, () => apps.add());
+  for (const app of slow) app.answer = () => ({ status: 200, afterMs: 1_000 });
+  const { post, finished } = await sendTo(slow.map(({ url }) => url));
+  await Promise.all(Array.from({ length: 9 }, () => post()));
+  await runWorker();
+  await finished();
+
+  expect(slow.map(({ requests }) => requests.length)).toEqual(
+    Array(12).fill(9),
+  );
+  expect(slow.map(({ mostOpen }) => mostOpen)).toEqual(Array(12).fill(3));
+  expect(apps.total.mostOpen).toBe(33);
+}, 30_000);
+
+test("on a stop signal the open sends finish and the worker exits cleanly, also when the signal comes twice", async () => {
+  const app = apps.add();
+  app.answer = () => ({ status: 200, afterMs: 2_000, body: "OK" });
+  const { post, events } = await sendTo([app.url]);
+  const running = await runWorker();
+  for (let sent = 0; sent < 5; sent += 1) await post();
+  await until(() => app.open === 3);
+  running.signalStop();
+  await sleep(500);
+  running.signalStop();
+
+  expect(await running.exited).toBe(0);
+  expect(running.errors()).toBe("");
+  const states = (await events()).map(({ deliveries }) => deliveries[0]?.state);
+  expect(states.filter((state) => state === "delivered")).toHaveLength(3);
+  expect(states.filter((state) => state === "waiting")).toHaveLength(2);
+  expect(app.requests).toHaveLength(3);
+});

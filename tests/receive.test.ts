@@ -11,11 +11,13 @@ import { rules } from "database/rules";
 import pg from "pg";
 import { createReceiver } from "receiver/receive";
 import { serve } from "receiver/serve";
-import { afterAll, beforeAll, describe, expect, inject, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { createOwnDatabase } from "./own-database.ts";
 
-const pool = new pg.Pool({ connectionString: inject("databaseUrl") });
+const testDatabaseUrl = await createOwnDatabase();
+const pool = new pg.Pool({ connectionString: testDatabaseUrl });
 const prisma = createPrisma(pool);
-const receiver = createReceiver(inject("databaseUrl"));
+const receiver = createReceiver(testDatabaseUrl);
 let served: Awaited<ReturnType<typeof serve>>;
 
 beforeAll(async () => {
@@ -487,7 +489,7 @@ describe("when the connection to Postgres is bad", () => {
     databasePort: number,
     query = "?sslmode=disable",
   ) {
-    const databaseUrl = new URL(inject("databaseUrl"));
+    const databaseUrl = new URL(testDatabaseUrl);
     databaseUrl.port = String(databasePort);
     databaseUrl.search = query;
     const cutOff = createReceiver(databaseUrl.href);
@@ -535,7 +537,7 @@ describe("when the connection to Postgres is bad", () => {
     let cutOn: string | undefined;
     const proxy = await listen((socket) => {
       const postgres = connect(
-        Number(new URL(inject("databaseUrl")).port),
+        Number(new URL(testDatabaseUrl).port),
         "127.0.0.1",
       );
       let silent = false;
@@ -671,7 +673,7 @@ describe("when the connection to Postgres is bad", () => {
   test("a save that Postgres finishes long after the 503 is not committed with the next event", async () => {
     const { sender } = await newRoute();
     const receiver = await receiverThrough(
-      Number(new URL(inject("databaseUrl")).port),
+      Number(new URL(testDatabaseUrl).port),
     );
     expect((await receiver.post(sender.token)).status).toBe(200);
 

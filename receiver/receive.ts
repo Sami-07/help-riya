@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { attachDatabasePool, waitUntil } from "@vercel/functions";
-import { createPrisma, openPool } from "database/client";
+import { createPrisma, openPool, schemasOf } from "database/client";
+import { isNeverStored } from "database/host-headers";
 import { DELIVERY_QUEUE, type DeliveryJob } from "database/queue";
 import { rules } from "database/rules";
 import { fromPrisma, PgBoss } from "pg-boss";
@@ -26,9 +27,11 @@ export function createReceiver(connectionString: string) {
   const queuePool = openPool(connectionString, { ...limits, max: 1 });
   attachDatabasePool(pool);
   attachDatabasePool(queuePool);
-  const prisma = createPrisma(pool);
+  const schemas = schemasOf(connectionString);
+  const prisma = createPrisma(pool, schemas.tables);
   const boss = new PgBoss({
     db: { executeSql: (text, values) => queuePool.query(text, values) },
+    schema: schemas.queue,
     migrate: false,
     supervise: false,
     schedule: false,
@@ -91,7 +94,7 @@ export function createReceiver(connectionString: string) {
             senderId: sender.id,
             receivedAt,
             body,
-            headers: [...headers].filter(([name]) => !isAddedByVercel(name)),
+            headers: [...headers].filter(([name]) => !isNeverStored(name)),
             ...readEvent(sender.kind, headers, body),
           },
           select: { id: true },
@@ -169,14 +172,6 @@ export function createReceiver(connectionString: string) {
       await Promise.all([pool.end(), queuePool.end()]);
     },
   };
-}
-
-// Some of these hold a credential of ours, so none is stored. `x-vercel-signature` is how Vercel signs its own webhooks.
-function isAddedByVercel(name: string) {
-  return (
-    name === "forwarded" ||
-    (name.startsWith("x-vercel-") && name !== "x-vercel-signature")
-  );
 }
 
 function notFound() {

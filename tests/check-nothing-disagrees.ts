@@ -1,0 +1,54 @@
+import type { createPrisma } from "database/client";
+import type pg from "pg";
+import { expect } from "vitest";
+import type { playApps } from "./play-apps.ts";
+
+// How far the clock of a request at the app may be from the try it belongs to. Both run on this machine.
+const SLACK_MS = 250;
+
+/**
+ * Runs after every case, once the worker has stopped: what the apps got, what is recorded and what is still queued
+ * must tell the same story.
+ */
+export async function checkNothingDisagrees(
+  prisma: ReturnType<typeof createPrisma>,
+  pool: pg.Pool,
+  apps: Awaited<ReturnType<typeof playApps>>,
+  queueSchema = "pgboss",
+) {
+  const deliveries = await prisma.delivery.findMany({
+    include: { app: true, tries: { orderBy: { startedAt: "asc" } } },
+  });
+  const { rows: jobs } = await pool.query<{ id: string; deliveryId: string }>(
+    `select id, data ->> 'deliveryId' as "deliveryId" from ${queueSchema}.job where state in ('created', 'retry', 'active')`,
+  );
+  const disagreements: string[] = [];
+  const unmatched = new Set(apps.all().flatMap((app) => app.requests));
+
+  for (const { id, state, jobId, app, eventId, tries } of deliveries) {
+    const requests = apps
+      .byUrl(app.url)
+      ?.requests.filter((request) => request.eventId === eventId);
+    for (const { startedAt, finishedAt, replyCode, outcome } of tries) {
+      const from = startedAt.getTime() - SLACK_MS;
+      const to = (finishedAt?.getTime() ?? Infinity) + SLACK_MS;
+      const request = requests?.find(
+        (one) => unmatched.has(one) && one.at >= from && one.at <= to,
+      );
+      if (request) unmatched.delete(request);
+      else if (replyCode !== null)
+        disagreements.push(`${id} has a reply to a request no app got`);
+      if (outcome === null) disagreements.push(`${id} has an open try`);
+    }
+
+    const itsJobs = jobs.filter((job) => job.deliveryId === id);
+    if (state === "waiting" && !itsJobs.some((job) => job.id === jobId))
+      disagreements.push(`${id} is Waiting and nothing will ever send it`);
+    if (state !== "waiting" && itsJobs.length > 0)
+      disagreements.push(`${id} is ${state} and still has a job`);
+  }
+  for (const { eventId } of unmatched)
+    disagreements.push(`An app got ${eventId} and no try says so`);
+
+  expect(disagreements).toEqual([]);
+}

@@ -2,10 +2,18 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import pg from "pg";
 import { PrismaClient } from "./generated/client.ts";
 
-export type { SenderKind } from "./generated/client.ts";
+export type { Event, SenderKind } from "./generated/client.ts";
 
-export function createPrisma(pool: pg.Pool) {
-  return new PrismaClient({ adapter: new PrismaPg(pool) });
+export function createPrisma(pool: pg.Pool, schema = "public") {
+  return new PrismaClient({ adapter: new PrismaPg(pool, { schema }) });
+}
+
+/** Where our tables and pg-boss's are. `schema=` in the URL moves both, as it does for Prisma's command line. */
+export function schemasOf(connectionString: string) {
+  const schema = new URL(connectionString).searchParams.get("schema");
+  return schema
+    ? { tables: schema, queue: `${schema}_pgboss` }
+    : { tables: "public", queue: "pgboss" };
 }
 
 /** Opens connections that end by themselves when they are lost, or come back in the middle of a transaction. */

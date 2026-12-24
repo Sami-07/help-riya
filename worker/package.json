@@ -1,5 +1,15 @@
 {
   "name": "worker",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "exports": {
+    "./*": "./*.ts"
+  },
+  "scripts": {
+    "start": "node main.ts"
+  },
+  "dependencies": {
+    "database": "workspace:*",
+    "pg-boss": "12.43.0"
+  }
 }
