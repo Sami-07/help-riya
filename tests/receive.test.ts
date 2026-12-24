@@ -627,6 +627,25 @@ describe("when the connection to Postgres is bad", () => {
     await proxy.close();
   });
 
+  test("a save that Postgres finishes long after the 503 is not committed with the next event", async () => {
+    const { sender } = await newRoute();
+    const receiver = await receiverThrough(
+      Number(new URL(inject("databaseUrl")).port),
+    );
+    expect((await receiver.post(sender.token)).status).toBe(200);
+
+    const lock = await pool.connect();
+    await lock.query('begin; lock table "Event"');
+    expect((await receiver.post(sender.token)).status).toBe(503);
+    await sleep(3_000);
+    await lock.query("commit");
+    lock.release();
+
+    expect((await receiver.post(sender.token)).status).toBe(200);
+    await receiver.close();
+    expect(await eventsOf(sender.id)).toHaveLength(2);
+  });
+
   test("nothing is sent over a connection that is not encrypted", async () => {
     const { sender } = await newRoute();
     const received: Buffer[] = [];

@@ -25,7 +25,7 @@ export function createReceiver(connectionString: string) {
   pool.on("error", (error) => {
     console.error("A database connection was lost:", error);
   });
-  // Prisma gives a connection back after a rollback that got no answer. Ending it here keeps the pool from using it again.
+  // Prisma gives a connection back after a rollback that got no answer. The next save would commit the one still open on it.
   pool.on("release", (_error, client) => {
     if (client.getTransactionStatus() !== "I") void client.end();
   });
