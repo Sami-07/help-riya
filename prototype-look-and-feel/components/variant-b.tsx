@@ -7,14 +7,19 @@ import Link from "next/link";
 import { ChevronRight } from "lucide-react";
 import { cn } from "cn";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   appOf, appStatus, deliveryTo, emailLine, filterEvents, lastEventFrom, outageStats, overview, SENDERS, type App, type Line, type Outage, type SenderName,
 } from "@/lib/night";
 import { ago, hm, hms, span, when } from "@/lib/time";
-import { AppSettings, CodeNote, FirstScreen, Headers, History, Payload, Resend, StateWord, who } from "./bits";
+import { AppSettings, CodeNote, FirstScreen, Headers, History, Payload, Resend, StateWord, TryNow, who } from "./bits";
+import { Mark } from "./logo";
 import { useNav, useNight } from "./store";
 import { Briefing } from "./variant-a";
 
@@ -32,7 +37,11 @@ export function VariantB({ briefing = false }: { briefing?: boolean }) {
   return (
     <div className="min-h-screen md:grid md:grid-cols-[13rem_1fr]">
       <aside className="border-b bg-muted/40 p-3 md:min-h-screen md:border-r md:border-b-0">
-        <div className="px-2 font-semibold tracking-tight">Catchup</div>
+        <div className="px-2 font-semibold tracking-tight refined:hidden">Catchup</div>
+        <Link href={nav.href({})} aria-label="Catchup, Home" className="hidden items-center px-2 text-lg font-semibold tracking-tight refined:flex">
+          <Mark size={20} />
+          <span className="-ml-[3px]">atchup</span>
+        </Link>
         <nav className="mt-2 flex gap-1 overflow-x-auto text-sm md:flex-col">
           <Link href={nav.href({})} className={item(view === "board")}>
             Home
@@ -40,20 +49,20 @@ export function VariantB({ briefing = false }: { briefing?: boolean }) {
           <Link href={nav.href({ view: "events" })} className={item(view === "events")}>
             Events
           </Link>
-          <span className="px-2 py-1.5 opacity-40" title="Not in this round of the prototype">
-            Test
-          </span>
-          <span className="px-2 py-1.5 opacity-40" title="Not in this round of the prototype">
-            Messages
-          </span>
-          {night.apps.length > 0 && <div className="mt-4 hidden px-2 text-xs tracking-wide text-muted-foreground uppercase refined:tracking-normal refined:normal-case md:block">Apps</div>}
+          {["Test", "Messages"].map((name) => (
+            <Tooltip key={name}>
+              <TooltipTrigger render={<span className="px-2 py-1.5 opacity-40" />}>{name}</TooltipTrigger>
+              <TooltipContent side="right">Not in this round of the prototype</TooltipContent>
+            </Tooltip>
+          ))}
+          {night.apps.length > 0 && <div className="mt-4 hidden px-2 text-xs tracking-wide text-muted-foreground uppercase md:block">Apps</div>}
           {night.apps.map((app) => (
             <Link key={app.id} href={nav.href({ view: "app", id: app.id })} className={cn(item(view === "app" && nav.get("id") === app.id), "flex items-center gap-2")}>
-              <span className={cn("size-2 shrink-0 rounded-full", TONE_DOT[appStatus(night, app).tone], appStatus(night, app).tone === "ok" && "refined:hidden")} />
+              <span className={cn("size-2 shrink-0 rounded-full", TONE_DOT[appStatus(night, app).tone])} />
               <span className="truncate">{app.name}</span>
             </Link>
           ))}
-          {night.apps.length > 0 && <div className="mt-4 hidden px-2 text-xs tracking-wide text-muted-foreground uppercase refined:tracking-normal refined:normal-case md:block">Senders</div>}
+          {night.apps.length > 0 && <div className="mt-4 hidden px-2 text-xs tracking-wide text-muted-foreground uppercase md:block">Senders</div>}
           {night.apps.length > 0 &&
             SENDERS.map((sender) => {
               const last = lastEventFrom(night, sender);
@@ -125,7 +134,7 @@ function Board({ briefing }: { briefing: boolean }) {
   return (
     <div className="space-y-5">
       {briefing && (
-        <div className="max-w-3xl px-1 pt-4 pb-3">
+        <div className="max-w-3xl px-1 pt-4 pb-3 refined:max-w-none refined:px-0">
           <Briefing
             links={{
               outage: (id) => nav.href({ outage: id }, "all"),
@@ -207,7 +216,7 @@ function Board({ briefing }: { briefing: boolean }) {
           return (
             <div key={app.id} className="border-b last:border-b-0">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 bg-muted/40 px-3 py-2">
-                <span className={cn("size-2 rounded-full", TONE_DOT[status.tone], status.tone === "ok" && "refined:hidden")} />
+                <span className={cn("size-2 rounded-full", TONE_DOT[status.tone])} />
                 <Link href={nav.href({ view: "app", id: app.id })} className="font-semibold hover:underline">
                   {app.name}
                 </Link>
@@ -222,10 +231,7 @@ function Board({ briefing }: { briefing: boolean }) {
                       <Link
                         key={outage.id}
                         href={nav.href({ outage: outage.id }, "all")}
-                        className={cn(
-                          "shrink-0 rounded-md border border-warn/40 bg-warn/10 px-2 py-1 text-xs whitespace-nowrap hover:bg-warn/20",
-                          outage.end !== undefined && "refined:border-border refined:bg-transparent refined:hover:bg-muted",
-                        )}
+                        className="shrink-0 rounded-md border border-warn/40 bg-warn/10 px-2 py-1 text-xs whitespace-nowrap hover:bg-warn/20"
                       >
                         <span className="font-mono">
                           {hm(outage.start)}–{outage.end === undefined ? "now" : hm(outage.end)}
@@ -262,25 +268,42 @@ function PairRow({ app, sender, outages, pct }: { app: App; sender: SenderName; 
   const gaps = outages.filter((x) => night.events.some((e) => e.outageId === x.id && e.sender === sender));
   return (
     <div className={cn(ROW, "relative py-2 hover:bg-muted/30")}>
-      <Link href={nav.href({ view: "events", app: app.id, sender })} title={`See the events from ${sender} to ${app.name}`} className="after:absolute after:inset-0">
+      <Link href={nav.href({ view: "events", app: app.id, sender })} className="after:absolute after:inset-0">
         {sender}
       </Link>
       <div className="pointer-events-none relative h-5 overflow-hidden rounded-sm bg-track">
         {gaps.map((x) => (
-          <Link
-            key={x.id}
-            href={nav.href({ outage: x.id }, "all")}
-            title={`Every delivery failed from ${hm(x.start)} to ${x.end === undefined ? "now" : hm(x.end)}. Click to see what happened.`}
-            className="pointer-events-auto absolute inset-y-0 z-10 min-w-2 bg-warn hover:brightness-110"
-            style={{ left: pct(x.start), right: `calc(100% - ${pct(x.end ?? night.now)})` }}
-          />
+          <Tooltip key={x.id}>
+            <TooltipTrigger
+              render={
+                <Link
+                  href={nav.href({ outage: x.id }, "all")}
+                  aria-label={`Every delivery failed from ${hm(x.start)} to ${x.end === undefined ? "now" : hm(x.end)}. See what happened.`}
+                  className="pointer-events-auto absolute inset-y-0 z-10 min-w-2 bg-warn hover:brightness-110"
+                  style={{ left: pct(x.start), right: `calc(100% - ${pct(x.end ?? night.now)})` }}
+                />
+              }
+            />
+            <TooltipContent className="flex-col items-start gap-0.5">
+              <span className="font-medium">Every delivery failed</span>
+              <span>
+                {hm(x.start)} to {x.end === undefined ? "now" : hm(x.end)}, {span((x.end ?? night.now) - x.start)}
+              </span>
+            </TooltipContent>
+          </Tooltip>
         ))}
         {app.pausedByYouAt !== undefined && (
-          <div
-            className="absolute inset-y-0 right-0 bg-[repeating-linear-gradient(135deg,var(--trouble)_0_3px,transparent_3px_7px)]"
-            style={{ left: pct(app.pausedByYouAt) }}
-            title="Paused by you"
-          />
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <div
+                  className="pointer-events-auto absolute inset-y-0 right-0 bg-[repeating-linear-gradient(135deg,var(--trouble)_0_3px,transparent_3px_7px)]"
+                  style={{ left: pct(app.pausedByYouAt) }}
+                />
+              }
+            />
+            <TooltipContent>Paused by you since {hm(app.pausedByYouAt)}</TooltipContent>
+          </Tooltip>
         )}
       </div>
       <Cell>{events.length}</Cell>
@@ -312,7 +335,7 @@ function Stat({ label, value, tone }: { label: string; value: ReactNode; tone?: 
 const WIDE = "w-full overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-xl";
 
 function OutagePanel() {
-  const { night, act } = useNight();
+  const { night } = useNight();
   const nav = useNav();
   const outage = night.outages.find((x) => x.id === nav.get("outage"));
   const app = outage ? appOf(night, outage.appId) : undefined;
@@ -333,16 +356,7 @@ function OutagePanel() {
           </SheetDescription>
         </SheetHeader>
         <div className="space-y-5 px-4 pb-28">
-          <p className="hidden text-base refined:block">
-            {s.waited} event{s.waited === 1 ? "" : "s"} {over ? "waited" : s.waited === 1 ? "is waiting" : "are waiting"}. {s.delivered} {s.delivered === 1 ? "was" : "were"} delivered
-            {s.stuck > 0 && (
-              <>
-                , <span className="font-semibold text-trouble">{s.stuck} {s.stuck === 1 ? "is" : "are"} stuck</span>
-              </>
-            )}
-            .{s.customers > 0 && ` They belong to ${s.noEmail > 0 ? "at least " : ""}${s.customers} customer${s.customers === 1 ? "" : "s"}.`}
-          </p>
-          <div className="grid grid-cols-2 gap-2 refined:hidden sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             <Stat label={over ? "Waited" : "Waiting"} value={s.waited} tone={over ? undefined : "wait"} />
             <Stat label="Delivered" value={s.delivered} />
             <Stat label="Stuck" value={s.stuck} tone={s.stuck > 0 ? "bad" : undefined} />
@@ -358,7 +372,7 @@ function OutagePanel() {
                 Re-send {stuckIds.length} stuck
               </Resend>
             )}
-            {!over && <Button onClick={() => act({ type: "tryNow", appId: app.id })}>Try now</Button>}
+            {!over && <TryNow appId={app.id} />}
           </div>
           <ol className="space-y-1.5 border-l pl-3">
             {outage.steps.map((step, i) => (
@@ -375,24 +389,24 @@ function OutagePanel() {
                 Open all {s.waited} in Events
               </Link>
             </div>
-            <table className="w-full text-xs">
-              <tbody>
+            <Table className="text-xs">
+              <TableBody>
                 {s.events.slice(0, 40).map((ev) => (
-                  <tr key={ev.id} className="border-t hover:bg-muted/50">
-                    <td className="py-1 pr-2 font-mono text-muted-foreground">{hm(ev.receivedAt)}</td>
-                    <td className="py-1 pr-2">
+                  <TableRow key={ev.id}>
+                    <TableCell className="py-1 pl-0 font-mono text-muted-foreground">{hm(ev.receivedAt)}</TableCell>
+                    <TableCell className="py-1 pl-0">
                       <Link href={nav.href({ ev: ev.id }, "all")} className="hover:underline">
                         {ev.title}
                       </Link>
-                    </td>
-                    <td className="max-w-40 truncate py-1 pr-2 text-muted-foreground">{who(ev)}</td>
-                    <td className="py-1 text-right">
+                    </TableCell>
+                    <TableCell className="max-w-40 truncate py-1 pl-0 text-muted-foreground">{who(ev)}</TableCell>
+                    <TableCell className="py-1 pr-0 text-right">
                       <StateWord state={deliveryTo(ev, app.id)?.state ?? "delivered"} />
-                    </td>
-                  </tr>
+                    </TableCell>
+                  </TableRow>
                 ))}
-              </tbody>
-            </table>
+              </TableBody>
+            </Table>
           </div>
         </div>
       </SheetContent>
@@ -547,19 +561,24 @@ export function Events() {
         {picked.length > 0 && (
           <>
             <span className="font-medium">{picked.length} selected</span>
-            <select className="h-7 rounded-md border bg-background px-2 text-xs" value={target} onChange={(e) => setTarget(e.target.value)} aria-label="Re-send to">
-              {night.apps.map((app) => (
-                <option key={app.id} value={app.id}>
-                  to {app.name}
-                </option>
-              ))}
-            </select>
+            <Select<string> items={night.apps.map((app) => ({ value: app.id, label: `to ${app.name}` }))} value={target} onValueChange={(id) => id && setTarget(id)}>
+              <SelectTrigger size="sm" aria-label="Re-send to">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {night.apps.map((app) => (
+                  <SelectItem key={app.id} value={app.id}>
+                    to {app.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
             <Resend ids={chosen.map((e) => e.id)} appId={target} size="sm">
               Re-send {chosen.length}
             </Resend>
-            <button type="button" className="text-xs underline underline-offset-2" onClick={() => setPicked([])}>
+            <Button variant="link" size="xs" className="px-0" onClick={() => setPicked([])}>
               Clear
-            </button>
+            </Button>
           </>
         )}
       </div>
@@ -568,60 +587,58 @@ export function Events() {
           No event matches. Search looks at the customer&apos;s email and name, the order number, the event&apos;s name and its ID.
         </p>
       ) : (
-        <div className="overflow-x-auto rounded-lg border">
-          <table className="w-full text-sm">
-            <thead className="bg-muted/40 text-left text-xs text-muted-foreground">
-              <tr>
-                <th className="w-8 px-3 py-2">
-                  <input
-                    type="checkbox"
+        <div className="rounded-lg border">
+          <Table>
+            <TableHeader className="bg-muted/40 text-xs">
+              <TableRow className="hover:bg-transparent">
+                <TableHead className="h-9 w-8 pl-3">
+                  <Checkbox
                     aria-label={`Select all ${events.length}`}
                     checked={picked.length === events.length}
-                    onChange={(e) => setPicked(e.target.checked ? events.map((x) => x.id) : [])}
+                    onCheckedChange={(on) => setPicked(on ? events.map((x) => x.id) : [])}
                   />
-                </th>
-                <th className="px-2 py-2 font-medium">Arrived</th>
-                <th className="px-2 py-2 font-medium">Sender</th>
-                <th className="px-2 py-2 font-medium">Event</th>
-                <th className="px-2 py-2 font-medium">Customer</th>
+                </TableHead>
+                <TableHead className="h-9 text-muted-foreground">Arrived</TableHead>
+                <TableHead className="h-9 text-muted-foreground">Sender</TableHead>
+                <TableHead className="h-9 text-muted-foreground">Event</TableHead>
+                <TableHead className="h-9 text-muted-foreground">Customer</TableHead>
                 {night.apps.map((app) => (
-                  <th key={app.id} className="max-w-40 truncate px-2 py-2 font-medium">
+                  <TableHead key={app.id} className="h-9 max-w-40 truncate text-muted-foreground">
                     → {app.name}
-                  </th>
+                  </TableHead>
                 ))}
-              </tr>
-            </thead>
-            <tbody>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {events.slice(0, shown).map((ev) => (
-                <tr key={ev.id} className={cn("border-t hover:bg-muted/40", nav.get("ev") === ev.id && "bg-muted")}>
-                  <td className="px-3 py-1.5">
-                    <input
-                      type="checkbox"
+                <TableRow key={ev.id} data-state={nav.get("ev") === ev.id || picked.includes(ev.id) ? "selected" : undefined}>
+                  <TableCell className="py-1.5 pl-3">
+                    <Checkbox
                       aria-label={`Select ${ev.title}`}
                       checked={picked.includes(ev.id)}
-                      onChange={(e) => setPicked(e.target.checked ? [...picked, ev.id] : picked.filter((x) => x !== ev.id))}
+                      onCheckedChange={(on) => setPicked(on ? [...picked, ev.id] : picked.filter((x) => x !== ev.id))}
                     />
-                  </td>
-                  <td className="px-2 py-1.5 font-mono text-xs whitespace-nowrap text-muted-foreground">{when(ev.receivedAt, night.now)}</td>
-                  <td className="px-2 py-1.5">{ev.sender}</td>
-                  <td className="px-2 py-1.5 whitespace-nowrap">
+                  </TableCell>
+                  <TableCell className="py-1.5 font-mono text-xs text-muted-foreground">{when(ev.receivedAt, night.now)}</TableCell>
+                  <TableCell className="py-1.5">{ev.sender}</TableCell>
+                  <TableCell className="py-1.5">
                     <Link href={nav.href({ ev: ev.id }, "all")} className="hover:underline">
                       {ev.title}
                     </Link>
-                  </td>
-                  <td className="max-w-56 truncate px-2 py-1.5 text-muted-foreground">{who(ev)}</td>
+                  </TableCell>
+                  <TableCell className="max-w-56 truncate py-1.5 text-muted-foreground">{who(ev)}</TableCell>
                   {night.apps.map((app) => {
                     const d = deliveryTo(ev, app.id);
                     return (
-                      <td key={app.id} className="px-2 py-1.5 text-xs">
+                      <TableCell key={app.id} className="py-1.5 text-xs">
                         {d ? <StateWord state={d.state} /> : <span className="text-muted-foreground">not sent here</span>}
-                      </td>
+                      </TableCell>
                     );
                   })}
-                </tr>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         </div>
       )}
       {events.length > shown && (
@@ -663,7 +680,7 @@ export function AppView() {
             </div>
           )}
           <div className="mt-3 flex flex-wrap gap-2">
-            {open && status.tone === "failing" && <Button onClick={() => act({ type: "tryNow", appId: app.id })}>Try now</Button>}
+            {open && status.tone === "failing" && <TryNow appId={app.id} />}
             {stuck.length > 0 && (
               <Resend ids={stuck.map((e) => e.id)} appId={app.id}>
                 Re-send {stuck.length} stuck
@@ -678,37 +695,34 @@ export function AppView() {
             )}
           </div>
         </div>
-        <p className="hidden refined:block">
-          {mine.length} events arrived in the last 24 hours. {mine.length - waiting.length - stuck.length} were delivered
-          {waiting.length > 0 && <span className="font-medium text-warn">, {waiting.length} {waiting.length === 1 ? "is" : "are"} waiting</span>}
-          {stuck.length > 0 && <span className="font-semibold text-trouble">, {stuck.length} {stuck.length === 1 ? "is" : "are"} stuck</span>}.
-        </p>
-        <div className="grid grid-cols-2 gap-2 refined:hidden sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           <Stat label="Arrived, 24 hours" value={mine.length} />
           <Stat label="Delivered" value={mine.length - waiting.length - stuck.length} />
           <Stat label="Waiting" value={waiting.length} tone={waiting.length > 0 ? "wait" : undefined} />
           <Stat label="Stuck" value={stuck.length} tone={stuck.length > 0 ? "bad" : undefined} />
         </div>
         {all.length > 0 && (
-          <table className="w-full rounded-lg border text-sm">
-            <tbody>
-              {all.map((x) => {
-                const s = outageStats(night, x);
-                return (
-                  <tr key={x.id} className="border-t first:border-t-0 hover:bg-muted/40">
-                    <td className="px-3 py-1.5 font-mono text-xs">
-                      <Link href={nav.href({ outage: x.id }, "all")} className="hover:underline">
-                        {when(x.start, night.now)} to {x.end === undefined ? "now" : hm(x.end)}
-                      </Link>
-                    </td>
-                    <td className="px-3 py-1.5">{span((x.end ?? night.now) - x.start)}</td>
-                    <td className="px-3 py-1.5 text-right tabular-nums">{s.waited} waited</td>
-                    <td className="px-3 py-1.5 text-right tabular-nums">{s.stuck} stuck</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+          <div className="rounded-lg border">
+            <Table>
+              <TableBody>
+                {all.map((x) => {
+                  const s = outageStats(night, x);
+                  return (
+                    <TableRow key={x.id}>
+                      <TableCell className="px-3 py-1.5 font-mono text-xs">
+                        <Link href={nav.href({ outage: x.id }, "all")} className="hover:underline">
+                          {when(x.start, night.now)} to {x.end === undefined ? "now" : hm(x.end)}
+                        </Link>
+                      </TableCell>
+                      <TableCell className="px-3 py-1.5">{span((x.end ?? night.now) - x.start)}</TableCell>
+                      <TableCell className="px-3 py-1.5 text-right tabular-nums">{s.waited} waited</TableCell>
+                      <TableCell className="px-3 py-1.5 text-right tabular-nums">{s.stuck} stuck</TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </div>
         )}
       </div>
       <div className="h-fit rounded-lg border p-3">

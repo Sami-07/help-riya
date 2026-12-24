@@ -4,7 +4,7 @@
 // as a short written report. Every deeper look is its own page.
 import { useState, type ReactNode } from "react";
 import Link from "next/link";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, ChevronRight } from "lucide-react";
 import { cn } from "cn";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -13,7 +13,7 @@ import {
   SENDERS, type App, type Ev, type Outage,
 } from "@/lib/night";
 import { ago, date, hm, hms, span, when } from "@/lib/time";
-import { AppSettings, CodeNote, FirstScreen, Headers, History, Payload, Resend, StateWord, who } from "./bits";
+import { AppSettings, CodeNote, FirstScreen, Headers, History, Payload, Resend, StateWord, TryNow, who } from "./bits";
 import { useNav, useNight } from "./store";
 
 export function VariantA() {
@@ -68,16 +68,8 @@ const TONE = { needs: "border-trouble text-trouble", now: "border-warn text-warn
 
 function Block({ tone, kicker, children }: { tone: keyof typeof TONE; kicker: string; children: ReactNode }) {
   return (
-    <section
-      className={cn(
-        "border-l-2 pl-5 refined:border-l-0",
-        TONE[tone].split(" ")[0],
-        tone === "needs" || tone === "now" ? "refined:-mx-3 refined:rounded-xl refined:p-3 refined:sm:-mx-5 refined:sm:p-5" : "refined:border-t refined:border-border refined:pt-8 refined:pl-0",
-        tone === "needs" && "refined:bg-trouble/8",
-        tone === "now" && "refined:bg-warn/8",
-      )}
-    >
-      <div className={cn("mb-2 text-xs font-semibold tracking-wider uppercase refined:text-sm refined:font-medium refined:tracking-normal refined:normal-case", TONE[tone].split(" ")[1])}>{kicker}</div>
+    <section className={cn("border-l-2 pl-5", TONE[tone].split(" ")[0])}>
+      <div className={cn("mb-2 text-xs font-semibold tracking-wider uppercase", TONE[tone].split(" ")[1])}>{kicker}</div>
       <div className="space-y-2 text-[15px] leading-7 text-foreground">{children}</div>
     </section>
   );
@@ -90,6 +82,11 @@ function Back({ href, children }: { href: string; children: ReactNode }) {
       {children}
     </Link>
   );
+}
+
+// The tidied look shows Home as rows. "Before" keeps the stacked blocks and their full wording.
+function useTidy() {
+  return (useNav().get("look") ?? "refined") === "refined";
 }
 
 export type BriefingLinks = { outage: (id: string) => string; event: (id: string) => string; stuck: string };
@@ -109,21 +106,33 @@ export function Briefing({ links, children }: { links: BriefingLinks; children?:
         ? `${stuckCount} event${stuckCount === 1 ? " needs" : "s need"} you.`
         : `${o.needs} things need you.`;
   const handledCount = o.handled.reduce((n, g) => n + g.outages.length, 0);
+  const tidy = useTidy();
+  const onlyFailing = tidy && o.needs === 0 && failingApp !== undefined;
 
   return (
     <div>
       <p className="text-sm text-muted-foreground">
         {date(night.now)}, {hm(night.now)}
       </p>
-      <h1 className="mt-2 text-4xl leading-[1.1] font-semibold tracking-tight text-balance sm:text-5xl">{headline}</h1>
+      <h1 className="mt-2 text-4xl leading-[1.1] font-semibold tracking-tight text-balance sm:text-5xl">
+        {onlyFailing ? `${failingApp.name} is failing.` : headline}
+      </h1>
       <p className="mt-4 text-lg text-muted-foreground">
-        {handledCount === 0 && o.failing.length === 0 && o.needs === 0
+        {onlyFailing
+          ? "You don't need to do anything yet."
+          : handledCount === 0 && o.failing.length === 0 && o.needs === 0
           ? `All ${night.events.length} events from the last 24 hours were delivered. No app failed.`
           : handledCount > 0
             ? `${handledCount === 1 ? "One failure" : `${handledCount} failures`} in the last 24 hours ${handledCount === 1 ? "was" : "were"} handled without you.`
             : "Nothing else happened in the last 24 hours."}
       </p>
 
+      {tidy ? (
+        <div className="mt-10 space-y-8">
+          <Rows links={links} />
+          {children}
+        </div>
+      ) : (
       <div className="mt-10 space-y-10">
         {o.stuckByApp.map(({ app, events }) => {
           const last = events[0] ? deliveryTo(events[0], app.id)?.lines.findLast((l) => l.ok === false) : undefined;
@@ -210,7 +219,195 @@ export function Briefing({ links, children }: { links: BriefingLinks; children?:
 
         {children}
       </div>
+      )}
     </div>
+  );
+}
+
+const TAG = {
+  stuck: { word: "Stuck", text: "text-trouble", dot: "bg-trouble" },
+  paused: { word: "Paused", text: "text-trouble", dot: "bg-trouble" },
+  failing: { word: "Failing", text: "text-warn", dot: "bg-warn" },
+  recovered: { word: "Recovered", text: "text-good", dot: "bg-good-dot" },
+};
+
+const SUB = "-mx-2 grid grid-cols-[1fr_auto] items-center gap-x-4 rounded-md px-2 py-1.5 text-sm hover:bg-muted/60";
+
+function Group({ title, count, children }: { title: string; count: number; children: ReactNode }) {
+  return (
+    <section>
+      <h2 className="mb-2 text-base font-semibold">
+        {title}
+        {count > 1 && <span className="ml-2 font-normal text-muted-foreground">{count}</span>}
+      </h2>
+      <ul className="divide-y rounded-lg border">{children}</ul>
+    </section>
+  );
+}
+
+function Row({ tag, title, note, side, children }: { tag: keyof typeof TAG; title: string; note: ReactNode; side: ReactNode; children?: ReactNode }) {
+  return (
+    <li className="grid gap-x-4 gap-y-2 px-4 py-3.5 sm:grid-cols-[6.5rem_1fr_auto]">
+      <span className={cn("inline-flex items-center gap-2 self-start text-sm font-medium sm:pt-0.5", TAG[tag].text)}>
+        <span className={cn("size-2 shrink-0 rounded-full", TAG[tag].dot)} />
+        {TAG[tag].word}
+      </span>
+      <div className="min-w-0">
+        <p className="font-medium">{title}</p>
+        <div className="text-sm text-muted-foreground">{note}</div>
+      </div>
+      <div className="flex flex-wrap items-start gap-2 sm:justify-end">{side}</div>
+      {children && <div className="border-t pt-2 sm:col-span-2 sm:col-start-2">{children}</div>}
+    </li>
+  );
+}
+
+function Rows({ links }: { links: BriefingLinks }) {
+  const { night, act } = useNight();
+  const o = overview(night);
+  return (
+    <>
+      {o.needs > 0 && (
+        <Group title="Needs you" count={o.stuckByApp.length + o.paused.length}>
+          {o.stuckByApp.map(({ app, events }) => {
+            const last = events[0] ? deliveryTo(events[0], app.id)?.lines.findLast((l) => l.ok === false) : undefined;
+            return (
+              <Row
+                key={app.id}
+                tag="stuck"
+                title={`${events.length} event${events.length === 1 ? "" : "s"} to ${app.name}`}
+                note={`Failed 5 times${events.length === 1 ? "" : " each"}.${last ? ` Last reply: ${last.reply}.` : ""}`}
+                side={
+                  <>
+                    <Resend ids={events.map((e) => e.id)} appId={app.id}>
+                      Re-send {events.length === 1 ? "it" : `all ${events.length}`}
+                    </Resend>
+                    <Link href={links.stuck} className={buttonVariants({ variant: "outline" })}>
+                      Look first
+                    </Link>
+                  </>
+                }
+              >
+                <ul>
+                  {events.slice(0, 5).map((ev) => (
+                    <li key={ev.id}>
+                      <Link href={links.event(ev.id)} className={cn(SUB, "sm:grid-cols-[minmax(0,18rem)_1fr_auto_1rem]")}>
+                        <span className="truncate">{ev.title}</span>
+                        <span className="order-last col-span-2 truncate text-muted-foreground sm:order-none sm:col-span-1">{who(ev)}</span>
+                        <time className="font-mono text-xs text-muted-foreground">{when(ev.receivedAt, night.now)}</time>
+                        <ChevronRight className="hidden size-4 text-muted-foreground/60 sm:block" />
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+              </Row>
+            );
+          })}
+          {o.paused.map(({ app, waiting }) => (
+            <Row
+              key={app.id}
+              tag="paused"
+              title={app.name}
+              note={`${waiting} event${waiting === 1 ? "" : "s"} waiting. You paused it at ${when(app.pausedByYouAt ?? night.now, night.now)}.`}
+              side={<Button onClick={() => act({ type: "resume", appId: app.id })}>Resume and send {waiting === 1 ? "it" : `all ${waiting}`}</Button>}
+            />
+          ))}
+        </Group>
+      )}
+
+      {o.failing.length > 0 && (
+        <Group title="Happening now" count={o.failing.length}>
+          {o.failing.map((outage) => {
+            const s = outageStats(night, outage);
+            const pressed = outage.steps.at(-1)?.text;
+            return (
+              <Row
+                key={outage.id}
+                tag="failing"
+                title={`${appOf(night, outage.appId)?.name}, since ${when(outage.start, night.now)}`}
+                note={
+                  <>
+                    <p>
+                      {s.waited} event{s.waited === 1 ? "" : "s"} waiting, nothing is lost. {emailLine(night, outage).split(". ").slice(1).join(". ")}
+                    </p>
+                    <p>Last reply: {outage.lastReply}.</p>
+                    {pressed?.startsWith("You pressed") && <p>{pressed}</p>}
+                  </>
+                }
+                side={
+                  <>
+                    <TryNow appId={outage.appId} variant="outline" />
+                    <Link href={links.outage(outage.id)} className={buttonVariants({ variant: "outline" })}>
+                      See what is happening
+                    </Link>
+                  </>
+                }
+              >
+                <CodeNote outage={outage} short />
+              </Row>
+            );
+          })}
+        </Group>
+      )}
+
+      {o.handled.length > 0 && (
+        <Group title="Handled without you" count={o.handled.length}>
+          {o.handled.map(({ app, outages }) => {
+            const s = storyStats(night, outages);
+            const [only] = outages;
+            return (
+              <Row
+                key={app.id}
+                tag="recovered"
+                title={`${app.name} failed ${only && outages.length === 1 ? `for ${span(s.downFor)}` : `${outages.length} times`}`}
+                note={
+                  only && outages.length === 1 ? (
+                    <>
+                      <p>
+                        {when(only.start, night.now)} to {hm(only.end ?? night.now)}, {s.customers} customers
+                      </p>
+                      <CodeNote outage={only} short className="text-foreground/90" />
+                    </>
+                  ) : (
+                    `${span(s.downFor)} in total, ${s.customers} customers`
+                  )
+                }
+                side={
+                  <p className="flex flex-wrap gap-x-4 text-sm tabular-nums sm:pt-0.5">
+                    <span>{s.waited} waited</span>
+                    <span>{s.stuck + s.held === 0 ? "all delivered" : `${s.delivered} delivered`}</span>
+                    {s.held > 0 && <span className="font-medium text-warn">{s.held} waiting</span>}
+                    {s.stuck > 0 && <span className="font-semibold text-trouble">{s.stuck} stuck</span>}
+                  </p>
+                }
+              >
+                {only && outages.length === 1 ? (
+                  <Link href={links.outage(only.id)} className={SUB}>
+                    See what happened
+                    <ChevronRight className="size-4 text-muted-foreground/60" />
+                  </Link>
+                ) : (
+                <ul>
+                  {outages.map((outage) => (
+                    <li key={outage.id}>
+                      <Link href={links.outage(outage.id)} className={cn(SUB, "sm:grid-cols-[13rem_1fr_auto_1rem]")}>
+                        <span className="font-mono text-xs leading-5">
+                          {when(outage.start, night.now)} to {hm(outage.end ?? night.now)}
+                        </span>
+                        <span className="hidden text-muted-foreground sm:block">{span((outage.end ?? night.now) - outage.start)}</span>
+                        <span className="tabular-nums">{outageStats(night, outage).waited} waited</span>
+                        <ChevronRight className="hidden size-4 text-muted-foreground/60 sm:block" />
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+                )}
+              </Row>
+            );
+          })}
+        </Group>
+      )}
+    </>
   );
 }
 

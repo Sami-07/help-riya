@@ -5,6 +5,7 @@
 import { useEffect, useMemo } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { buildNight, SCENARIOS, type ScenarioKey } from "@/lib/night";
+import { PageLoading } from "./page-loading";
 import { NightProvider, useNav, useNight } from "./store";
 import { Instrument } from "./looks/instrument";
 import { Paper } from "./looks/paper";
@@ -27,6 +28,7 @@ export function Prototype() {
   const variant = [...VARIANTS, ...DROPPED].find((v) => v.key === nav.get("look")) ?? VARIANTS[1];
   const scenario: ScenarioKey = SCENARIOS.find((s) => s.key === nav.get("scenario"))?.key ?? "recovered";
   const night = useMemo(() => buildNight(scenario), [scenario]);
+  if (nav.get("loading")) return <PageLoading />;
   return (
     <NightProvider key={scenario} initial={night}>
       <div className="pb-24" data-look={variant?.key}>

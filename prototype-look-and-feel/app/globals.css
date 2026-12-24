@@ -132,7 +132,7 @@
 
 /* PROTOTYPE looks. The page's wrapper carries data-look, and :has() lifts the tokens to <html> so panels and dialogs, which render outside the wrapper, get them too. */
 
-/* "refined" is the layout as it was, tidied: a chosen font, greys with a little blue in them, and colour only where something is wrong. */
+/* "refined" is the layout as it was, with its green, amber and red kept: a chosen font and greys with a little blue in them. */
 html:has([data-look="refined"]) {
   --look-sans: var(--font-schibsted);
   --look-display: var(--font-schibsted);
@@ -155,11 +155,6 @@ html:has([data-look="refined"]) {
   --input: oklch(0.9 0.02 260 / 17%);
   --ring: oklch(0.6 0.01 260);
   --radius: 0.5rem;
-  --trouble: oklch(0.71 0.185 25);
-  --warn: oklch(0.83 0.155 80);
-  --good: var(--muted-foreground);
-  --good-dot: transparent;
-  --track: oklch(0.9 0.02 260 / 13%);
 }
 
 html:has([data-look="paper"]) {
@@ -268,5 +263,8 @@ html:has([data-look="signal"]) [data-slot="button"] {
   }
   html {
     @apply font-sans;
+  }
+  a:focus-visible {
+    @apply rounded-sm ring-3 ring-ring/50 outline-none;
   }
 }

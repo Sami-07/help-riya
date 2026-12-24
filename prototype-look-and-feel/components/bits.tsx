@@ -3,14 +3,17 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { cn } from "cn";
 import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Spinner } from "@/components/ui/spinner";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { appOf, codeLine, headersOf, payloadOf, repos, type App, type DeliveryState, type Ev, type Line, type Outage } from "@/lib/night";
 import { hms } from "@/lib/time";
 import { useNight } from "./store";
 
 const STATE: Record<DeliveryState, { word: string; dot: string; text: string }> = {
-  delivered: { word: "Delivered", dot: "bg-good-dot", text: "text-foreground refined:text-muted-foreground" },
-  retrying: { word: "Sending again", dot: "bg-warn animate-pulse", text: "text-warn" },
+  delivered: { word: "Delivered", dot: "bg-good-dot", text: "text-foreground" },
+  retrying: { word: "Sending again", dot: "", text: "text-warn" },
   held: { word: "Waiting", dot: "bg-warn", text: "text-warn" },
   stuck: { word: "Stuck", dot: "bg-trouble", text: "text-trouble font-medium" },
 };
@@ -19,7 +22,7 @@ export function StateWord({ state, className }: { state: DeliveryState; classNam
   const s = STATE[state];
   return (
     <span className={cn("inline-flex items-center gap-1.5 whitespace-nowrap", s.text, className)}>
-      <span className={cn("size-2 shrink-0 rounded-full", s.dot)} />
+      {state === "retrying" ? <Spinner aria-hidden className="size-3" /> : <span className={cn("size-2 shrink-0 rounded-full", s.dot)} />}
       {s.word}
     </span>
   );
@@ -44,10 +47,12 @@ export function History({ lines }: { lines: Line[] }) {
               </span>
               {l.ms !== undefined && l.ms < 10_000 && <span className="text-muted-foreground"> in {l.ms} ms</span>}
               {l.body && (
-                <details className="mt-1">
-                  <summary className="cursor-pointer text-xs text-muted-foreground underline underline-offset-2">What the app sent back</summary>
-                  <pre className="mt-1 overflow-x-auto rounded-md bg-muted p-2 font-mono text-xs leading-5">{l.body}</pre>
-                </details>
+                <Collapsible>
+                  <CollapsibleTrigger render={<Button variant="link" size="xs" className="px-0 text-muted-foreground" />}>What the app sent back</CollapsibleTrigger>
+                  <CollapsibleContent>
+                    <pre className="mt-1 overflow-x-auto rounded-md bg-muted p-2 font-mono text-xs leading-5">{l.body}</pre>
+                  </CollapsibleContent>
+                </Collapsible>
               )}
             </div>
           )}
@@ -71,19 +76,20 @@ export function Payload({ ev }: { ev: Ev }) {
           {lines.length} lines, {(text.length / 1024).toFixed(1)} KB
         </span>
         <span className="flex gap-3">
-          <button type="button" className="underline underline-offset-2" onClick={() => setWrap(!wrap)}>
+          <Button variant="link" size="xs" className="px-0 text-muted-foreground" onClick={() => setWrap(!wrap)}>
             {wrap ? "Don't wrap long lines" : "Wrap long lines"}
-          </button>
-          <button
-            type="button"
-            className="underline underline-offset-2"
+          </Button>
+          <Button
+            variant="link"
+            size="xs"
+            className="px-0 text-muted-foreground"
             onClick={() => {
               void navigator.clipboard.writeText(text); // a failed copy needs no handling in a prototype
               setCopied(true);
             }}
           >
             {copied ? "Copied" : "Copy"}
-          </button>
+          </Button>
         </span>
       </div>
       <pre
@@ -95,9 +101,9 @@ export function Payload({ ev }: { ev: Ev }) {
         {short || all ? text : lines.slice(0, 24).join("\n")}
       </pre>
       {!short && (
-        <button type="button" className="mt-1 text-xs underline underline-offset-2" onClick={() => setAll(!all)}>
+        <Button variant="link" size="xs" className="mt-1 px-0 text-muted-foreground" onClick={() => setAll(!all)}>
           {all ? "Show the first 24 lines only" : `Show all ${lines.length} lines`}
-        </button>
+        </Button>
       )}
     </div>
   );
@@ -158,24 +164,47 @@ export function Resend({ ids, appId, children, variant = "default", size = "defa
   );
 }
 
+export function TryNow({ appId, variant = "default" }: { appId: string; variant?: ButtonLook["variant"] }) {
+  const { act } = useNight();
+  const [trying, setTrying] = useState(false);
+  return (
+    <Button
+      variant={variant}
+      disabled={trying}
+      onClick={() => {
+        setTrying(true);
+        setTimeout(() => {
+          act({ type: "tryNow", appId });
+          setTrying(false);
+        }, 1200);
+      }}
+    >
+      {trying && <Spinner aria-hidden />}
+      {trying ? "Trying" : "Try now"}
+    </Button>
+  );
+}
+
 export function CodeNote({ outage, className, short }: { outage: Outage; className?: string; short?: boolean }) {
   const { night, act } = useNight();
   const line = codeLine(night, outage);
   if (line.kind === "unlinked") {
     return (
-      <label className={cn("flex flex-wrap items-center gap-2 text-sm", className)}>
+      <div className={cn("flex flex-wrap items-center gap-2 text-sm", className)}>
         <span>Link this app to its code to see what shipped before this</span>
-        <select
-          className="h-8 rounded-md border bg-background px-2 text-sm"
-          value=""
-          onChange={(e) => e.target.value && act({ type: "link", appId: outage.appId, repo: e.target.value })}
-        >
-          <option value="">Choose a repository</option>
-          {repos(night).map((r) => (
-            <option key={r}>{r}</option>
-          ))}
-        </select>
-      </label>
+        <Select<string> onValueChange={(repo) => repo && act({ type: "link", appId: outage.appId, repo })}>
+          <SelectTrigger aria-label="Repository for this app">
+            <SelectValue placeholder="Choose a repository" />
+          </SelectTrigger>
+          <SelectContent>
+            {repos(night).map((r) => (
+              <SelectItem key={r} value={r}>
+                {r}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
     );
   }
   if (line.kind === "none") return <p className={className}>No code merged in the 24 hours before this.</p>;
@@ -199,34 +228,37 @@ export function AppSettings({ app }: { app: App }) {
     <div className="space-y-4 text-sm">
       <div>
         <div className="mb-1.5">Message me after the app has been failing for</div>
-        <div className="inline-flex rounded-lg border p-0.5">
+        <div className="inline-flex gap-0.5 rounded-lg border p-0.5">
           {WAITS.map((m) => (
-            <button
+            <Button
               key={m}
-              type="button"
+              size="sm"
+              variant={app.waitMinutes === m ? "default" : "ghost"}
               aria-pressed={app.waitMinutes === m}
               onClick={() => act({ type: "wait", appId: app.id, minutes: m })}
-              className={cn("rounded-md px-2.5 py-1 tabular-nums", app.waitMinutes === m ? "bg-foreground text-background" : "hover:bg-muted")}
+              className="tabular-nums"
             >
               {m}
-            </button>
+            </Button>
           ))}
           <span className="self-center px-2 text-muted-foreground">minutes</span>
         </div>
       </div>
-      <label className="block">
+      <div>
         <div className="mb-1.5">Code for this app lives in</div>
-        <select
-          className="h-8 max-w-full rounded-md border bg-background px-2"
-          value={app.repo ?? ""}
-          onChange={(e) => e.target.value && act({ type: "link", appId: app.id, repo: e.target.value })}
-        >
-          <option value="">Not linked</option>
-          {repos(night).map((r) => (
-            <option key={r}>{r}</option>
-          ))}
-        </select>
-      </label>
+        <Select<string> value={app.repo ?? null} onValueChange={(repo) => repo && act({ type: "link", appId: app.id, repo })}>
+          <SelectTrigger aria-label="Repository for this app" className="max-w-full">
+            <SelectValue placeholder="Not linked" />
+          </SelectTrigger>
+          <SelectContent>
+            {repos(night).map((r) => (
+              <SelectItem key={r} value={r}>
+                {r}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
     </div>
   );
 }
