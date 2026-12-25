@@ -23,6 +23,9 @@ const switches = {
   failing: { status: 500, body: "Something broke" },
 } satisfies Record<string, Answer>;
 
+// A test can put its own clock at another time while a request of the worker comes in.
+const RealDate = Date;
+
 export type ReceivedRequest = {
   eventId: string;
   method: string | undefined;
@@ -53,7 +56,7 @@ export async function playApps() {
       outgoing.writeHead(404).end();
       return;
     }
-    const at = Date.now();
+    const at = RealDate.now();
     for (const count of [app, total]) {
       count.open += 1;
       count.mostOpen = Math.max(count.mostOpen, count.open);
@@ -78,7 +81,7 @@ export async function playApps() {
         at,
       };
       app.requests.push(request);
-      void closed.then(() => (request.closedAt = Date.now()));
+      void closed.then(() => (request.closedAt = RealDate.now()));
       const answer: Answer = app.answer?.(request) ?? switches[app.switch];
       const sendAnswer = () => {
         outgoing.writeHead(answer.status, answer.headers);

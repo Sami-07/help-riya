@@ -548,6 +548,19 @@ We have stopped trying Shopify. Its events are saved. Press Resume when the app 
 We will email you when it is working again.`);
     }, 30_000);
 
+    test("the played app writes down a check at its true time, also while a look stands at another time", async () => {
+      const app = apps.add();
+      app.switch = "failing";
+      const owner = await openAccount(app.url);
+      await owner.post();
+      await owner.failing();
+      const before = app.requests.length;
+      await at(Date.now() + DAY, () =>
+        until(() => app.requests.length > before),
+      );
+      expect(app.requests[before]?.at).toBeLessThanOrEqual(Date.now());
+    });
+
     test("a Resume that comes while we decide to say that we stopped trying is heard, and the wait starts again", async () => {
       const app = apps.add();
       app.switch = "failing";
