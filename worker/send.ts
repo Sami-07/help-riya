@@ -1,10 +1,22 @@
+import http, { type IncomingMessage } from "node:http";
+import https from "node:https";
+import { pipeline } from "node:stream";
+import {
+  constants,
+  createBrotliDecompress,
+  createGunzip,
+  createInflate,
+  type BrotliDecompress,
+  type Gunzip,
+  type Inflate,
+} from "node:zlib";
 import type { Event } from "database/client";
 import { isAddedByOurHosts } from "database/host-headers";
 import { rules } from "database/rules";
 
 const REPLY_CHARACTERS_KEPT = 2_000;
 
-// They belong to one connection, and ours to the app is another. fetch refuses to send the last three.
+// They belong to one connection, and ours to the app is another.
 const CONNECTION_HEADERS = [
   "host",
   "content-length",
@@ -22,18 +34,16 @@ export async function send(event: SavedEvent, url: string) {
   const startedAt = new Date();
   const signal = AbortSignal.timeout(rules.replyWaitSeconds * 1000);
   try {
-    const reply = await fetch(url, {
-      method: "POST",
-      headers: headersFor(event),
-      body: event.body,
-      redirect: "manual",
-      signal,
-    });
+    const reply = await post(event, url, signal);
+    const replyCode = reply.statusCode ?? 0;
     return {
-      outcome: reply.ok ? ("success" as const) : ("failure" as const),
-      replyCode: reply.status,
+      outcome:
+        replyCode >= 200 && replyCode < 300
+          ? ("success" as const)
+          : ("failure" as const),
+      replyCode,
       reason: null,
-      replyText: await readStart(reply.body),
+      replyText: await readStart(decompress(reply)),
       startedAt,
       finishedAt: new Date(),
     };
@@ -49,6 +59,21 @@ export async function send(event: SavedEvent, url: string) {
   }
 }
 
+// Not fetch: it sends an event again by itself after an answer of 421, and hides the code of a 407.
+function post(event: SavedEvent, url: string, signal: AbortSignal) {
+  return new Promise<IncomingMessage>((resolve, reject) => {
+    const { protocol, username, password } = new URL(url);
+    if (username || password)
+      throw Object.assign(new Error(), { code: "PASSWORD_IN_URL" });
+    const { request } = protocol === "https:" ? https : http;
+    const sending = request(url, { method: "POST", signal });
+    sending.on("response", resolve);
+    sending.on("error", reject);
+    sending.setHeaders(headersFor(event));
+    sending.end(event.body);
+  });
+}
+
 function headersFor(event: SavedEvent) {
   const headers = new Headers();
   for (const pair of Array.isArray(event.headers) ? event.headers : []) {
@@ -62,12 +87,34 @@ function headersFor(event: SavedEvent) {
   return headers;
 }
 
+/** The sender's `Accept-Encoding` is passed on, so an app may compress its answer. */
+function decompress(reply: IncomingMessage) {
+  // What has arrived can be read before the end is there.
+  const early = {
+    flush: constants.Z_SYNC_FLUSH,
+    finishFlush: constants.Z_SYNC_FLUSH,
+  };
+  // The reader of the last stream gets the errors of both.
+  const through = (decoder: Gunzip | Inflate | BrotliDecompress) =>
+    pipeline(reply, decoder, () => undefined);
+  switch (reply.headers["content-encoding"]) {
+    case "gzip":
+      return through(createGunzip(early));
+    case "deflate":
+      return through(createInflate(early));
+    case "br":
+      return through(createBrotliDecompress());
+    default:
+      return reply;
+  }
+}
+
 /** Reads no further than it has to, so an app that answers with a huge file or never ends its reply costs us little. */
-async function readStart(body: ReadableStream<Uint8Array> | null) {
+async function readStart(body: AsyncIterable<Uint8Array>) {
   let text = "";
   try {
     const decoder = new TextDecoder();
-    for await (const chunk of body ?? []) {
+    for await (const chunk of body) {
       text += decoder.decode(chunk, { stream: true });
       if (text.length >= REPLY_CHARACTERS_KEPT * 2) break;
     }
@@ -82,15 +129,10 @@ async function readStart(body: ReadableStream<Uint8Array> | null) {
 }
 
 function inWords(error: unknown, url: string, signal: AbortSignal) {
-  // fetch refuses such a URL, and its message repeats the password.
-  const { username, password } = URL.parse(url) ?? {};
-  if (username || password)
-    return "the app's URL has a user name or password in it, and those cannot be sent";
-  const cause = error instanceof Error ? (error.cause ?? error) : error;
-  const code =
-    cause instanceof Error && "code" in cause ? String(cause.code) : "";
-  if (signal.aborted || code === "UND_ERR_CONNECT_TIMEOUT")
+  if (signal.aborted)
     return `no answer within ${String(rules.replyWaitSeconds)} seconds`;
+  const code =
+    error instanceof Error && "code" in error ? String(error.code) : "";
   switch (code) {
     case "ECONNREFUSED":
       return "the connection was refused";
@@ -101,13 +143,11 @@ function inWords(error: unknown, url: string, signal: AbortSignal) {
     case "EHOSTUNREACH":
       return "the address could not be reached";
     case "ECONNRESET":
-    case "UND_ERR_SOCKET":
+    case "EPIPE":
       return "the connection was closed before an answer";
-    default: {
-      const message = cause instanceof Error ? cause.message : String(cause);
-      return message
-        ? `the request failed: ${message}`
-        : "the request failed, and no reason was given. An answer with code 407 does this.";
-    }
+    case "PASSWORD_IN_URL":
+      return "the app's URL has a user name or password in it, and those cannot be sent";
+    default:
+      return `the request failed: ${error instanceof Error ? error.message : String(error)}`;
   }
 }

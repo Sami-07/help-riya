@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
+import { gzipSync } from "node:zlib";
 import type { SenderKind } from "database/client";
 import { expect, test } from "vitest";
 import {
@@ -269,6 +270,28 @@ test("a redirect is a failure and is not followed", async () => {
   });
 });
 
+test("answers of 421 and 407 are each one request, recorded with their code and text", async () => {
+  const [misdirected, proxy] = [apps.add(), apps.add()];
+  misdirected.answer = () => ({ status: 421, body: "Wrong server" });
+  proxy.answer = () => ({ status: 407, body: "Log in to the proxy" });
+  const { post, events } = await sendTo([misdirected.url, proxy.url]);
+  await runWorker({ secondsBetweenTries: [600, 600, 600, 600] });
+  await post();
+  const tries = async () =>
+    (await events()).flatMap(({ deliveries }) =>
+      deliveries.map((delivery) => delivery.tries[0]),
+    );
+  await until(async () =>
+    (await tries()).every((one) => one?.outcome === "failure"),
+  );
+
+  expect([misdirected.requests.length, proxy.requests.length]).toEqual([1, 1]);
+  expect(await tries()).toMatchObject([
+    { replyCode: 421, reason: null, replyText: "Wrong server" },
+    { replyCode: 407, reason: null, replyText: "Log in to the proxy" },
+  ]);
+});
+
 test("an app that cannot be reached is a failure with its reason in words", async () => {
   // The port of a server that has just closed.
   const closed = await playApps();
@@ -282,15 +305,11 @@ test("an app that cannot be reached is a failure with its reason in words", asyn
   const port =
     address !== null && typeof address === "object" ? address.port : 0;
 
-  const proxy = apps.add();
-  proxy.answer = () => ({ status: 407 });
-
   const { post, events } = await sendTo([
     refused,
     `http://127.0.0.1:${String(port)}/`,
     "http://no-such-host.invalid/",
     "not a URL",
-    proxy.url,
   ]);
   await runWorker({ secondsBetweenTries: [600, 600, 600, 600] });
   await post();
@@ -301,7 +320,7 @@ test("an app that cannot be reached is a failure with its reason in words", asyn
   await until(
     async () =>
       (await tries()).filter(({ outcome }) => outcome === "failure").length ===
-      5,
+      4,
   );
   hangingUp.close();
 
@@ -313,7 +332,6 @@ test("an app that cannot be reached is a failure with its reason in words", asyn
     "the connection was closed before an answer",
     "the address was not found",
     "the request failed: Invalid URL",
-    "the request failed, and no reason was given. An answer with code 407 does this.",
   ]);
 });
 
@@ -326,16 +344,27 @@ test("the first 2,000 characters of a reply are kept, and no more of it is waite
   });
   const zero = apps.add();
   zero.answer = () => ({ status: 200, body: "a\0b" });
-  const { post, events, finished } = await sendTo([long.url, zero.url]);
+  const compressed = apps.add();
+  compressed.answer = () => ({
+    status: 200,
+    headers: { "Content-Encoding": "gzip" },
+    body: gzipSync("Thank you"),
+  });
+  const { post, events, finished } = await sendTo([
+    long.url,
+    zero.url,
+    compressed.url,
+  ]);
   await runWorker();
   await post();
   await finished();
 
   const [event] = await events();
-  const [first, second] = event?.deliveries ?? [];
+  const [first, second, third] = event?.deliveries ?? [];
   expect(first?.tries[0]?.replyText).toBe("\u20b9".repeat(1_999) + "\u{1F600}");
   expect(first?.tries[0]).toMatchObject({ outcome: "success" });
   expect(second?.tries[0]?.replyText).toBe("a\uFFFDb");
+  expect(third?.tries[0]?.replyText).toBe("Thank you");
   await until(() => long.open === 0);
 });
 
