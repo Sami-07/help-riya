@@ -1,4 +1,5 @@
 import type { Prisma } from "database/client";
+import { renderEmail } from "./email.ts";
 
 const SENDER = "Catchup <notify@alerts.trycatchup.cloud>";
 const ANSWER_WAIT_MS = 10_000;
@@ -25,7 +26,7 @@ export async function askResend(message: Message) {
         "User-Agent": "catchup",
         "Idempotency-Key": message.id,
       },
-      body: JSON.stringify(emailOf(message)),
+      body: JSON.stringify(await emailOf(message)),
       signal: AbortSignal.timeout(ANSWER_WAIT_MS),
     });
     const answer = (await reply.json()) as Partial<
@@ -52,27 +53,13 @@ export async function askResend(message: Message) {
   }
 }
 
-function emailOf({ appId, subject, body, account }: Message) {
+async function emailOf({ kind, appId, subject, body, account }: Message) {
   const link = new URL(`/apps/${appId}`, DASHBOARD_URL).href;
-  const paragraphs = body.split("\n\n");
-  const linkText = paragraphs.pop() ?? "";
   return {
     from: SENDER,
     to: [account.email],
     subject,
     text: `${body}: ${link}`,
-    html: [
-      ...paragraphs.map((text) => escape(text).replaceAll("\n", "<br>")),
-      `<a href="${link}">${escape(linkText)}</a>`,
-    ]
-      .map((text) => `<p>${text}</p>`)
-      .join("\n"),
+    html: await renderEmail({ kind, subject, body, link }),
   };
 }
-
-const escape = (text: string) =>
-  text
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
