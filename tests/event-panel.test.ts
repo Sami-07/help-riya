@@ -1,10 +1,13 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import type { SenderKind } from "database/client";
 import { findApp } from "database/app";
+import { renameSender } from "database/account";
 import {
   pauseApp,
   resumeApp,
   turnRouteOff,
   turnRouteOn,
+  updateApp,
 } from "database/controls";
 import { findEventPanel } from "database/event-panel";
 import { openQueue } from "database/open-queue";
@@ -20,14 +23,6 @@ async function setUp(kind: SenderKind = "stripe") {
   const app = apps.add();
   const account = await sendTo([app.url], kind);
   const { accountId } = account;
-  await prisma.sender.updateMany({
-    where: { accountId },
-    data: { name: "Stripe" },
-  });
-  await prisma.app.updateMany({
-    where: { accountId },
-    data: { name: "Orders app" },
-  });
   const panels = async () =>
     Promise.all(
       (await account.events()).map(async ({ id }) => {
@@ -57,6 +52,7 @@ async function setUp(kind: SenderKind = "stripe") {
     where: { accountId },
   });
   const { senderId } = await account.routeTo(app.url);
+  await renameSender(prisma, accountId, senderId, "Stripe");
   const press = [prisma, boss, accountId, appId] as const;
   return {
     ...account,
@@ -146,11 +142,89 @@ test("a check shows as a try of the event that was used", async () => {
     `First try: ${failed}`,
     `Second try: ${failed}`,
     `Third try: ${failed}`,
+    "Held. We paused Stripe → Orders app after 3 failed tries in a row.",
     `Fourth try: ${failed}`,
     `Fifth try: ${failed}`,
     "6th try: 200 OK in N ms",
   ]);
 });
+
+test("an event that arrives during a pause says so, and one that is stuck says that we stopped", async () => {
+  const { app, post, finished, panels, routeTo, pause, resume } = await setUp();
+  const lines = async () =>
+    (await panels()).map(({ delivery }) =>
+      delivery.history.map(({ words }) => words),
+    );
+  app.switch = "failing";
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 1,
+  });
+  await post("before");
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  await post("during");
+  app.answer = ({ body }) => ({
+    status: body.toString() === "during" ? 200 : 500,
+  });
+  await until(async () => (await routeTo(app.url)).state === "sending");
+  // A success between its failures keeps the route from being paused again.
+  while ((await panels())[0]?.delivery.state === "waiting") {
+    await post("during");
+    await sleep(200);
+  }
+  await finished();
+  const [before, during] = await lines();
+  expect(before).toContain(
+    "Held. We paused Stripe → Orders app after 3 failed tries in a row.",
+  );
+  // The 3 tries before the pause and the checks do not count: it got a fresh 5 after them.
+  const failures = before?.filter((words) => words.includes("failed, 500"));
+  expect(failures?.length).toBeGreaterThanOrEqual(8);
+  expect(before?.slice(-6)).toEqual([
+    ...["First", "Second", "Third", "Fourth", "Fifth"].map(
+      (name) => `${name} try: failed, 500 Internal Server Error`,
+    ),
+    "Stuck. It failed 5 times, so we stopped trying.",
+  ]);
+  expect(during?.[0]).toBe(
+    "Arrived while Stripe → Orders app was paused. Held.",
+  );
+  expect(during?.at(-1)).toContain("200 OK");
+
+  await pause();
+  await post("during");
+  expect((await lines()).at(-1)).toEqual([
+    "Arrived while you had Orders app paused. Held.",
+  ]);
+  await resume();
+  await finished();
+  expect((await lines()).at(-1)).toEqual([
+    "Arrived while you had Orders app paused. Held.",
+    "Sent after you pressed Resume: 200 OK",
+  ]);
+}, 40_000);
+
+test("an event that was on its way when its sender was paused, and got through, was not held", async () => {
+  const { app, post, panels, finished, routeTo } = await setUp();
+  app.answer = ({ body }) =>
+    body.toString() === "slow"
+      ? { status: 200, afterMs: 3_000 }
+      : { status: app.requests.length > 4 ? 200 : 500 };
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    secondsBetweenChecks: 4,
+  });
+  await post("slow");
+  await until(() => app.open === 1);
+  await post("bad");
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  expect(app.open).toBe(1);
+  await finished(20_000);
+  const [slow] = await panels();
+  expect(slow?.delivery.history.map(({ words }) => words)).toEqual([
+    "First try: 200 OK",
+  ]);
+}, 30_000);
 
 test("a try that is open and a try lost to a restart are told as they are", async () => {
   const { app, post, finished, lines } = await setUp();
@@ -169,6 +243,160 @@ test("a try that is open and a try lost to a restart are told as they are", asyn
     "Second try: 200 OK in N ms",
   ]);
 }, 60_000);
+
+test("one that is stuck after a try was lost to a restart says that no reply of it is recorded", async () => {
+  const { app, post, finished, lines } = await setUp();
+  app.answer = () =>
+    app.requests.length < 5
+      ? { status: 500 }
+      : { status: 200, afterMs: 60_000 };
+  const quick = {
+    secondsBetweenTries: [0, 0, 0, 0],
+    failuresInARowBeforePause: 100,
+  };
+  const running = await runWorker(quick);
+  await post();
+  await until(() => app.requests.length === 5);
+  await running.kill();
+  await runWorker(quick);
+  await finished(35_000);
+  expect((await lines()).slice(-2)).toEqual([
+    "No reply recorded. Our worker restarted.",
+    "Stuck. 4 of its 5 tries failed and 1 has no reply recorded, so we stopped trying.",
+  ]);
+}, 60_000);
+
+test("what was held says whether it was sent when the app answered again or after the owner pressed Resume", async () => {
+  const { app, post, panels, finished, routeTo, resume } = await setUp();
+  const lastLines = async () =>
+    (await panels()).map(({ delivery }) => delivery.history.at(-1)?.words);
+  const isPaused = async () => (await routeTo(app.url)).state === "paused";
+  app.switch = "failing";
+  const checking = await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    secondsBetweenChecks: 2,
+  });
+  await post("1");
+  await until(isPaused);
+  for (const body of ["2", "3"]) await post(body);
+  app.switch = "working";
+  await finished();
+  const last = await lastLines();
+  const again = "Sent when the app answered again: 200 OK";
+  expect(last.filter((words) => words === again)).toHaveLength(2);
+  // The third one was the check that the app answered.
+  expect(last.find((words) => words !== again)).toMatch(/ try: 200 OK$/);
+
+  await checking.stop();
+  app.switch = "failing";
+  await runWorker({ secondsBetweenTries: [0, 0, 0, 0] });
+  await post("4");
+  await until(isPaused);
+  app.switch = "working";
+  await resume();
+  await finished();
+  expect((await lastLines()).at(-1)).toBe(
+    "Sent after you pressed Resume: 200 OK",
+  );
+}, 30_000);
+
+test("an event that is re-sent while its app is paused says why nothing follows", async () => {
+  const { accountId, post, finished, onlyPanel, pause, resume } = await setUp();
+  const words = async () =>
+    (await onlyPanel()).delivery.history.slice(1).map(({ words }) => words);
+  await runWorker();
+  await post();
+  await finished();
+  await pause();
+  const { id } = (await onlyPanel()).delivery;
+  await resendDeliveries(prisma, boss, accountId, [id]);
+  expect(await words()).toEqual([
+    expect.stringMatching(
+      /^Re-sent by you at \d\d:\d\d\. Held, because Orders app is not being sent to right now\.$/,
+    ),
+  ]);
+  await resume();
+  await finished();
+  expect(await words()).toEqual([
+    expect.stringMatching(
+      /^Re-sent by you at \d\d:\d\d\. Held, because Orders app was not being sent to at that time\.$/,
+    ),
+    "Sent after you pressed Resume: 200 OK",
+  ]);
+});
+
+test("an empty reply and one that could not be read are told apart", async () => {
+  const { app, post, panels, finished } = await setUp();
+  app.answer = ({ body }) =>
+    body.toString() === "empty"
+      ? { status: 200 }
+      : {
+          status: 200,
+          headers: { "Content-Encoding": "gzip" },
+          body: "not compressed at all",
+        };
+  await runWorker();
+  await post("empty");
+  await post("not readable");
+  await finished();
+  expect(
+    (await panels()).map(({ delivery }) => delivery.history.at(-1)),
+  ).toMatchObject([
+    {
+      words: "First try: 200 OK",
+      replyText: null,
+      aboutReply: "What the app sent back: nothing. Its reply was empty.",
+    },
+    {
+      words: "First try: 200 OK",
+      replyText: null,
+      aboutReply: "What the app sent back could not be read.",
+    },
+  ]);
+});
+
+test.each<{
+  kind: SenderKind;
+  topic?: string;
+  body: object;
+  orderNumber: string | null;
+}>([
+  {
+    kind: "shopify",
+    topic: "orders/create",
+    body: { name: "#1042" },
+    orderNumber: "#1042",
+  },
+  {
+    kind: "shopify",
+    topic: "shop/update",
+    body: { name: "Riya's shop" },
+    orderNumber: null,
+  },
+  {
+    kind: "stripe",
+    body: {
+      type: "payment_intent.succeeded",
+      data: { object: { metadata: { order_id: "1042" } } },
+    },
+    orderNumber: "#1042",
+  },
+  {
+    kind: "stripe",
+    body: { type: "payment_intent.succeeded", data: { object: {} } },
+    orderNumber: null,
+  },
+])(
+  "the panel of a $kind event with $body names the order $orderNumber",
+  async ({ kind, topic, body, orderNumber }) => {
+    const { post, onlyPanel } = await setUp(kind);
+    await post(
+      JSON.stringify(body),
+      topic ? { "X-Shopify-Topic": topic } : undefined,
+    );
+    expect((await onlyPanel()).panel.orderNumber).toBe(orderNumber);
+  },
+);
 
 test("a Not sent delivery says when its route was turned off", async () => {
   const { post, lines, onlyPanel, onlyDelivery, untick } = await setUp();
@@ -219,14 +447,12 @@ test("the panel tells for each app of an event how it went there", async () => {
   const [orders, inventory] = [apps.add(), apps.add()];
   orders.answer = () => ({ status: 200, body: "Saved" });
   inventory.answer = () => ({ status: 500, body: "Out of memory" });
-  const { accountId, post, finished, events } = await sendTo([
+  const { accountId, post, finished, events, routeTo } = await sendTo([
     orders.url,
     inventory.url,
   ]);
-  await prisma.app.updateMany({
-    where: { url: inventory.url },
-    data: { name: "Inventory app" },
-  });
+  const { appId } = await routeTo(inventory.url);
+  await updateApp(prisma, accountId, appId, { name: "Inventory app" });
   await runWorker({
     secondsBetweenTries: [0, 0, 0, 0],
     failuresInARowBeforePause: 100,
@@ -248,7 +474,10 @@ test("the panel tells for each app of an event how it went there", async () => {
     {
       route: "Stripe → Inventory app",
       state: "stuck",
-      history: Array(5).fill({ ...failed, replyText: "Out of memory" }),
+      history: [
+        ...Array<object>(5).fill({ ...failed, replyText: "Out of memory" }),
+        { words: "Stuck. It failed 5 times, so we stopped trying." },
+      ],
     },
   ]);
 
@@ -262,6 +491,7 @@ test("the panel tells for each app of an event how it went there", async () => {
       state: "delivered",
       history: [
         ...Array<object>(5).fill(failed),
+        { words: "Stuck. It failed 5 times, so we stopped trying." },
         { words: expect.stringMatching(/^Re-sent by you at/) as string },
         { words: "First try: 200 OK" },
       ],
@@ -431,13 +661,19 @@ test("a long payload without deep nesting is shown as it arrived when its lines 
 test("the panel shows the event and its headers as they arrived, and only to its own account", async () => {
   const { accountId, post, onlyPanel, events } = await setUp();
   const other = await setUp();
+  const addedByOurHosts = {
+    "X-Forwarded-For": "203.0.113.7",
+    "X-Forwarded-Host": "in.trycatchup.cloud",
+    "X-Forwarded-Proto": "https",
+    "X-Real-Ip": "203.0.113.7",
+  };
   await post(
     JSON.stringify({
       id: "evt_1",
       type: "payment_intent.succeeded",
       data: { object: { amount_received: 120000, currency: "inr" } },
     }),
-    { "Stripe-Signature": "t=1,v1=abc" },
+    { "Stripe-Signature": "t=1,v1=abc", ...addedByOurHosts },
   );
   const { panel } = await onlyPanel();
   expect(panel).toMatchObject({
@@ -452,6 +688,9 @@ test("the panel shows the event and its headers as they arrived, and only to its
     name: "stripe-signature",
     value: "t=1,v1=abc",
   });
+  const names = panel.headers.map(({ name }) => name);
+  for (const added of Object.keys(addedByOurHosts))
+    expect(names).not.toContain(added.toLowerCase());
   const [event] = await events();
   const open = (account: string) =>
     findEventPanel(prisma, account, event?.id ?? "", "Asia/Kolkata");

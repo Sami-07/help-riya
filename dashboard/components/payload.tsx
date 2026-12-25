@@ -4,21 +4,19 @@ import { cn } from "cn";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { count } from "@/lib/count";
+import { cutShort, LINES_SHOWN } from "@/lib/cut-short";
 import { CopyButton } from "./copy-button";
-
-const LINES_SHOWN = 24;
 
 export function Payload({ text }: { text: string }) {
   const [showsAll, setShowsAll] = useState(false);
   const [wraps, setWraps] = useState(true);
-  const lines = text.split("\n");
-  const isLong = lines.length > LINES_SHOWN;
+  const { lines, shown, isCutInLine } = cutShort(text);
+  const isLong = shown.length < text.length;
   return (
     <div>
       <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <span>
-          {count(lines.length, "line")},{" "}
-          {(new Blob([text]).size / 1024).toFixed(1)} KB
+          {count(lines, "line")}, {(new Blob([text]).size / 1024).toFixed(1)} KB
         </span>
         <span className="flex items-center gap-3">
           <Button
@@ -45,7 +43,7 @@ export function Payload({ text }: { text: string }) {
           wraps && "wrap-anywhere whitespace-pre-wrap",
         )}
       >
-        {isLong && !showsAll ? lines.slice(0, LINES_SHOWN).join("\n") : text}
+        {showsAll ? text : shown}
       </pre>
       {isLong && (
         <Button
@@ -57,8 +55,12 @@ export function Payload({ text }: { text: string }) {
           }}
         >
           {showsAll
-            ? `Show the first ${String(LINES_SHOWN)} lines only`
-            : `Show all ${count(lines.length, "line")}`}
+            ? isCutInLine
+              ? "Show the start only"
+              : `Show the first ${String(LINES_SHOWN)} lines only`
+            : lines > LINES_SHOWN
+              ? `Show all ${count(lines, "line")}`
+              : "Show all of it"}
         </Button>
       )}
     </div>
