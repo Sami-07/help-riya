@@ -180,9 +180,12 @@ test("an event that arrives during a pause says so, and one that is stuck says t
   // The 3 tries before the pause and the checks do not count: it got a fresh 5 after them.
   const failures = before?.filter((words) => words.includes("failed, 500"));
   expect(failures?.length).toBeGreaterThanOrEqual(8);
-  expect(before?.at(-1)).toBe(
+  expect(before?.slice(-6)).toEqual([
+    ...["First", "Second", "Third", "Fourth", "Fifth"].map(
+      (name) => `${name} try: failed, 500 Internal Server Error`,
+    ),
     "Stuck. It failed 5 times, so we stopped trying.",
-  );
+  ]);
   expect(during?.[0]).toBe(
     "Arrived while Stripe → Orders app was paused. Held.",
   );
@@ -197,7 +200,7 @@ test("an event that arrives during a pause says so, and one that is stuck says t
   await finished();
   expect((await lines()).at(-1)).toEqual([
     "Arrived while you had Orders app paused. Held.",
-    "First try: 200 OK",
+    "Sent after you pressed Resume: 200 OK",
   ]);
 }, 40_000);
 
@@ -263,7 +266,7 @@ test("one that is stuck after a try was lost to a restart says that no reply of 
   ]);
 }, 60_000);
 
-test("what was held says that it was sent when the app answered again, but not when the owner pressed Resume", async () => {
+test("what was held says whether it was sent when the app answered again or after the owner pressed Resume", async () => {
   const { app, post, panels, finished, routeTo, resume } = await setUp();
   const lastLines = async () =>
     (await panels()).map(({ delivery }) => delivery.history.at(-1)?.words);
@@ -292,7 +295,9 @@ test("what was held says that it was sent when the app answered again, but not w
   app.switch = "working";
   await resume();
   await finished();
-  expect((await lastLines()).at(-1)).toBe("Fourth try: 200 OK");
+  expect((await lastLines()).at(-1)).toBe(
+    "Sent after you pressed Resume: 200 OK",
+  );
 }, 30_000);
 
 test("an event that is re-sent while its app is paused says why nothing follows", async () => {
@@ -316,7 +321,7 @@ test("an event that is re-sent while its app is paused says why nothing follows"
     expect.stringMatching(
       /^Re-sent by you at \d\d:\d\d\. Held, because Orders app was not being sent to at that time\.$/,
     ),
-    "First try: 200 OK",
+    "Sent after you pressed Resume: 200 OK",
   ]);
 });
 

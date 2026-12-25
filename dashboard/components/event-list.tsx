@@ -3,7 +3,7 @@
 import type { DeliveryState } from "database/client";
 import type { Selection } from "database/resend";
 import { cn } from "cn";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -21,17 +21,21 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { countTicked } from "@/lib/actions";
 import { count } from "@/lib/count";
 import {
+  countRows,
   isTicked,
-  numberThat,
-  numberTicked,
+  resendTo,
   setTick,
+  type Counted,
   type Ticks,
 } from "@/lib/ticks";
+import { CannotResend } from "./cannot-resend";
 import { WaitingLink } from "./waiting-link";
 import { ResendSelected } from "./resend-selected";
 import { StateWord } from "./state-word";
+import { WorkingButton } from "./working-button";
 
 type Row = {
   id: string;
@@ -44,20 +48,23 @@ type Row = {
   deliveries: Partial<
     Record<
       string,
-      { state: DeliveryState; isSendingAgain: boolean; canBeResent: boolean }
+      {
+        appId: string;
+        state: DeliveryState;
+        isSendingAgain: boolean;
+        isRouteOn: boolean;
+      }
     >
   >;
 };
 
 const EVERY_APP = "every app";
 const NONE: Ticks<Row> = { isAll: false, rows: [] };
-const ALL: Ticks<Row> = { isAll: true, rows: [] };
 
 /** On a phone each row stacks: the status words, then the event, then its facts. */
 export function EventList({
   rows,
   total,
-  resendable,
   apps,
   filters,
   openId,
@@ -65,8 +72,6 @@ export function EventList({
 }: {
   rows: Row[];
   total: number;
-  /** Of all events that match, how many could be re-sent to each app. */
-  resendable: Partial<Record<string, number>>;
   apps: { id: string; name: string }[];
   filters: Selection["filters"];
   openId: string | undefined;
@@ -74,17 +79,51 @@ export function EventList({
 }) {
   const [saved, setTicks] = useState<Ticks<Row>>(NONE);
   const [target, setTarget] = useState(filters.appId ?? apps[0]?.id ?? "");
+  // The answer for these ticks. The browser does not have all the events of "Select all", so the database counts them.
+  const [answer, setAnswer] = useState<{
+    of: Ticks<Row>;
+    counted?: Counted;
+    problem?: string;
+  }>();
+  const latest = useRef(saved);
+  // Again at every re-read of the list, which makes new rows.
+  useEffect(() => {
+    latest.current = saved;
+    if (!saved.isAll) return;
+    const show = (now: { counted?: Counted; problem?: string }) => {
+      if (latest.current !== saved) return;
+      setAnswer((last) =>
+        now.problem && last?.of === saved && last.counted
+          ? last
+          : { of: saved, ...now },
+      );
+    };
+    countTicked({ filters, exceptIds: saved.rows.map(({ id }) => id) })
+      .then((now) => {
+        show(typeof now === "string" ? { problem: now } : { counted: now });
+      })
+      .catch(() => {
+        show({ problem: "The events could not be counted. We try again." });
+      });
+  }, [saved, rows, filters]);
   // The rows as they are now. One that is off the screen stays as it was when she ticked it.
   const now = new Map(rows.map((row) => [row.id, row]));
   const ticks = {
     ...saved,
     rows: saved.rows.map((row) => now.get(row.id) ?? row),
   };
-  const number = numberTicked(ticks, total);
-  const goesToTarget = ({ deliveries: { [target]: delivery } }: Row) =>
-    delivery !== undefined &&
-    delivery.canBeResent &&
-    (!filters.state || delivery.state === filters.state);
+  const { isAll } = ticks;
+  const isAnswered = !isAll || answer?.of === saved;
+  const problem = isAll && isAnswered ? answer?.problem : undefined;
+  const counted = isAll
+    ? answer?.counted
+    : countRows(ticks.rows, filters.state);
+  const number = counted?.ticked ?? total;
+  const toAppId = target === EVERY_APP ? undefined : target;
+  const resend =
+    isAnswered && counted
+      ? resendTo(counted, apps, toAppId, filters.state)
+      : null;
   const ids = ticks.rows.map(({ id }) => id);
   const targets = [
     ...apps.map(({ id, name }) => ({ value: id, label: `to ${name}` })),
@@ -92,6 +131,11 @@ export function EventList({
       ? [{ value: EVERY_APP, label: "to every app" }]
       : []),
   ];
+  // A new object each time, so that the answer for an earlier "Select all" is not taken for this one.
+  const selectAll = () => {
+    setTicks({ isAll: true, rows: [] });
+    setAnswer(undefined);
+  };
   return (
     <div className="space-y-3">
       <div className="flex min-h-8 flex-wrap items-center gap-3 text-sm max-md:gap-2">
@@ -107,9 +151,7 @@ export function EventList({
             variant="link"
             size="xs"
             className="px-0 md:hidden"
-            onClick={() => {
-              setTicks(ALL);
-            }}
+            onClick={selectAll}
           >
             Select all {total.toLocaleString("en-IN")}
           </Button>
@@ -147,21 +189,28 @@ export function EventList({
         )}
         {/* Always here, so the question stays open when a re-read takes the ticked events off the list. */}
         <ResendSelected
-          number={
-            target === EVERY_APP
-              ? number
-              : numberThat(ticks, goesToTarget, resendable[target] ?? 0)
-          }
-          isShownAtZero={number > 0}
+          number={resend?.number ?? 0}
+          ticked={number}
           selection={{
             filters,
-            ...(ticks.isAll ? { exceptIds: ids } : { eventIds: ids }),
-            ...(target !== EVERY_APP && target && { toAppId: target }),
+            ...(isAll ? { exceptIds: ids } : { eventIds: ids }),
+            ...(toAppId && { toAppId }),
           }}
           onSent={() => {
             setTicks(NONE);
           }}
         />
+        {number > 0 && !isAnswered && (
+          <WorkingButton size="sm" isWorking workingText="Counting" />
+        )}
+        {number > 0 && resend?.whyNone && (
+          <CannotResend size="sm">{resend.whyNone}</CannotResend>
+        )}
+        {number > 0 && problem && (
+          <span role="alert" className="text-trouble">
+            {problem}
+          </span>
+        )}
         {number > 0 && (
           <Button
             variant="link"
@@ -189,7 +238,8 @@ export function EventList({
                   aria-label={`Select all ${total.toLocaleString("en-IN")}`}
                   checked={number > 0 && number === total}
                   onCheckedChange={(isOn) => {
-                    setTicks(isOn ? ALL : NONE);
+                    if (isOn) selectAll();
+                    else setTicks(NONE);
                   }}
                 />
               </TableHead>

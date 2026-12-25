@@ -103,7 +103,7 @@ export async function findEvents(
         state: delivery.state,
         appId: delivery.appId,
         isSendingAgain: isSendingAgain(delivery),
-        canBeResent: delivery.state !== "waiting" && delivery.route.isOn,
+        isRouteOn: delivery.route.isOn,
       })),
     })),
   };

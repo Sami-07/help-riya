@@ -33,28 +33,39 @@ export async function findEventPanel(
   const event = await findEvent(prisma, accountId, eventId);
   if (!event) return null;
   const { sender, type, body, receivedAt } = event;
-  const since = {
+  const ends = event.deliveries.flatMap(({ finishedAt }) => finishedAt ?? []);
+  const isOver = ends.length === event.deliveries.length;
+  const meanwhile = {
+    startedAt: isOver
+      ? { lte: new Date(Math.max(...ends.map(Number), Number(receivedAt))) }
+      : undefined,
     OR: [{ endedAt: null }, { endedAt: { gt: receivedAt } }],
   };
-  const routeId = { in: event.deliveries.map(({ routeId }) => routeId) };
-  const [pauses, answeredChecks, ownerPauses] = await Promise.all([
-    prisma.routePause.findMany({ where: { routeId, ...since } }),
-    prisma.try.findMany({
+  const [pauses, ownerPauses] = await Promise.all([
+    prisma.routePause.findMany({
       where: {
-        routeId,
-        kind: "check",
-        outcome: "success",
-        finishedAt: { gt: receivedAt },
+        routeId: { in: event.deliveries.map(({ routeId }) => routeId) },
+        ...meanwhile,
       },
-      select: { routeId: true, startedAt: true, finishedAt: true },
     }),
     prisma.ownerPause.findMany({
       where: {
         appId: { in: event.deliveries.map(({ appId }) => appId) },
-        ...since,
+        ...meanwhile,
       },
     }),
   ]);
+  const inEndedPauses = pauses.flatMap(({ routeId, startedAt, endedAt }) =>
+    endedAt ? [{ routeId, finishedAt: { gte: startedAt, lte: endedAt } }] : [],
+  );
+  // Only inside the pauses. Outside them a busy sender has very many tries, and Postgres would read them all.
+  const answeredChecks =
+    inEndedPauses.length > 0
+      ? await prisma.try.findMany({
+          where: { kind: "check", outcome: "success", OR: inEndedPauses },
+          select: { routeId: true, startedAt: true, finishedAt: true },
+        })
+      : [];
   const bodyText = textOf(event);
   const namedBy =
     type !== null && body.length <= LARGEST_BODY_NAMED ? bodyText : null;
@@ -184,45 +195,51 @@ function historyOf(
           `Held. We paused ${route} after ${String(rules.failuresInARowBeforePause)} failed tries in a row.`,
         ),
       );
-    const isFirstAfterAnswer = (one: Try, before: Try | undefined) => {
-      const lastPause = [...pauses, ...ownerPauses]
-        .filter(
-          ({ endedAt }) =>
-            endedAt && ranFrom < endedAt && endedAt <= one.startedAt,
+    const lastPauseBefore = (at: Date) =>
+      [...pauses, ...ownerPauses]
+        .flatMap(({ endedAt, isAnswered }) =>
+          endedAt && ranFrom < endedAt && endedAt <= at
+            ? [{ endedAt, isAnswered }]
+            : [],
         )
         .sort((a, b) => Number(a.endedAt) - Number(b.endedAt))
         .at(-1);
-      return (
-        lastPause?.isAnswered === true &&
-        // One that was on its way when the pause ended was not held by it.
-        (!before || Number(before.finishedAt) <= Number(lastPause.endedAt))
-      );
-    };
-    const answered = triesOfRun.map((one, index) => ({
-      at: one.startedAt,
-      words: inWords(
-        one,
-        one.outcome === "success" &&
-          one.kind === "normal" &&
-          isFirstAfterAnswer(one, triesOfRun[index - 1])
-          ? "Sent when the app answered again"
-          : `${nth(index + 1)} try`,
-      ),
-      /** How long the app took to reply. */
-      ms:
-        one.finishedAt && one.replyCode !== null
-          ? one.finishedAt.getTime() - one.startedAt.getTime()
-          : null,
-      replyText: one.replyText || null,
-      /** Why there is no text to show, when the app did reply. */
-      aboutReply:
-        one.replyCode === null || one.replyText
-          ? null
-          : one.replyText === ""
-            ? "What the app sent back: nothing. Its reply was empty."
-            : "What the app sent back could not be read.",
-      isResult: one.outcome === "success" || one.outcome === "failure",
-    }));
+    let number = 0;
+    const answered = triesOfRun.map((one, index) => {
+      const before = triesOfRun[index - 1];
+      const pause = lastPauseBefore(one.startedAt);
+      // A pause gives a fresh 5 tries, so they are counted from the first again.
+      number =
+        pause && before && before.startedAt < pause.endedAt ? 1 : number + 1;
+      // One that was on its way when the pause ended was not held by it.
+      const wasHeld =
+        pause &&
+        (!before || Number(before.finishedAt) <= Number(pause.endedAt));
+      const name =
+        wasHeld && one.outcome === "success" && one.kind === "normal"
+          ? pause.isAnswered
+            ? "Sent when the app answered again"
+            : "Sent after you pressed Resume"
+          : `${nth(number)} try`;
+      return {
+        at: one.startedAt,
+        words: inWords(one, name),
+        /** How long the app took to reply. */
+        ms:
+          one.finishedAt && one.replyCode !== null
+            ? one.finishedAt.getTime() - one.startedAt.getTime()
+            : null,
+        replyText: one.replyText || null,
+        /** Why there is no text to show, when the app did reply. */
+        aboutReply:
+          one.replyCode === null || one.replyText
+            ? null
+            : one.replyText === ""
+              ? "What the app sent back: nothing. Its reply was empty."
+              : "What the app sent back could not be read.",
+        isResult: one.outcome === "success" || one.outcome === "failure",
+      };
+    });
     return [
       ...(at ? [told(at, resentInWords(at))] : arrival),
       ...[...held, ...answered].sort(

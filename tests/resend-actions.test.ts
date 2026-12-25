@@ -1,4 +1,4 @@
-import type { countResendable, Selection } from "database/resend";
+import type { countResendable, countTicked, Selection } from "database/resend";
 import { expect, test, vi } from "vitest";
 import { apps, runWorker, sendTo, until } from "./event-path.ts";
 
@@ -25,6 +25,9 @@ const actions = await vi.importActual<{
   countResendable: (
     selected: Selection,
   ) => Promise<Awaited<ReturnType<typeof countResendable>> | string>;
+  countTicked: (
+    selected: Selection,
+  ) => Promise<Awaited<ReturnType<typeof countTicked>> | string>;
   resendCounted: (questionId: string) => Promise<number>;
   cancelResend: (questionId: string) => Promise<void>;
   resendDelivery: (deliveryId: string) => Promise<boolean>;
@@ -52,6 +55,10 @@ async function deliverTo(numberOfApps: number, events: number) {
 
 test("one press re-sends 400 deliveries, each app gets each event exactly once more, and a second press sends nothing", async () => {
   const { played, finished } = await deliverTo(4, 100);
+  expect(await actions.countTicked({ filters: {} })).toMatchObject({
+    ticked: 100,
+    toAnyApp: 100,
+  });
   const { id, apps: counted } = await ask({ filters: {} });
   expect(counted.map(({ count }) => count)).toEqual([100, 100, 100, 100]);
 

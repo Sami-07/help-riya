@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { when } from "@/lib/when";
+import { CannotResend } from "./cannot-resend";
 import { WaitingLink } from "./waiting-link";
 import { Payload } from "./payload";
 import { ResendOne } from "./resend-one";
@@ -178,14 +179,9 @@ function DeliveryBlock({
             {isRouteOn ? (
               <ResendOne deliveryId={id} isStuck={state === "stuck"} />
             ) : (
-              <Button
-                size="xs"
-                variant="outline"
-                disabled
-                className="h-auto min-h-6 shrink py-0.5 text-left whitespace-normal text-muted-foreground disabled:opacity-100"
-              >
+              <CannotResend size="xs">
                 Can&apos;t re-send. You turned off {route}.
-              </Button>
+              </CannotResend>
             )}
           </div>
         )}

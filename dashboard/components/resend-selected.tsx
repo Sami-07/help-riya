@@ -24,14 +24,16 @@ const inIndia = (number: number) => number.toLocaleString("en-IN");
 /** Asks how many events go to each app, and then sends exactly those. One event alone goes out without the question. */
 export function ResendSelected({
   number,
+  ticked = number,
   selection,
-  isShownAtZero = false,
   onSent,
   size = "sm",
   children = `Re-send ${number.toLocaleString("en-IN")}`,
 }: {
+  /** The events that go to one app or more. */
   number: number;
-  isShownAtZero?: boolean;
+  /** All that she ticked, also the ones that cannot go. */
+  ticked?: number;
   selection: Selection;
   onSent?: () => void;
 } & Pick<ComponentProps<typeof Button>, "size" | "children">) {
@@ -42,7 +44,7 @@ export function ResendSelected({
   const [isSending, startSending] = useTransition();
   const { apps = [] } = question ?? {};
   const asked = apps.reduce((sum, app) => sum + app.count, 0);
-  const leavesSomeOut = asked === 0 || apps.some(({ count }) => count < number);
+  const leavesSomeOut = asked === 0 || apps.some(({ count }) => count < ticked);
   const paused = apps.flatMap(({ app }) =>
     app.isPausedByOwner ? [app.name] : [],
   );
@@ -98,10 +100,9 @@ export function ResendSelected({
 
   return (
     <>
-      {(number > 0 || isShownAtZero) && (
+      {number > 0 && (
         <WorkingButton
           size={size}
-          disabled={number === 0}
           isWorking={isCounting || (isSending && !isOpen)}
           workingText={number === 1 ? "Re-sending" : "Counting"}
           onClick={ask}

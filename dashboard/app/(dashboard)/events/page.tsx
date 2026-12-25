@@ -9,7 +9,6 @@ import {
   SlowSearch,
 } from "database/events";
 import { findSearchProblem, readSearch } from "database/event-text";
-import { countResendablePerApp } from "database/resend";
 import { rules } from "database/rules";
 import { findTestBatch } from "database/test-batch";
 import { cn } from "cn";
@@ -117,12 +116,11 @@ async function EventsListed({
   const search = address.search && readSearch(address.search);
   const { accountId, timeZone } = await readTimeZone();
   const { olderThan, filters, reader, prepared, list } = await reading;
-  const [{ senders, apps }, { count, events }, perState, resendable, sent] =
+  const [{ senders, apps }, { count, events }, perState, sent] =
     await Promise.all([
       getSendersAndApps(),
       list,
       countEventsByState(reader, accountId, prepared),
-      countResendablePerApp(reader, accountId, prepared),
       batch ? findTestBatch(prisma, accountId, batch) : null,
     ]);
   const left = count - events.length;
@@ -216,7 +214,6 @@ async function EventsListed({
           ),
         }))}
         total={count}
-        resendable={resendable}
         apps={apps.map(({ id, name }) => ({ id, name }))}
         filters={filters}
         openId={openId}

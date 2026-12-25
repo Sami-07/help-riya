@@ -211,6 +211,18 @@ export async function countResendable(selected: resend.Selection) {
   }
 }
 
+/** For "Select all", where the browser does not have all the events. */
+export async function countTicked(selected: resend.Selection) {
+  const { id: accountId } = await getAccount();
+  const asked = selection.parse(selected);
+  try {
+    return await resend.countTicked(prismaFor(asked.filters), accountId, asked);
+  } catch (error) {
+    if (error instanceof SlowSearch) return error.message;
+    throw error;
+  }
+}
+
 /** The press after the question. */
 export async function resendCounted(questionId: string) {
   const { id: accountId } = await getAccount();
