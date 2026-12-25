@@ -29,7 +29,13 @@ const pool = openPool(connectionString, {
   connectionTimeoutMillis: 5_000,
   query_timeout: 5_000,
   // eslint-disable-next-line @typescript-eslint/no-misused-promises -- The types say void, and pg-pool waits for it.
-  onConnect: endSilentTransactions,
+  onConnect: async (client) => {
+    await endSilentTransactions(client);
+    // Prisma names the schema in its own queries, and not in the ones we write.
+    await client.query(
+      `set search_path to ${client.escapeIdentifier(schemas.tables)}`,
+    );
+  },
 });
 const prisma = createPrisma(pool, schemas.tables);
 const bossPool = {

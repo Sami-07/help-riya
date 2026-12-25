@@ -277,7 +277,7 @@ function finish(
         data: { state: "delivered", finishedAt, jobId: null },
       });
       if (kind === "check") await resume(tx, boss, route);
-      else if (!isLate)
+      else if (!isLate && route.failuresInARow > 0)
         await tx.route.update({
           where: { id: route.id },
           data: { failuresInARow: 0 },

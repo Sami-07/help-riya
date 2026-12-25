@@ -3,6 +3,7 @@ import pg from "pg";
 import { expect, test } from "vitest";
 import { createOwnDatabase } from "./own-database.ts";
 import { inScratchSchemas, listSchemas } from "./scratch-schemas.ts";
+import { deliverThroughBothPorts, migrate } from "./through-both-ports.ts";
 
 // The run against Supabase must never touch a schema that is not its own. This shows it on the local Postgres.
 test.each([
@@ -50,3 +51,14 @@ test.each([
     expect(left).toEqual([]);
   },
 );
+
+test("the receiver and the worker keep to the schema that the URL names, also for a pause and a recovery", async () => {
+  const url = await createOwnDatabase();
+  await inScratchSchemas(
+    { pooled: url, direct: url },
+    async (scratch, pool) => {
+      migrate(scratch.direct);
+      await deliverThroughBothPorts(scratch.pooled, scratch.direct, pool);
+    },
+  );
+}, 60_000);
