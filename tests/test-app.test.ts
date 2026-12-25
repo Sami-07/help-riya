@@ -114,7 +114,8 @@ async function setUp({
       });
       expect(reply.status).toBe(200);
     },
-    receipts: (appId = app.id) => listReceipts(prisma, account.id, appId),
+    receipts: (appId = app.id, limit = 100) =>
+      listReceipts(prisma, account.id, appId, limit),
     /** Every delivery to one test app, the oldest event first. */
     deliveries: async (appId = app.id) => {
       const saved = await prisma.event.findMany({
@@ -395,6 +396,27 @@ test("the same event coming in many times at once is counted every time", async 
   expect(await receipts()).toMatchObject({
     total: 1,
     newest: [{ timesReceived: 12 }],
+  });
+});
+
+test("what came in is listed newest first up to the limit, with the number of all events", async () => {
+  const { app, post, receipts } = await setUp();
+  await runWorker();
+  for (const id of ["evt_1", "evt_2", "evt_3"]) {
+    await post(`{"id":"${id}"}`);
+    await until(async () =>
+      (await receipts()).newest.some(({ eventId }) => eventId === id),
+    );
+  }
+
+  const listed = async (limit: number) => {
+    const { total, newest } = await receipts(app.id, limit);
+    return { total, ids: newest.map(({ eventId }) => eventId) };
+  };
+  expect(await listed(2)).toEqual({ total: 3, ids: ["evt_3", "evt_2"] });
+  expect(await listed(4)).toEqual({
+    total: 3,
+    ids: ["evt_3", "evt_2", "evt_1"],
   });
 });
 

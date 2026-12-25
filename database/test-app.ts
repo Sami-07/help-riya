@@ -1,12 +1,11 @@
 import type { PrismaClient, TestAppSwitch } from "./generated/client.ts";
 
-const NEWEST = 100;
-
-/** What came in at a test app of the account: how many events, and the ones that came in last. It acted on each once. */
+/** What came in at a test app of the account: how many events, and the ones that came in last, up to the limit. It acted on each once. */
 export async function listReceipts(
   prisma: PrismaClient,
   accountId: string,
   appId: string,
+  limit: number,
 ) {
   const where = { appId, app: { accountId } };
   const [total, newest] = await Promise.all([
@@ -14,7 +13,7 @@ export async function listReceipts(
     prisma.testAppReceipt.findMany({
       where,
       orderBy: [{ lastAt: "desc" }, { eventId: "asc" }],
-      take: NEWEST,
+      take: limit,
       select: {
         eventId: true,
         timesReceived: true,
