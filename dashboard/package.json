@@ -3,8 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node --env-file-if-exists=../.env --env-file=../.env.development node_modules/next/dist/bin/next dev",
-    "build": "node --env-file-if-exists=../.env node_modules/next/dist/bin/next build",
+    "dev": "node run-next.ts dev",
+    "build": "node run-next.ts build",
     "typecheck": "next typegen && tsc"
   },
   "dependencies": {
