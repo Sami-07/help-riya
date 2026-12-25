@@ -46,7 +46,7 @@ async function openHome(...urls: string[]) {
     pause: () => pauseApp(...press),
     resume: () => resumeApp(...press),
     untick: (senderId: string) => turnRouteOff(...press, senderId),
-    tick: (senderId: string) => turnRouteOn(prisma, accountId, appId, senderId),
+    tick: (senderId: string) => turnRouteOn(...press, senderId),
   };
 }
 
@@ -161,6 +161,35 @@ test("an amber mark begins when the app's failure did, and a sender that failed 
     ],
   });
 });
+
+test("an app that takes an event again and then fails on has a second mark, from when its page says it is failing since", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openHome(app.url);
+  await runWorker({ ...QUICK, secondsBetweenTries: [1, 1, 1, 1] });
+  const route = () => owner.routeTo(app.url);
+  await owner.post("taken");
+  await owner.post("refused");
+  await expect.poll(async () => (await route()).state, POLL).toBe("paused");
+  app.answer = ({ body }) => ({
+    status: body.toString() === "taken" ? 200 : 500,
+  });
+  await expect.poll(async () => (await route()).pauseNumber, POLL).toBe(2);
+
+  const { pausedAt, pauseEndedAt } = await route();
+  const page = await findApp(prisma, owner.accountId, owner.appId);
+  const { open } = await owner.outagesOf(app.url);
+  expect(Number(page?.since)).toBeGreaterThan(Number(open?.startedAt));
+  expect(Number(pausedAt) - Number(page?.since)).toBeGreaterThan(1_000);
+  const failing = { kind: "failing", outageId: open?.id };
+  const parts = [
+    { ...failing, startedAt: open?.startedAt, endedAt: pauseEndedAt },
+    { ...failing, startedAt: page?.since, endedAt: null },
+  ];
+  expect((await owner.table()).apps).toMatchObject([
+    { state: "failing", since: page?.since, rows: [{ parts }] },
+  ]);
+}, 30_000);
 
 test("an app that failed 6 times has 6 marks, each with the times that Home tells for it", async () => {
   const app = apps.add();

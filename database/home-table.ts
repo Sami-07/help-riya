@@ -1,11 +1,11 @@
-import type { PrismaClient, TryOutcome } from "./generated/client.ts";
+import type { Outage, PrismaClient, TryOutcome } from "./generated/client.ts";
 
 const DAY_MS = 86_400_000;
 
 type Stretch = { startedAt: Date; endedAt: Date | null };
 type Pause = Stretch & {
   outageId: string;
-  outage: { startedAt: Date; pausedAt: Date };
+  outage: Pick<Outage, "startedAt" | "pausedAt" | "failingSince" | "waitsFrom">;
 };
 
 /** Each app of the account with one row for each sender that goes to it: how its last 24 hours went. */
@@ -25,7 +25,7 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
         url: true,
         pausedByOwnerAt: true,
         ownerPauses: { where: inTheDay, select: stretch },
-        outages: { where: { endedAt: null }, select: { startedAt: true } },
+        outages: { where: { endedAt: null }, select: { failingSince: true } },
         routes: {
           where: { isOn: true },
           orderBy: { senderId: "asc" },
@@ -37,7 +37,14 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
               select: {
                 ...stretch,
                 outageId: true,
-                outage: { select: { startedAt: true, pausedAt: true } },
+                outage: {
+                  select: {
+                    startedAt: true,
+                    pausedAt: true,
+                    failingSince: true,
+                    waitsFrom: true,
+                  },
+                },
               },
             },
             sender: { select: { id: true, kind: true, name: true } },
@@ -63,7 +70,7 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
               : ("working" as const),
           since:
             pausedByOwnerAt ??
-            (isFailing ? (outages[0]?.startedAt ?? null) : null),
+            (isFailing ? (outages[0]?.failingSince ?? null) : null),
           rows: routes.map(({ id: routeId, sender, pauses }) => {
             const {
               arrived = 0,
@@ -92,9 +99,15 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
 function partsOf(pauses: Pause[], ownerPauses: Stretch[], from: Date) {
   const failing = pauses
     .map(({ outageId, outage, endedAt, ...pause }) => {
-      // The pause that opened the outage is told from the first failure on, as everywhere else.
-      const isFirst = pause.startedAt.getTime() === outage.pausedAt.getTime();
-      const { startedAt } = isFirst ? outage : pause;
+      const isAt = (at: Date | null) =>
+        at?.getTime() === pause.startedAt.getTime();
+      // Home and the app's page tell a failure from its first failed try on. The outage has that time for the pause that
+      // opened it and for the one that started its wait again.
+      const startedAt = isAt(outage.pausedAt)
+        ? outage.startedAt
+        : isAt(outage.waitsFrom)
+          ? outage.failingSince
+          : pause.startedAt;
       // Nothing is sent from then on, so nothing fails. Resume ends both pauses.
       const byOwner = ownerPauses.find(
         (one) =>
