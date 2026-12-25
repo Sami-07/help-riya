@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { attachDatabasePool, waitUntil } from "@vercel/functions";
 import { createPrisma, openPool, schemasOf } from "database/client";
+import { searchable } from "database/event-text";
 import { isNeverStored, TEST_BATCH_HEADER } from "database/host-headers";
 import { saveRepository } from "database/merge";
 import { openQueue } from "database/open-queue";
@@ -19,6 +20,8 @@ const ANSWER_WITHIN_MS = 4_500;
 const COMMIT_WITHIN_MS = 4_000;
 // The database refuses to look for an ID that is not one, and the event would not be saved.
 const UUID = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i;
+// In characters. The index of the search is written inside the save, and a longer text could make that too slow.
+export const LONGEST_FILED_AT_ONCE = 64 * 1024;
 // A query config, so that only this query gets the short limit.
 const PING = { text: "select 1", query_timeout: 1_000 };
 
@@ -76,6 +79,8 @@ export function createReceiver(connectionString: string) {
     if (sender?.kind !== kind) return false;
     const fields = readEvent(sender.kind, headers, body);
     const repository = sender.kind === "github" ? readRepository(fields) : null;
+    const contentType = headers.get("Content-Type");
+    const text = searchable(sender.kind, contentType, body);
 
     await prisma.$transaction(
       async (tx) => {
@@ -94,6 +99,9 @@ export function createReceiver(connectionString: string) {
             body,
             headers: [...headers].filter(([name]) => !isNeverStored(name)),
             ...fields,
+            bodyText: text,
+            isTextReady: true,
+            isTextFiled: !text || text.length <= LONGEST_FILED_AT_ONCE,
             testBatchId: testBatch?.id,
           },
           select: { id: true },

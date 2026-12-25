@@ -1,6 +1,12 @@
 import { fromPrisma, type PgBoss } from "pg-boss";
 import { inShortSave } from "./controls.ts";
-import { groupsThatWaited, matching, type EventFilters } from "./events.ts";
+import {
+  groupsThatWaited,
+  inTime,
+  matching,
+  prepareSearch,
+  type EventFilters,
+} from "./events.ts";
 import { Prisma, type PrismaClient } from "./generated/client.ts";
 import { DELIVERY_QUEUE, type DeliveryJob } from "./queue.ts";
 import { rules } from "./rules.ts";
@@ -15,18 +21,21 @@ export type Selection = { filters: EventFilters; eventIds?: string[] };
 export async function countResendable(
   prisma: PrismaClient,
   accountId: string,
-  selection: Selection,
+  { filters: asked, eventIds }: Selection,
 ) {
   const askedAt = new Date();
+  const filters = await prepareSearch(prisma, accountId, asked);
   const limit = rules.deliveriesPerResend;
   const found = await Promise.all(
-    groupsThatWaited(selection.filters.outageId).map((waited) =>
-      prisma.delivery.findMany({
-        where: resendable(accountId, selection, waited),
-        orderBy: [{ finishedAt: "asc" }, { number: "asc" }],
-        take: limit + 1,
-        select: { id: true, number: true, appId: true, finishedAt: true },
-      }),
+    groupsThatWaited(filters.outageId).map((waited) =>
+      inTime(prisma, filters, (tx) =>
+        tx.delivery.findMany({
+          where: resendable(accountId, { filters, eventIds }, waited),
+          orderBy: [{ finishedAt: "asc" }, { number: "asc" }],
+          take: limit + 1,
+          select: { id: true, number: true, appId: true, finishedAt: true },
+        }),
+      ),
     ),
   );
   const matches = found.flat();

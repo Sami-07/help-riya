@@ -14,7 +14,7 @@ import { ActionButton } from "@/components/action-button";
 import { ActionForm } from "@/components/action-form";
 import { CodeNote } from "@/components/code-note";
 import { RepositoryPicker } from "@/components/repository-picker";
-import { EventPanel } from "@/components/event-panel";
+import { EventPanel, NewerOlder } from "@/components/event-panel";
 import { OutagePanel } from "@/components/outage-panel";
 import { ResendSelected } from "@/components/resend-selected";
 import { readShown } from "@/components/show-older";
@@ -287,10 +287,16 @@ export default keepLastGood(async function AppPage({
           event={event}
           timeZone={zone}
           closeHref={homeHref({ app: app.id, outage: outage.id, show })}
-          newerHref={hrefTo(beside?.newer)}
-          olderHref={hrefTo(beside?.older)}
-          position={
-            beside ? `${inFull(beside.place)} of ${inFull(beside.count)}` : null
+          beside={
+            <NewerOlder
+              newerHref={hrefTo(beside?.newer)}
+              olderHref={hrefTo(beside?.older)}
+              position={
+                beside
+                  ? `${inFull(beside.place)} of ${inFull(beside.count)}`
+                  : null
+              }
+            />
           }
         />
       )}

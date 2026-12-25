@@ -195,9 +195,9 @@ test.each(["null", "7", '"evt_1"', "[]"])(
   },
 );
 
-test("a body that is not valid UTF-8 has no text", () => {
-  expect(read("stripe", Uint8Array.of(0x7b, 0xff, 0xfe, 0x7d))).toEqual({
-    bodyText: null,
+test("a body that is not valid UTF-8 is read as windows-1252", () => {
+  expect(read("stripe", Uint8Array.of(0x4a, 0x6f, 0x73, 0xe9))).toEqual({
+    bodyText: "José",
     ...nothing,
   });
 });

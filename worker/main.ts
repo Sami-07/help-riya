@@ -17,6 +17,7 @@ import {
 import { rules } from "database/rules";
 import { PgBoss } from "pg-boss";
 import { deliver, underWay } from "./deliver.ts";
+import { fileTexts } from "./file-texts.ts";
 import { lookForMessages } from "./messages.ts";
 
 const LOOK_FOR_DEAD_JOBS_EVERY_MS = 5_000;
@@ -115,6 +116,7 @@ process.on("SIGTERM", () => {
   stopping.abort();
   void stop();
 });
+void fileTexts(prisma, pool, stopping.signal);
 console.log("The worker is running");
 
 // pg-boss gives no signal when it takes a dead worker's job back, so its own timer would leave the job waiting

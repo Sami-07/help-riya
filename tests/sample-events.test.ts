@@ -13,6 +13,7 @@ import type { SampleEvent } from "database/client";
 import { turnRouteOff } from "database/controls";
 import { countEventsByState, findEvents } from "database/events";
 import { findEvent } from "database/event";
+import { textOf } from "database/event-text";
 import { at, readJson } from "database/json";
 import { openQueue } from "database/open-queue";
 import { countResendable } from "database/resend";
@@ -320,7 +321,7 @@ test.each<{
     });
     const event = await findEvent(prisma, accountId, listed?.id ?? "");
     expect(event?.senderEventId).toMatch(id);
-    const body = readJson(event?.bodyText ?? null);
+    const body = readJson(event && textOf(event));
     for (const [path, value] of Object.entries(found))
       expect(at(body, path), path).toBe(value);
   },

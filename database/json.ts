@@ -1,3 +1,8 @@
+// A Postgres text column cannot hold a zero byte, and a save must never fail on a field we read.
+export function storable(text: string) {
+  return text.includes("\0") ? null : text;
+}
+
 /** Undefined when the text is not JSON. */
 export function readJson(text: string | null): unknown {
   if (text === null) return undefined;
