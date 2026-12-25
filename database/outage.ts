@@ -171,7 +171,7 @@ export async function findLastOutage(prisma: PrismaClient, appId: string) {
         ? null
         : latest(
             answers.map(
-              ({ answeredAt, pauseEndedAt }) => answeredAt ?? pauseEndedAt,
+              ({ answeredAt, turnedOffAt }) => answeredAt ?? turnedOffAt,
             ),
           )),
   };
@@ -243,11 +243,12 @@ function findAnswers(prisma: PrismaClient, outageIds: string[]) {
     {
       outageId: string;
       isTurnedOff: boolean;
+      turnedOffAt: Date | null;
       pauseEndedAt: Date | null;
       answeredAt: Date | null;
     }[]
   >`
-    select pause."outageId", pause."endedAt" as "pauseEndedAt",
+    select pause."outageId", pause."endedAt" as "pauseEndedAt", route."turnedOffAt",
       -- Its owner may have turned it on again since.
       coalesce(route."turnedOffAt" >= pause."endedAt", false) as "isTurnedOff", (
       select min("finishedAt") from "Try"

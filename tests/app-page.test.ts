@@ -2008,15 +2008,17 @@ test("an event that is being saved while its failing sender is unticked is count
   });
 });
 
-test.each(["the only one", "one of two"])(
+test.each(["the only one", "one of two", "after a Resume"])(
   "the page says Working as soon as the failing sender is unticked, also while an event of it is on its way (%s)",
-  async (senders) => {
+  async (which) => {
     const { app, owner, outages, outage } = await openFailingApp(3, {
       secondsBetweenChecks: 1,
     });
-    if (senders === "one of two") await owner.addPoster("shopify");
+    if (which === "one of two") await owner.addPoster("shopify");
     app.answer = () => ({ status: 500, afterMs: 3_000 });
-    await until(() => app.open === 1);
+    if (which === "after a Resume") await owner.resume();
+    const onTheirWay = which === "after a Resume" ? 3 : 1;
+    await until(() => app.open === onTheirWay);
     await owner.untick();
     const page = await owner.page();
     expect((await outages()).open).toMatchObject({ id: outage.id });
@@ -2025,7 +2027,7 @@ test.each(["the only one", "one of two"])(
       state: "working",
       since: null,
       workingSince: turnedOffAt,
-      waiting: 1,
+      waiting: onTheirWay,
     });
     expect(isSendingAgain(page)).toBe(false);
     expect(tellState(page, "Asia/Kolkata")).toBe(
