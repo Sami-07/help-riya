@@ -413,6 +413,26 @@ test("the counts are of the events that arrived in exactly the last 24 hours", a
   ).toMatchObject({ replyCode: 200 });
 });
 
+test("an event that got stuck longer ago is still in Stuck, as Home still says that it needs her", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openHome(app.url);
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    failuresInARowBeforePause: 100,
+  });
+  await owner.post();
+  await owner.finished();
+  const inThirtyHours = Date.now() + 30 * 60 * MINUTE;
+  const home = await at(inThirtyHours, () =>
+    findHome(prisma, owner.accountId, null),
+  );
+  expect(home.needsYou).toMatchObject([{ kind: "stuck", stuck: 1 }]);
+  expect((await at(inThirtyHours, owner.table)).apps).toMatchObject([
+    { rows: [{ arrived: 0, delivered: 0, waiting: 0, stuck: 1 }] },
+  ]);
+});
+
 test("a day of 28,780 deliveries after thousands of older ones is counted exactly, and in less than 2 seconds", async () => {
   const owner = await openHome(apps.add().url, apps.add().url);
   await owner.addPoster("shopify");
