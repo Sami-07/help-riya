@@ -2,7 +2,13 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import pg from "pg";
 import { PrismaClient } from "./generated/client.ts";
 
-export type { Event, SenderKind } from "./generated/client.ts";
+export type {
+  Event,
+  Prisma,
+  Route,
+  SenderKind,
+  TryKind,
+} from "./generated/client.ts";
 
 export function createPrisma(pool: pg.Pool, schema = "public") {
   return new PrismaClient({ adapter: new PrismaPg(pool, { schema }) });

@@ -1,53 +1,66 @@
-import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { createPrisma } from "database/client";
-import { DELIVERY_QUEUE, type DeliveryJob } from "database/queue";
+import type { createPrisma, Prisma, Route, TryKind } from "database/client";
+import {
+  DELIVERY_QUEUE,
+  type DeliveryJob,
+  type RouteJob,
+} from "database/queue";
 import { rules } from "database/rules";
 import { fromPrisma, type Job, type PgBoss } from "pg-boss";
+import { hold, lockRoute, pause, queueCheck, queueDelivery } from "./route.ts";
 import { send } from "./send.ts";
+
+type Started = Awaited<ReturnType<typeof openTry>>;
 
 const ASK_DATABASE_AGAIN_AFTER_MS = 1_000;
 // 33 sends share 6 connections, so a step may have to wait for one.
 const TRANSACTION = { maxWait: 5_000, timeout: 5_000 };
 
-// The deliveries this worker is sending, or whose reply it is still saving.
+const TO_SEND = {
+  event: { select: { id: true, receivedAt: true, body: true, headers: true } },
+  app: { select: { url: true } },
+} satisfies Prisma.DeliveryInclude;
+
+// The tries this worker is sending, or whose reply it is still saving, by the ID of their job.
 export const underWay = new Map<string, Promise<void>>();
 
 /** One try: save that it started, send the event, save how it went. No transaction is open while the app is asked. */
 export async function deliver(
   prisma: ReturnType<typeof createPrisma>,
   boss: PgBoss,
-  job: Job<DeliveryJob>,
+  job: Job<DeliveryJob | RouteJob>,
 ) {
-  const { deliveryId } = job.data;
   // pg-boss gives a job out again after 20 seconds, also when this worker is alive and still holds the reply.
-  await underWay.get(deliveryId);
+  await underWay.get(job.id);
 
-  const started = await start(prisma, job).catch(async (error: unknown) => {
-    console.error("A try was not started:", error);
-    // pg-boss gives a failed job out again at once.
-    await sleep(ASK_DATABASE_AGAIN_AFTER_MS);
-    throw error;
-  });
+  const started = await start(prisma, boss, job).catch(
+    async (error: unknown) => {
+      console.error("A try was not started:", error);
+      // pg-boss gives a failed job out again at once.
+      await sleep(ASK_DATABASE_AGAIN_AFTER_MS);
+      throw error;
+    },
+  );
   if (!started) return;
 
   const sending = sendAndSave(prisma, boss, job, started);
-  underWay.set(deliveryId, sending);
+  underWay.set(job.id, sending);
   await sending;
-  underWay.delete(deliveryId);
+  underWay.delete(job.id);
 }
 
 async function sendAndSave(
   prisma: ReturnType<typeof createPrisma>,
   boss: PgBoss,
-  job: Job<DeliveryJob>,
-  { tryId, event, url }: NonNullable<Awaited<ReturnType<typeof start>>>,
+  job: Job<DeliveryJob | RouteJob>,
+  started: Started,
 ) {
-  const result = await send(event, url);
+  const { event, app } = started.delivery;
+  const result = await send(event, app.url);
   // The app has the event by now. Saving again is safe, and giving up would send it a second time.
   for (;;) {
     try {
-      await finish(prisma, boss, job, tryId, result);
+      await finish(prisma, boss, job, started, result);
       return;
     } catch (error) {
       console.error("A reply was not saved, saving it again:", error);
@@ -56,111 +69,192 @@ async function sendAndSave(
   }
 }
 
-function start(prisma: ReturnType<typeof createPrisma>, job: Job<DeliveryJob>) {
+function start(
+  prisma: ReturnType<typeof createPrisma>,
+  boss: PgBoss,
+  { id: jobId, data }: Job<DeliveryJob | RouteJob>,
+) {
+  return prisma.$transaction(
+    async (tx) =>
+      "routeId" in data
+        ? startCheck(tx, boss, jobId, data.routeId)
+        : startNormal(tx, jobId, data.deliveryId),
+    TRANSACTION,
+  );
+}
+
+async function startNormal(
+  tx: Prisma.TransactionClient,
+  jobId: string,
+  deliveryId: string,
+) {
   // Only the job that the delivery expects may change it.
-  const expected = {
-    id: job.data.deliveryId,
+  const expected = { id: deliveryId, state: "waiting" as const, jobId };
+  const found = await tx.delivery.findUnique({
+    where: expected,
+    select: { routeId: true },
+  });
+  if (!found) return null;
+  const route = await lockRoute(tx, found.routeId);
+  const delivery = await tx.delivery.findUnique({
+    where: expected,
+    include: TO_SEND,
+  });
+  if (!delivery) return null;
+  const { triesLeft } = delivery;
+  const isPaused = route.state === "paused";
+  const isOutOfTries = !isPaused && triesLeft === 0;
+
+  // Only a worker that stopped leaves a try open. It was counted when it started.
+  await tx.try.updateMany({
+    where: { deliveryId, outcome: null },
+    data: {
+      outcome: "no_reply_recorded",
+      reason: `No reply recorded. Our worker restarted.${isPaused || isOutOfTries ? "" : " Sent again."}`,
+    },
+  });
+  if (isPaused) {
+    await hold(tx, deliveryId);
+    return null;
+  }
+  if (isOutOfTries) {
+    await tx.delivery.update({
+      where: { id: deliveryId },
+      data: {
+        state: "stuck",
+        finishedAt: new Date(),
+        nextTryAt: null,
+        jobId: null,
+      },
+    });
+    return null;
+  }
+
+  await tx.delivery.update({
+    where: { id: deliveryId },
+    data: { triesLeft: triesLeft - 1, nextTryAt: null },
+  });
+  return openTry(tx, "normal", route, {
+    ...delivery,
+    triesLeft: triesLeft - 1,
+  });
+}
+
+/** Sends one held delivery of a paused route, the next one each time, going round the list. */
+async function startCheck(
+  tx: Prisma.TransactionClient,
+  boss: PgBoss,
+  jobId: string,
+  routeId: string,
+) {
+  const route = await lockRoute(tx, routeId);
+  if (route.jobId !== jobId) return null;
+
+  // One that was on its way when the route was paused is passed over until its reply is here.
+  const held = {
+    routeId,
     state: "waiting" as const,
-    jobId: job.id,
+    tries: { none: { outcome: null } },
   };
-  return prisma.$transaction(async (tx) => {
-    const delivery = await tx.delivery.findUnique({
-      where: expected,
-      include: {
-        event: {
-          select: { id: true, receivedAt: true, body: true, headers: true },
-        },
-        app: { select: { url: true } },
-      },
-    });
-    if (!delivery) return null;
-    const isOutOfTries = delivery.triesLeft === 0;
+  const oldest = { orderBy: { number: "asc" as const }, include: TO_SEND };
+  const delivery =
+    (await tx.delivery.findFirst({
+      where: { ...held, number: { gt: route.lastCheckedNumber ?? 0 } },
+      ...oldest,
+    })) ?? (await tx.delivery.findFirst({ where: held, ...oldest }));
+  if (!delivery) {
+    await queueCheck(tx, boss, route, new Date());
+    return null;
+  }
 
-    // Only a worker that stopped leaves a try open. It was counted when it started.
-    await tx.try.updateMany({
-      where: { deliveryId: delivery.id, outcome: null },
-      data: {
-        outcome: "no_reply_recorded",
-        reason: `No reply recorded. Our worker restarted.${isOutOfTries ? "" : " Sent again."}`,
-      },
+  await tx.route.update({
+    where: { id: routeId },
+    data: { lastCheckedNumber: delivery.number },
+  });
+  // Its own job may not have come up yet, and must not send it any more.
+  if (delivery.jobId) {
+    await boss.deleteJob(DELIVERY_QUEUE, delivery.jobId, {
+      db: fromPrisma(tx),
     });
-    const { count } = await tx.delivery.updateMany({
-      where: expected,
-      data: isOutOfTries
-        ? {
-            state: "stuck",
-            finishedAt: new Date(),
-            nextTryAt: null,
-            jobId: null,
-          }
-        : { triesLeft: { decrement: 1 }, nextTryAt: null },
-    });
-    if (count === 0 || isOutOfTries) return null;
+    await hold(tx, delivery.id);
+  }
+  return openTry(tx, "check", route, delivery);
+}
 
-    const { id: tryId } = await tx.try.create({
-      data: {
-        deliveryId: delivery.id,
-        kind: "normal",
-        resend: delivery.resentAt.length,
-        startedAt: new Date(),
-      },
-      select: { id: true },
-    });
-    return { tryId, event: delivery.event, url: delivery.app.url };
-  }, TRANSACTION);
+async function openTry(
+  tx: Prisma.TransactionClient,
+  kind: TryKind,
+  route: Route,
+  delivery: Prisma.DeliveryGetPayload<{ include: typeof TO_SEND }>,
+) {
+  const { id: tryId } = await tx.try.create({
+    data: {
+      deliveryId: delivery.id,
+      kind,
+      resend: delivery.resentAt.length,
+      pauseNumber: route.pauseNumber,
+      startedAt: new Date(),
+    },
+    select: { id: true },
+  });
+  return { tryId, kind, delivery };
 }
 
 function finish(
   prisma: ReturnType<typeof createPrisma>,
   boss: PgBoss,
-  job: Job<DeliveryJob>,
-  tryId: string,
+  job: Job<DeliveryJob | RouteJob>,
+  { tryId, kind, delivery }: Started,
   result: Awaited<ReturnType<typeof send>>,
 ) {
   return prisma.$transaction(async (tx) => {
+    const route = await lockRoute(tx, delivery.routeId);
     const { count } = await tx.try.updateMany({
       where: { id: tryId, outcome: null },
       data: result,
     });
     // This reply is saved already, or the job was given up on and another one has taken the delivery over.
     if (count === 0) return;
+    await boss.complete(DELIVERY_QUEUE, job, null, { db: fromPrisma(tx) });
 
-    const db = fromPrisma(tx);
-    await boss.complete(DELIVERY_QUEUE, job, null, { db });
-
-    const where = { id: job.data.deliveryId };
-    const { triesLeft, appId, number } = await tx.delivery.findUniqueOrThrow({
-      where,
-    });
-    const wait =
-      rules.secondsBetweenTries[rules.secondsBetweenTries.length - triesLeft];
-    if (result.outcome === "success" || wait === undefined) {
+    const where = { id: delivery.id };
+    const { finishedAt } = result;
+    if (result.outcome === "success") {
       await tx.delivery.update({
         where,
-        data: {
-          state: result.outcome === "success" ? "delivered" : "stuck",
-          finishedAt: result.finishedAt,
-          jobId: null,
-        },
+        data: { state: "delivered", finishedAt, jobId: null },
+      });
+      await tx.route.update({
+        where: { id: route.id },
+        data: { failuresInARow: 0 },
       });
       return;
     }
 
-    const jobId = randomUUID();
-    await tx.delivery.update({
-      where,
-      data: { jobId, nextTryAt: new Date(Date.now() + wait * 1000) },
+    if (kind === "check") {
+      await queueCheck(tx, boss, route, result.startedAt);
+      return;
+    }
+
+    const failuresInARow = route.failuresInARow + 1;
+    if (failuresInARow >= rules.failuresInARowBeforePause) {
+      await hold(tx, delivery.id);
+      await pause(tx, boss, route, failuresInARow);
+      return;
+    }
+    await tx.route.update({
+      where: { id: route.id },
+      data: { failuresInARow },
     });
-    await boss.send(
-      DELIVERY_QUEUE,
-      { deliveryId: job.data.deliveryId } satisfies DeliveryJob,
-      {
-        id: jobId,
-        group: { id: appId },
-        priority: -number,
-        startAfter: wait,
-        db,
-      },
-    );
+
+    const { triesLeft } = delivery;
+    const wait =
+      rules.secondsBetweenTries[rules.secondsBetweenTries.length - triesLeft];
+    if (wait === undefined)
+      await tx.delivery.update({
+        where,
+        data: { state: "stuck", finishedAt, jobId: null },
+      });
+    else await queueDelivery(tx, boss, delivery, triesLeft, wait);
   }, TRANSACTION);
 }

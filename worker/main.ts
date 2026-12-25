@@ -7,7 +7,11 @@ import {
   openPool,
   schemasOf,
 } from "database/client";
-import { DELIVERY_QUEUE, type DeliveryJob } from "database/queue";
+import {
+  DELIVERY_QUEUE,
+  type DeliveryJob,
+  type RouteJob,
+} from "database/queue";
 import { rules } from "database/rules";
 import { PgBoss } from "pg-boss";
 import { deliver, underWay } from "./deliver.ts";
@@ -55,7 +59,7 @@ boss.on("warning", (warning) => {
 setDefaultAutoSelectFamilyAttemptTimeout(3_000);
 
 await boss.start();
-await boss.work<DeliveryJob>(
+await boss.work<DeliveryJob | RouteJob>(
   DELIVERY_QUEUE,
   {
     localConcurrency: rules.openTriesInTotal,

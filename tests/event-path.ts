@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { addApp, addSender, createAccount } from "database/account";
 import { createPrisma, type SenderKind } from "database/client";
+import { findApp } from "database/app";
 import { findEvent } from "database/event";
 import type { rules } from "database/rules";
 import pg from "pg";
@@ -88,8 +89,18 @@ export async function sendTo(urls: string[], kind: SenderKind = "stripe") {
     );
   };
   return {
+    accountId: account.id,
     post,
     events,
+    /** The route to the app with this URL, as the app's page will show it. */
+    routeTo: async (url: string) => {
+      const { id } = await prisma.app.findFirstOrThrow({
+        where: { accountId: account.id, url },
+      });
+      const [route] = (await findApp(prisma, account.id, id))?.routes ?? [];
+      if (!route) throw new Error("There is no route");
+      return route;
+    },
     /** The only delivery of the only event. */
     onlyDelivery: async () => {
       const [event] = await events();
