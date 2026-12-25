@@ -70,6 +70,10 @@ function post(event: SavedEvent, url: string, signal: AbortSignal) {
     const sending = request(url, { method: "POST", signal });
     sending.on("response", resolve);
     sending.on("error", reject);
+    // An answer of 101 that changes the protocol gives neither of the two. After one of them this does nothing.
+    sending.on("close", () => {
+      reject(Object.assign(new Error(), { code: "NO_ANSWER" }));
+    });
     sending.setHeaders(headersFor(event));
     sending.end(event.body);
   });
@@ -146,6 +150,8 @@ function inWords(error: unknown, url: string, signal: AbortSignal) {
     case "ECONNRESET":
     case "EPIPE":
       return "the connection was closed before an answer";
+    case "NO_ANSWER":
+      return "the request ended without an answer, as with a WebSocket address";
     case "PASSWORD_IN_URL":
       return "the app's URL has a user name or password in it, and those cannot be sent";
     default:
