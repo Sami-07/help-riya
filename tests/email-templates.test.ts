@@ -136,6 +136,8 @@ const failing = {
   waiting: waiting(6, 5, 3),
   lastReply: TOO_SLOW,
   secondsBetweenChecks: 300,
+  stillTried: ["Stripe", "Shopify", "GitHub"],
+  stopped: [],
   onlyFrom: [],
   tookSome: false,
 };

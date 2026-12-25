@@ -197,13 +197,21 @@ async function startsWaitAgain(
   outage: Outage,
 ) {
   if (!outage.waitsFrom) return true;
-  const isTaken = {
-    outageId: outage.id,
-    state: "delivered",
-    finishedAt: { gt: outage.failingSince },
-  } as const;
-  const taken = await tx.delivery.findFirst({
-    where: { OR: [isTaken, { earlierRuns: { some: isTaken } }] },
+  const waited = { outageId: outage.id };
+  const itsRoutes = await tx.route.findMany({
+    where: {
+      appId: outage.appId,
+      deliveries: { some: { OR: [waited, { earlierRuns: { some: waited } }] } },
+    },
+    select: { id: true },
+  });
+  // Also an event that did not wait: after a Resume the app can take new ones first.
+  const taken = await tx.try.findFirst({
+    where: {
+      routeId: { in: itsRoutes.map(({ id }) => id) },
+      outcome: "success",
+      finishedAt: { gt: outage.waitsFrom },
+    },
     select: { id: true },
   });
   const pausedToo = await tx.route.count({

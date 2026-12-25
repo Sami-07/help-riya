@@ -21,7 +21,12 @@ type Failure = Facts & {
   waiting: string[];
   lastReply: Reply | null;
 };
-type Checked = Failure & { secondsBetweenChecks: number };
+type Checked = Failure & {
+  secondsBetweenChecks: number;
+  stillTried: string[];
+  /** The senders that we have stopped trying while we still try the others. */
+  stopped: string[];
+};
 
 /**
  * `onlyFrom` names the senders that fail while the others get through. `tookSome` is for an app that took a delivery of
@@ -31,10 +36,7 @@ export function failingWords(
   facts: Checked & { onlyFrom: string[]; tookSome: boolean },
 ) {
   const { app, since, now, waiting, onlyFrom, tookSome } = facts;
-  const from =
-    onlyFrom.length > 0
-      ? ` from ${new Intl.ListFormat("en-GB").format(onlyFrom)}`
-      : "";
+  const from = onlyFrom.length > 0 ? ` from ${list(onlyFrom)}` : "";
   return {
     subject: `[Action needed] ${app} is failing. ${areWaiting(waiting)}`,
     paragraphs: [
@@ -150,9 +152,23 @@ export function pausedByOwnerWords(
   };
 }
 
-function weGoOn({ secondsBetweenChecks, hasRealInbox }: Checked) {
+function weGoOn({
+  secondsBetweenChecks,
+  stillTried,
+  stopped,
+  hasRealInbox,
+}: Checked) {
+  const [tried, from] =
+    stopped.length > 0
+      ? [` ${list(stillTried)}`, ` from ${list(stillTried)}`]
+      : ["", ""];
   return [
-    `We are still trying every ${every(secondsBetweenChecks)}. When the app answers, we will send everything that is waiting. You do not need to re-send anything.`,
+    `We are still trying${tried} every ${every(secondsBetweenChecks)}. When the app answers, we will send everything that is waiting${from}. You do not need to re-send anything.`,
+    ...(stopped.length > 0
+      ? [
+          `We have stopped trying ${list(stopped)}. ${stopped.length === 1 ? "Its" : "Their"} events are saved. Press Resume when the app is fixed.`,
+        ]
+      : []),
     `We will ${hasRealInbox ? "email you" : "post a message here"} when it is working again.`,
   ];
 }
@@ -182,6 +198,9 @@ function cut(text: string) {
 
 const lines = (...texts: string[]) =>
   texts.filter((text) => text !== "").join("\n");
+
+const list = (senders: string[]) =>
+  new Intl.ListFormat("en-GB").format(senders);
 
 const many = (events: number) =>
   `${String(events)} event${events === 1 ? "" : "s"}`;
