@@ -362,3 +362,25 @@ test("two emails with the same subject carry their own ID, so that Gmail keeps t
   });
   expect(new Set(ids).size).toBe(2);
 });
+
+test("an email has the dashboard's fonts, and others where no font can be loaded", async () => {
+  const { html } = await send("failing", failingWords(failing));
+  for (const name of ["Schibsted Grotesk", "JetBrains Mono"])
+    expect(html).toMatch(
+      new RegExp(
+        `@font-face \\{\\s*font-family: '${name}';[^}]*https://fonts\\.gstatic\\.com/s/[^)]+\\.woff2`,
+      ),
+    );
+  const [, body = ""] = /<\/div><\/div>(.*)<\/body>/s.exec(html) ?? [];
+  // The tag that each piece of text stands in.
+  const texts = [
+    ...body.replaceAll(/<!--.*?-->/gs, "").matchAll(/(<[^>]+>)([^<]+)/g),
+  ].filter(([, , text]) => text !== "● " && text?.trim() !== "");
+  expect(texts.length).toBeGreaterThan(10);
+  for (const [, tag, text] of texts)
+    if (!tag?.startsWith("</"))
+      expect(tag, text).toMatch(
+        /font-family:&#x27;(Schibsted Grotesk&#x27;,.*, Arial, sans-serif|JetBrains Mono&#x27;,.*, monospace)[;"]/,
+      );
+  expect(html).toMatch(/<td[^>]*JetBrains Mono[^>]*>\d+<\/td>/);
+});
