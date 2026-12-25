@@ -1,4 +1,6 @@
 import { randomBytes } from "node:crypto";
+import { globSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createPrisma, openPool } from "database/client";
 import { findEventPanel } from "database/event-panel";
@@ -487,6 +489,76 @@ test("the count of each state is what the list holds for that state, whatever is
   for (const search of ["as", "nobody"])
     expect(await count({ search }), search).toEqual(none);
 });
+
+test("events are accepted while each step of the database update for the search waits and builds", async () => {
+  const { postFromStripe, postFromOther, find } = await setUp();
+  await postFromStripe({ type: "older", email: "Asha@example.com" });
+  // As it was before the update.
+  await pool.query(`
+    drop index "Event_bodyText_idx", "Event_senderEventId_idx";
+    alter table "Event" drop column "isTextFiled";
+    update "Event" set "bodyText" = convert_from(body, 'UTF8')`);
+  const [addColumn = "", ...indexes] = globSync(
+    join(
+      import.meta.dirname,
+      "../database/prisma/migrations/*_search_*/migration.sql",
+    ),
+  )
+    .toSorted()
+    .map((file) => readFileSync(file, "utf8"));
+  expect(indexes).toHaveLength(3);
+
+  const saving = await pool.connect();
+  /** Runs the step while another save is still open. The step has to wait for that save, and no new save for the step. */
+  const besideASave = async (sql: string, meanwhile: () => Promise<void>) => {
+    await saving.query('begin; lock table "Event" in row exclusive mode');
+    const step = pool.query(sql);
+    // Its error is read below.
+    step.catch(() => undefined);
+    try {
+      await until(async () => {
+        const { rowCount } = await pool.query(
+          "select from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'",
+        );
+        return rowCount === 1;
+      });
+      await meanwhile();
+    } finally {
+      await saving.query("rollback");
+    }
+    await step;
+  };
+  try {
+    // Saves do wait for this one, so it gives up long before a sender would be told 503.
+    const startedAt = performance.now();
+    await expect(besideASave(addColumn, () => sleep(2_500))).rejects.toThrow(
+      "lock timeout",
+    );
+    expect(performance.now() - startedAt).toBeLessThan(4_000);
+    await pool.query(addColumn);
+    for (const index of indexes)
+      await besideASave(index, async () => {
+        for (let sent = 0; sent < 3; sent += 1)
+          await postFromOther("vikram@example.com");
+      });
+  } finally {
+    saving.release();
+  }
+
+  const { rows } = await pool.query(
+    `select indisvalid as "isValid" from pg_index
+    where indexrelid::regclass::text in ('"Event_text_not_filed"', '"Event_bodyText_idx"', '"Event_senderEventId_idx"')`,
+  );
+  expect(rows).toEqual([
+    { isValid: true },
+    { isValid: true },
+    { isValid: true },
+  ]);
+  expect(await find("vikram@example.com")).toHaveLength(9);
+  expect(await find("asha@example.com")).toEqual([]);
+  await runWorker();
+  await until(async () => (await find("asha@example.com"))[0] === "older");
+}, 60_000);
 
 test("Postgres itself stops a search after 8 seconds, all that a page reads together, and she reads what to do", async () => {
   const { accountId } = await setUp();
