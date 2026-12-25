@@ -105,3 +105,50 @@ test("the checks come less often after a while, and then stop with no job left",
   expect(app.requests).toHaveLength(3 + 5);
   expect(await routeTo(app.url)).toMatchObject({ state: "paused", held: 2 });
 }, 30_000);
+
+test("an accepted check brings the route back, and every held event goes out oldest first with a fresh 5 tries", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const { post, events, finished, routeTo } = await sendTo([app.url]);
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 1,
+    // Side by side, requests would reach the app in any order.
+    openTriesPerApp: 1,
+  });
+  await post("1");
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  for (const body of ["2", "3", "4", "5", "6", "7", "8"]) await post(body);
+  // The three tries that paused the route and one check, with event 1.
+  await until(() => app.requests.length === 4);
+  app.answer = () => ({ status: 200, afterMs: 200 });
+  await until(() => app.requests.length === 7);
+  await post("new");
+  await finished();
+
+  expect(bodies(app.requests.slice(4))).toEqual([
+    "2",
+    "1",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "new",
+  ]);
+  expect(await routeTo(app.url)).toMatchObject({
+    state: "sending",
+    failuresInARow: 0,
+    pausedAt: null,
+    pauseNumber: 1,
+    held: 0,
+    lastReply: { outcome: "success" },
+  });
+  const deliveries = (await events()).map(({ deliveries: [one] }) => one);
+  // The check of event 2 used up no try, and every other one was delivered with the first of its 5.
+  expect(deliveries.map((one) => one?.triesLeft)).toEqual([
+    4, 5, 4, 4, 4, 4, 4, 4, 4,
+  ]);
+  expect(await openJobs()).toEqual([]);
+});

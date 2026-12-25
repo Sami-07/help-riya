@@ -13,6 +13,7 @@ import {
   pause,
   queueCheck,
   queueDelivery,
+  resume,
   secondsPaused,
 } from "./route.ts";
 import { send } from "./send.ts";
@@ -239,10 +240,12 @@ function finish(
         where,
         data: { state: "delivered", finishedAt, jobId: null },
       });
-      await tx.route.update({
-        where: { id: route.id },
-        data: { failuresInARow: 0 },
-      });
+      if (kind === "check") await resume(tx, boss, route);
+      else
+        await tx.route.update({
+          where: { id: route.id },
+          data: { failuresInARow: 0 },
+        });
       return;
     }
 

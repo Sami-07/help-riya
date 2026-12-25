@@ -103,6 +103,54 @@ export async function queueCheck(
   });
 }
 
+export async function resume(tx: Transaction, boss: PgBoss, route: Route) {
+  await tx.route.update({
+    where: { id: route.id },
+    data: {
+      state: "sending",
+      failuresInARow: 0,
+      pausedAt: null,
+      jobId: null,
+      lastCheckedNumber: null,
+      checkingStoppedAt: null,
+    },
+  });
+  await catchUp(tx, boss, route);
+}
+
+/** Gives every held delivery a job and a fresh 5 tries. */
+async function catchUp(tx: Transaction, boss: PgBoss, route: Route) {
+  // One that was never tried and still has its job is left as it is. So is one that is on its way.
+  const queued = await tx.$queryRaw<
+    { id: string; number: number; jobId: string; oldJobId: string | null }[]
+  >`
+    with held as (
+      select id, "jobId" as "oldJobId", gen_random_uuid() as "newJobId"
+      from "Delivery" delivery
+      where "routeId" = ${route.id}::uuid and state = 'waiting'
+        and ("jobId" is null or "triesLeft" < ${rules.triesPerDelivery})
+        and not exists (select from "Try" where "deliveryId" = delivery.id and outcome is null)
+    )
+    update "Delivery" delivery
+    set "jobId" = "newJobId", "triesLeft" = ${rules.triesPerDelivery}, "nextTryAt" = ${new Date()}
+    from held where delivery.id = held.id
+    returning delivery.id, delivery.number, delivery."jobId", "oldJobId"`;
+
+  const db = fromPrisma(tx);
+  const oldJobs = queued.flatMap(({ oldJobId }) => oldJobId ?? []);
+  if (oldJobs.length > 0) await boss.deleteJob(DELIVERY_QUEUE, oldJobs, { db });
+  await boss.insert(
+    DELIVERY_QUEUE,
+    queued.map((delivery) => ({
+      id: delivery.jobId,
+      data: { deliveryId: delivery.id } satisfies DeliveryJob,
+      group: { id: route.appId },
+      priority: -delivery.number,
+    })),
+    { db },
+  );
+}
+
 export function secondsPaused({ pausedAt }: Route) {
   return pausedAt ? (Date.now() - pausedAt.getTime()) / 1000 : 0;
 }
