@@ -97,7 +97,10 @@ export async function findNewerAndOlder(
 }
 
 /** With a state and an app, one delivery has to match both: "Stuck, Orders app" is stuck on the way to Orders app. */
-function matching(accountId: string, { state, appId, senderId }: EventFilters) {
+export function matching(
+  accountId: string,
+  { state, appId, senderId }: EventFilters,
+) {
   return {
     accountId,
     senderId,
