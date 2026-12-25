@@ -45,13 +45,13 @@ jobs:
       - run: ${{ matrix.run }}
 
   test:
-    name: Tests (${{ matrix.part }}/5)
+    name: Tests (${{ matrix.part }}/8)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        # Each long file has a runner of its own, because --shard splits by a hash of the file names and not by time.
+        # Split by measured time, at most about 190 seconds of tests each. A new file goes to part 8 by itself.
         # Each runner starts its own Postgres.
         include:
           - part: 1
@@ -60,13 +60,23 @@ jobs:
             run: pnpm test tests/pause.test.ts
           - part: 3
             run: pnpm test tests/outage.test.ts
+          # One file on two runners: the tests whose name says this, and all that do not.
           - part: 4
-            run: pnpm test $OTHER_FILES --shard=1/2
+            run: pnpm test tests/app-page.test.ts -t 'lost with its worker'
           - part: 5
-            run: pnpm test $OTHER_FILES --shard=2/2
+            run: pnpm test tests/app-page.test.ts -t '^(?!.*lost with its worker)'
+          - part: 6
+            run: pnpm test tests/messages.test.ts tests/test-app.test.ts
+          - part: 7
+            run: pnpm test tests/receive.test.ts tests/resend.test.ts tests/event-panel.test.ts
+          - part: 8
+            run: >-
+              pnpm test
+              --exclude tests/deliver.test.ts --exclude tests/pause.test.ts --exclude tests/outage.test.ts
+              --exclude tests/app-page.test.ts --exclude tests/messages.test.ts --exclude tests/test-app.test.ts
+              --exclude tests/receive.test.ts --exclude tests/resend.test.ts --exclude tests/event-panel.test.ts
     env:
       DO_NOT_TRACK: "1"
-      OTHER_FILES: --exclude tests/deliver.test.ts --exclude tests/pause.test.ts --exclude tests/outage.test.ts
     steps: *steps
 
   tests:
