@@ -297,11 +297,18 @@ function line(text: string) {
     return h(
       Fragment,
       null,
-      h(
-        Text,
-        { className: "text", style: { ...TEXT, margin: "0 0 4px" } },
-        before,
-      ),
+      // Alone on a line of its own "That is" would read like a sentence that broke off.
+      before === "That is"
+        ? h(
+            Text,
+            { className: "muted", style: { ...SMALL, margin: "0 0 4px" } },
+            before,
+          )
+        : h(
+            Text,
+            { className: "text", style: { ...TEXT, margin: "0 0 4px" } },
+            before,
+          ),
       countsTable(counts.split(/, (?=\d+ from )/)),
     );
   return h(Text, { className: "text", style: TEXT }, text);

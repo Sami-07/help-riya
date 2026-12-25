@@ -53,7 +53,8 @@ export async function askResend(message: Message) {
   }
 }
 
-async function emailOf({ kind, appId, subject, body, account }: Message) {
+async function emailOf(message: Message) {
+  const { id, kind, appId, subject, body, account } = message;
   const link = new URL(`/apps/${appId}`, DASHBOARD_URL).href;
   return {
     from: SENDER,
@@ -61,5 +62,7 @@ async function emailOf({ kind, appId, subject, body, account }: Message) {
     subject,
     text: `${body}: ${link}`,
     html: await renderEmail({ kind, subject, body, link }),
+    // Gmail puts emails with the same subject into one conversation without it, and hides there what repeats.
+    headers: { "X-Entity-Ref-ID": id },
   };
 }
