@@ -354,11 +354,11 @@ function finish(
     const wait =
       rules.secondsBetweenTries[rules.secondsBetweenTries.length - triesLeft];
     if (wait === undefined) {
-      await tx.delivery.update({
+      const { outageId } = await tx.delivery.update({
         where,
         data: { state: "stuck", finishedAt, jobId: null },
       });
-      await endOutageIfOver(tx, delivery.outageId);
+      await endOutageIfOver(tx, outageId);
     } else await queueDelivery(tx, boss, delivery, triesLeft, wait);
   }, TRANSACTION);
 }

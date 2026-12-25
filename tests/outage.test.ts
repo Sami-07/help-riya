@@ -143,6 +143,104 @@ test("two routes of one app that fail at overlapping times are one outage, from 
   );
 }, 25_000);
 
+test("an outage starts with the first route to fail, also when another one is paused first", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const { post, addPoster, events, routesTo, finished, outagesOf } =
+    await sendTo([app.url]);
+  const postFromShopify = await addPoster("shopify");
+  await runWorker({
+    secondsBetweenTries: [1, 4, 1, 1],
+    secondsBetweenChecks: 2,
+  });
+  await post("1");
+  await until(async () => (await routesTo(app.url))[0]?.failuresInARow === 2);
+  for (const body of ["2", "3", "4"]) await postFromShopify(body);
+  await until(async () => (await outagesOf(app.url)).open !== null);
+
+  expect(await routesTo(app.url)).toMatchObject([
+    { state: "sending" },
+    { state: "paused" },
+  ]);
+  const { open } = await outagesOf(app.url);
+  const startedAt = (await events())[0]?.deliveries[0]?.tries[0]?.startedAt;
+  expect(open?.startedAt).toEqual(startedAt);
+  await until(async () => (await routesTo(app.url))[0]?.state === "paused");
+  app.switch = "working";
+  await finished();
+  await until(async () => (await outagesOf(app.url)).open === null);
+  expect((await outagesOf(app.url)).last24Hours).toMatchObject([
+    { id: open?.id, startedAt, pausedAt: open?.pausedAt, waited: 4 },
+  ]);
+}, 25_000);
+
+test("an event that got Stuck before the app failed is not the start of the outage", async () => {
+  const app = apps.add();
+  app.answer = ({ body }) => ({
+    status: body.toString() === "good" ? 200 : 500,
+  });
+  const { post, addPoster, events, routesTo, outagesOf } = await sendTo([
+    app.url,
+  ]);
+  const postFromShopify = await addPoster("shopify");
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 600,
+  });
+  await postFromShopify("bad");
+  const bad = async () => (await events())[0]?.deliveries[0];
+  // A success after its second and its fourth try, so that only its fifth is left as a failure of the route.
+  for (const tries of [2, 4]) {
+    await until(async () => (await bad())?.tries.length === tries);
+    await until(async () => (await routesTo(app.url))[1]?.failuresInARow === 2);
+    await postFromShopify("good");
+    await until(async () => (await routesTo(app.url))[1]?.failuresInARow === 0);
+  }
+  await until(async () => (await bad())?.state === "stuck");
+  expect((await routesTo(app.url))[1]?.failuresInARow).toBe(1);
+
+  await post("1");
+  await until(async () => (await outagesOf(app.url)).open !== null);
+  const first = (await events()).at(-1)?.deliveries[0]?.tries[0];
+  expect((await outagesOf(app.url)).open?.startedAt).toEqual(first?.startedAt);
+}, 25_000);
+
+test("events that go out between two steps of the catch-up are counted too", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const { post, finished, routeTo, outagesOf } = await sendTo([app.url]);
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 3,
+    deliveriesPerCatchUpStep: 2,
+  });
+  await post("1");
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  for (const body of ["2", "3", "4"]) await post(body);
+  await until(async () => (await outagesOf(app.url)).open?.waited === 4);
+  // The save that ends the pause takes 2 seconds, and the jobs of the next two events wait for its lock.
+  await pool.query(`
+    create function slow() returns trigger language plpgsql as $$ begin perform pg_sleep(2); return new; end $$;
+    create trigger slow before update on "Route" for each row
+      when (new.state = 'sending' and old.state = 'paused') execute function slow()`);
+  try {
+    app.answer = ({ body }) => ({
+      status: 200,
+      afterMs: body.toString().startsWith("late") ? 1_500 : 0,
+    });
+    const before = app.requests.length;
+    await until(() => app.requests.length > before);
+    for (const body of ["late 5", "late 6"]) await post(body);
+    await finished();
+    await until(async () => (await outagesOf(app.url)).open === null);
+  } finally {
+    await pool.query("drop function slow cascade");
+  }
+  expect((await outagesOf(app.url)).last24Hours).toMatchObject([
+    { waited: 6, delivered: 6 },
+  ]);
+}, 25_000);
+
 test("two routes paused at the same moment, and their last deliveries finished at the same moment, are one outage that ends", async () => {
   const app = apps.add();
   app.switch = "failing";
@@ -151,35 +249,65 @@ test("two routes paused at the same moment, and their last deliveries finished a
   ]);
   const postFromShopify = await addPoster("shopify");
   const running = await runWorker({
-    secondsBetweenTries: [1, 1, 1, 1],
-    secondsBetweenChecks: 2,
+    secondsBetweenTries: [1, 4, 1, 1],
+    secondsBetweenChecks: 3,
   });
-  // Every step that pauses a route or delivers an event is committed half a second after its last change.
+  // All requests from now on are answered at one moment, 7 seconds after the first of them.
+  const answerTogether = (status: number) => {
+    let answerAt: number | undefined;
+    app.answer = ({ at }) => {
+      answerAt ??= at + 7_000;
+      return { status, afterMs: Math.max(0, answerAt - at) };
+    };
+  };
+  // Every save that pauses a route or delivers an event stops right before its commit until the gate is open.
   await pool.query(`
-    create function slow() returns trigger language plpgsql as $$ begin perform pg_sleep(0.5); return new; end $$;
-    create constraint trigger slow after update on "Route" deferrable initially deferred for each row
-      when (new.state = 'paused' and old.state <> 'paused') execute function slow();
-    create constraint trigger slow after update on "Delivery" deferrable initially deferred for each row
-      when (new.state = 'delivered') execute function slow()`);
+    create function wait_at_gate() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock_shared(37); return new; end $$;
+    create constraint trigger wait_at_gate after update on "Route" deferrable initially deferred for each row
+      when (new.state = 'paused' and old.state <> 'paused') execute function wait_at_gate();
+    create constraint trigger wait_at_gate after update on "Delivery" deferrable initially deferred for each row
+      when (new.state = 'delivered') execute function wait_at_gate()`);
+  const gate = await pool.connect();
+  const bothAtGate = async () => {
+    await until(async () => {
+      const { rows } = await pool.query(
+        "select from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'",
+      );
+      return rows.length === 2;
+    }, 14_000);
+    await gate.query("select pg_advisory_unlock(37)");
+  };
   try {
+    await gate.query("select pg_advisory_lock(37)");
     await Promise.all([post("1"), postFromShopify("2")]);
+    await until(async () =>
+      (await routesTo(app.url)).every(
+        ({ failuresInARow }) => failuresInARow === 2,
+      ),
+    );
+    answerTogether(500);
+    await bothAtGate();
     await until(async () =>
       (await routesTo(app.url)).every(({ state }) => state === "paused"),
     );
     expect((await outagesOf(app.url)).last24Hours).toMatchObject([
       { endedAt: null, waited: 2 },
     ]);
-    app.switch = "working";
+
+    await gate.query("select pg_advisory_lock(37)");
+    answerTogether(200);
+    await bothAtGate();
     await finished();
     await until(async () => (await outagesOf(app.url)).open === null);
   } finally {
-    await pool.query("drop function slow cascade");
+    gate.release(true);
+    await pool.query("drop function wait_at_gate cascade");
   }
   expect((await outagesOf(app.url)).last24Hours).toMatchObject([
     { waited: 2, delivered: 2 },
   ]);
   expect(running.errors()).toBe("");
-}, 20_000);
+}, 45_000);
 
 test("the database refuses a second open outage for the same app", async () => {
   const app = apps.add();
@@ -329,7 +457,6 @@ test("a pause the owner made by hand opens no outage", async () => {
 test("two apps that fail at once have two outages, and each counts only its own deliveries", async () => {
   const [orders, analytics] = [apps.add(), apps.add()];
   orders.switch = "failing";
-  analytics.switch = "failing";
   const { post, finished, outagesOf } = await sendTo([
     orders.url,
     analytics.url,
@@ -339,13 +466,15 @@ test("two apps that fail at once have two outages, and each counts only its own 
     secondsBetweenChecks: 1,
   });
   await post("1");
-  const bothOpen = async () =>
-    (await outagesOf(orders.url)).open !== null &&
-    (await outagesOf(analytics.url)).open !== null;
-  await until(bothOpen);
+  await until(async () => (await outagesOf(orders.url)).open !== null);
+  // The second app fails while the outage of the first is there to be mistaken for its own.
+  analytics.switch = "failing";
+  await post("2");
+  await until(async () => (await outagesOf(analytics.url)).open !== null);
+  await until(async () => (await outagesOf(orders.url)).open?.waited === 2);
   orders.switch = "working";
   await until(async () => (await outagesOf(orders.url)).open === null);
-  for (const body of ["2", "3"]) await post(body);
+  for (const body of ["3", "4"]) await post(body);
   await until(async () => (await outagesOf(analytics.url)).open?.waited === 3);
   analytics.switch = "working";
   await finished();
@@ -355,7 +484,7 @@ test("two apps that fail at once have two outages, and each counts only its own 
     (await outagesOf(orders.url)).last24Hours,
     (await outagesOf(analytics.url)).last24Hours,
   ];
-  expect(ofOrders).toMatchObject([{ waited: 1, delivered: 1 }]);
+  expect(ofOrders).toMatchObject([{ waited: 2, delivered: 2 }]);
   expect(ofAnalytics).toMatchObject([{ waited: 3, delivered: 3 }]);
   expect(ofOrders[0]?.id).not.toBe(ofAnalytics[0]?.id);
 }, 20_000);

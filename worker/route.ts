@@ -80,10 +80,20 @@ export async function pause(
   if (route.jobId)
     await boss.deleteJob(DELIVERY_QUEUE, route.jobId, { db: fromPrisma(tx) });
   const pausedAt = new Date();
+  // Another route of the app may have started failing earlier. One that got Stuck is over and says nothing about now.
+  const [earliest] = await tx.$queryRaw<{ startedAt: Date | null }[]>`
+    select min(failed."startedAt") as "startedAt"
+    from "Route" route
+    join "Delivery" delivery on delivery."routeId" = route.id and delivery.state = 'waiting'
+    join "Try" failed on failed."deliveryId" = delivery.id and failed.outcome = 'failure'
+    where route."appId" = ${route.appId}::uuid and route."isOn" and failed."startedAt" >= route."firstFailedAt"`;
+  const startedAt = new Date(
+    Math.min(Number(firstFailedAt), Number(earliest?.startedAt ?? Infinity)),
+  );
   // Two routes of an app can be paused at the same moment. The second waits here for the outage that the first opens.
   await tx.$executeRaw`
     insert into "Outage" (id, "appId", "startedAt", "pausedAt")
-    values (gen_random_uuid(), ${route.appId}::uuid, ${firstFailedAt}, ${pausedAt})
+    values (gen_random_uuid(), ${route.appId}::uuid, ${startedAt}, ${pausedAt})
     on conflict ("appId") where "endedAt" is null do update set "appId" = excluded."appId"`;
   const outage = await tx.outage.findFirstOrThrow({
     where: { appId: route.appId, endedAt: null },
@@ -210,7 +220,22 @@ export async function catchUp(
     { db },
   );
 
-  if (held.length < rules.deliveriesPerCatchUpStep) {
+  const isLastStep = held.length < rules.deliveriesPerCatchUpStep;
+  const reached = isLastStep
+    ? to
+    : Math.max(...held.map(({ number }) => number));
+  // One that went out by its own job since the step before this one was held until then, so it waited as well.
+  if (after > 0)
+    await tx.$executeRaw`
+      update "Delivery" delivery set "outageId" = ${route.outageId}::uuid
+      where "routeId" = ${route.id}::uuid and state in ('waiting', 'delivered', 'stuck')
+        and number > ${after} and number <= ${reached} and "outageId" is null
+        and exists (
+          select from "Try"
+          where "deliveryId" = delivery.id and kind = 'normal' and "pauseNumber" = ${route.pauseNumber}
+        )`;
+
+  if (isLastStep) {
     await tx.route.update({
       where: { id: route.id },
       data: { jobId: null, outageId: null },
@@ -218,8 +243,13 @@ export async function catchUp(
     await endOutageIfOver(tx, route.outageId);
     return;
   }
-  const catchUpAfter = Math.max(...held.map(({ number }) => number));
-  await queueRouteJob(tx, boss, route, { catchUpAfter, catchUpTo: to }, 0);
+  await queueRouteJob(
+    tx,
+    boss,
+    route,
+    { catchUpAfter: reached, catchUpTo: to },
+    0,
+  );
 }
 
 export function secondsPaused({ pausedAt }: Route) {
