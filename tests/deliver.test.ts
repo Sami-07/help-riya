@@ -7,6 +7,7 @@ import type { SenderKind } from "database/client";
 import { expect, test } from "vitest";
 import {
   apps,
+  CLOCK_SLACK_MS,
   databaseUrl,
   openJobs,
   pool,
@@ -208,9 +209,8 @@ test("an event that keeps failing gets 5 tries at the set gaps and is Stuck, the
   expect(requests).toHaveLength(5);
   secondsBetweenTries.forEach((gap, index) => {
     const waited = (requests[index + 1]?.at ?? 0) - (requests[index]?.at ?? 0);
-    // Postgres times the gap, and its clock in Docker jumps by up to 200 ms against the clock of this machine.
-    expect(waited).toBeGreaterThanOrEqual(gap * 1000 - 250);
-    expect(waited).toBeLessThan(gap * 1000 + 700);
+    expect(waited).toBeGreaterThanOrEqual(gap * 1000 - CLOCK_SLACK_MS);
+    expect(waited).toBeLessThan(gap * 1000 + 500 + CLOCK_SLACK_MS);
   });
   const [bad, ...good] = (await events()).map(
     ({ deliveries }) => deliveries[0],
@@ -407,8 +407,8 @@ test("a worker killed before it saved the reply leaves the event to be sent agai
   expect(after?.eventId).toBe(before?.eventId);
   const waited = (after?.at ?? 0) - (before?.at ?? 0);
   console.log(`Sent again after ${String(waited)} ms`);
-  expect(waited).toBeGreaterThanOrEqual(19_900);
-  expect(waited).toBeLessThan(25_500);
+  expect(waited).toBeGreaterThanOrEqual(20_000 - CLOCK_SLACK_MS);
+  expect(waited).toBeLessThan(25_000 + CLOCK_SLACK_MS);
   const { delivery } = await onlyDelivery();
   expect(delivery).toMatchObject({
     state: "delivered",

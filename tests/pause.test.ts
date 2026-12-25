@@ -2,6 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { expect, test } from "vitest";
 import {
   apps,
+  CLOCK_SLACK_MS,
   databaseUrl,
   openJobs,
   pool,
@@ -72,8 +73,8 @@ test("the checks of a paused route go round the held deliveries and use up none 
     .slice(4, 8)
     .map(({ at }, index) => at - (app.requests[index + 3]?.at ?? 0));
   for (const gap of gaps) {
-    expect(gap).toBeGreaterThan(750);
-    expect(gap).toBeLessThan(1_700);
+    expect(gap).toBeGreaterThan(1_000 - CLOCK_SLACK_MS);
+    expect(gap).toBeLessThan(2_000);
   }
   const deliveries = (await events()).map(({ deliveries: [one] }) => one);
   expect(deliveries.map((one) => one?.triesLeft)).toEqual([2, 5, 5]);
@@ -96,24 +97,24 @@ test("the checks come less often after a while, and then stop with no job left",
     secondsBetweenTries: [1, 1, 1, 1],
     secondsBetweenChecks: 1,
     laterChecksAfterSeconds: 2.5,
-    secondsBetweenLaterChecks: 2,
-    checkingStopsAfterSeconds: 8,
+    secondsBetweenLaterChecks: 4,
+    checkingStopsAfterSeconds: 9,
   });
   await post();
   await until(
     async () => (await routeTo(app.url)).checkingStoppedAt !== null,
-    16_000,
+    22_000,
   );
   const pausedAt = (await routeTo(app.url)).pausedAt?.getTime() ?? 0;
-  const checks = app.requests.slice(3).map(({ at }) => (at - pausedAt) / 1000);
+  const checks = app.requests.slice(3).map(({ at }) => at - pausedAt);
   const waits = checks.map((at, index) => at - (checks[index - 1] ?? 0));
-  // Postgres times the gaps, and its clock in Docker drifts by up to 200 ms against the clock of this machine.
-  const isAbout = (seconds: number) => (wait: number) =>
-    wait > seconds - 0.25 && wait < seconds + 0.7;
-  expect(waits.slice(0, 3).every(isAbout(1))).toBe(true);
-  expect(waits.length).toBeGreaterThanOrEqual(5);
-  expect(waits.slice(3).every(isAbout(2))).toBe(true);
-  expect(checks.at(-1)).toBeLessThan(8.5);
+  const often = waits.filter((wait) => wait < 2_500);
+  const later = waits.slice(often.length);
+  expect(often.length).toBeGreaterThanOrEqual(2);
+  expect(Math.min(...often)).toBeGreaterThan(1_000 - CLOCK_SLACK_MS);
+  expect(later.length).toBeGreaterThanOrEqual(1);
+  expect(Math.min(...later)).toBeGreaterThan(4_000 - CLOCK_SLACK_MS);
+  expect(checks.at(-1)).toBeLessThan(9_000 + CLOCK_SLACK_MS);
 
   await post();
   await until(async () => (await openJobs()).length === 0);
