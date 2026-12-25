@@ -25,11 +25,14 @@ export function OutagePanel({
   outage,
   timeZone,
   show,
+  onPageOfApp,
   tryNow,
 }: {
   outage: Outage;
   timeZone: string;
   show: number;
+  /** The app whose page it is on. Without it the panel is on Home. */
+  onPageOfApp?: string;
   /** Only while the app fails and we still try. */
   tryNow:
     | Pick<ComponentProps<typeof TryNowButton>, "isBeingTried" | "lastReplyAt">
@@ -38,7 +41,7 @@ export function OutagePanel({
   const { id, app, overAt, events, customers, resendable } = outage;
   const left = outage.waited - events.length;
   return (
-    <SidePanel closeHref={homeHref()}>
+    <SidePanel closeHref={homeHref({ app: onPageOfApp })}>
       <SheetHeader className="pr-12">
         <SheetTitle className="break-words">{outage.title}</SheetTitle>
         <SheetDescription className="break-words">
@@ -137,7 +140,12 @@ export function OutagePanel({
             {events.map((event) => (
               <li key={event.id}>
                 <Link
-                  href={homeHref({ outage: id, show, event: event.id })}
+                  href={homeHref({
+                    app: onPageOfApp,
+                    outage: id,
+                    show,
+                    event: event.id,
+                  })}
                   prefetch={false}
                   scroll={false}
                   className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-0.5 py-1.5 hover:bg-muted/50 sm:grid-cols-[auto_minmax(0,1fr)_minmax(0,10rem)_auto]"
@@ -164,7 +172,11 @@ export function OutagePanel({
           </ul>
           {left > 0 && (
             <Link
-              href={homeHref({ outage: id, show: show + SHOWN_AT_A_TIME })}
+              href={homeHref({
+                app: onPageOfApp,
+                outage: id,
+                show: show + SHOWN_AT_A_TIME,
+              })}
               replace
               prefetch={false}
               scroll={false}

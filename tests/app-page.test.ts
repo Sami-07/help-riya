@@ -1,5 +1,8 @@
+import { exec } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { addApp } from "database/account";
+import { promisify } from "node:util";
+import { addApp, addTestApp } from "database/account";
 import { findApp } from "database/app";
 import { createPrisma } from "database/client";
 import {
@@ -11,9 +14,19 @@ import {
   updateApp,
 } from "database/controls";
 import { openQueue } from "database/open-queue";
+import { findOutages } from "database/outage";
+import { countResendable, resendDeliveries } from "database/resend";
 import { rules } from "database/rules";
 import pg from "pg";
-import { afterAll, expect, test, vi } from "vitest";
+import { afterAll, expect, onTestFinished, test, vi } from "vitest";
+import {
+  countStuckToResend,
+  isSendingAgain,
+  tellResume,
+  tellState,
+  tellStoppedTrying,
+} from "../dashboard/lib/app-status.ts";
+import { when } from "../dashboard/lib/time.ts";
 import {
   apps,
   CLOCK_SLACK_MS,
@@ -29,6 +42,18 @@ import {
 // As the dashboard has it.
 const queue = openQueue(pool, "pgboss");
 afterAll(() => queue.stop());
+
+const DAY_MS = 24 * 60 * 60_000;
+
+/** Runs this as if it were that time for the dashboard. */
+async function whenItIs<T>(time: number, run: () => Promise<T>) {
+  vi.useFakeTimers({ toFake: ["Date"], now: time });
+  try {
+    return await run();
+  } finally {
+    vi.useRealTimers();
+  }
+}
 
 const bodies = (requests: { body: Buffer }[]) =>
   requests.map(({ body }) => body.toString());
@@ -295,10 +320,14 @@ test("the page counts the stuck events of each sender, and what arrived and was 
     hasFailedTry: false,
   });
 
-  await owner.post("a day ago");
+  await owner.post("a day before the others");
+  await sleep(50);
+  const othersFrom = Date.now();
   await owner.post("refused");
   for (const body of ["1", "2", "3"]) await postFromShopify(body);
   await owner.finished();
+  await sleep(50);
+  const pausedAt = Date.now();
   await owner.pause();
   await owner.post("waits");
   expect(await owner.page()).toMatchObject({
@@ -310,26 +339,58 @@ test("the page counts the stuck events of each sender, and what arrived and was 
       { stuck: 0, last24Hours: { arrived: 3, delivered: 3 } },
     ],
   });
-
-  const [dayOld] = await owner.events();
-  await prisma.event.update({
-    where: { id: dayOld?.id ?? "" },
-    data: { receivedAt: new Date(Date.now() - 24 * 60 * 60_000 - 1_000) },
+  expect(await whenItIs(othersFrom + DAY_MS, last24Hours)).toEqual({
+    arrived: 5,
+    delivered: 3,
+    hasFailedTry: true,
   });
-  expect(await last24Hours()).toMatchObject({ arrived: 5, delivered: 3 });
-
-  const moveFailures = (by: string) =>
-    pool.query(
-      `update "Try" set "finishedAt" = "finishedAt" + $1::interval where outcome = 'failure'`,
-      [by],
-    );
-  await moveFailures("-24 hours -1 second");
-  expect(await owner.page()).toMatchObject({
+  expect(await whenItIs(pausedAt + DAY_MS, owner.page)).toMatchObject({
     stuck: 1,
-    last24Hours: { arrived: 5, hasFailedTry: false },
+    last24Hours: { arrived: 1, delivered: 0, hasFailedTry: false },
   });
-  // Back again, for the check after each test.
-  await moveFailures("24 hours 1 second");
+
+  // The one that waits becomes Not sent, and it came in all the same.
+  await owner.untick();
+  expect(await last24Hours()).toMatchObject({ arrived: 6, delivered: 4 });
+});
+
+test("the page counts every event that came in at the same moment, also when the first one is saved last", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openAppPage(app.url);
+  await runWorker({ secondsBetweenChecks: 600 });
+  let sendRest: () => void = () => undefined;
+  const first = owner.post(
+    new ReadableStream({
+      start(stream) {
+        const write = (text: string) => {
+          stream.enqueue(new TextEncoder().encode(text));
+        };
+        write("fir");
+        sendRest = () => {
+          write("st");
+          stream.close();
+        };
+      },
+    }),
+  );
+  await sleep(500);
+  await Promise.all(["2", "3", "4", "5", "6"].map((body) => owner.post(body)));
+  sendRest();
+  await first;
+  expect(await owner.page()).toMatchObject({
+    waiting: 6,
+    last24Hours: { arrived: 6, delivered: 0 },
+  });
+  await owner.failing();
+  app.switch = "working";
+  await owner.resume();
+  await owner.finished();
+  expect(bodies(app.requests)).toContain("first");
+  expect((await owner.page()).last24Hours).toMatchObject({
+    arrived: 6,
+    delivered: 6,
+  });
 });
 
 test.each(["resume", "tryNow"] as const)(
@@ -408,14 +469,15 @@ test("Try now sends a check also when the checking was about to stop", async () 
   await owner.post();
   await owner.failing();
   await until(() => app.open === 0);
-  await prisma.route.updateMany({
-    where: { appId: owner.appId },
-    data: {
-      pausedAt: new Date(Date.now() - rules.checkingStopsAfterSeconds * 1000),
-    },
-  });
   app.switch = "working";
-  await owner.tryNow();
+  await sleep(3_000);
+  const { checkingStopsAfterSeconds } = rules;
+  rules.checkingStopsAfterSeconds = 3;
+  try {
+    await owner.tryNow();
+  } finally {
+    rules.checkingStopsAfterSeconds = checkingStopsAfterSeconds;
+  }
   await owner.finished();
   expect(app.requests).toHaveLength(4);
 });
@@ -750,7 +812,12 @@ test("more waiting events than fit in one step are all Not sent, and events are 
   expect(events[24]?.deliveries[0]?.state).toBe("not_sent");
 });
 
-test.each(["nothing more", "Save again", "tick it again"])(
+test.each([
+  "nothing more",
+  "Save again",
+  "tick it again",
+  "each event comes up by itself",
+])(
   "a sender whose unticking breaks off half way is off at once, and none of its old events goes out (then: %s)",
   async (next) => {
     const { app, owner, worker, outages, outage } = await openFailingApp(1);
@@ -758,7 +825,8 @@ test.each(["nothing more", "Save again", "tick it again"])(
     for (let sent = 2; sent <= 7; sent += 1) await owner.post(String(sent));
     const sends = app.requests.length;
     rules.deliveriesPerCatchUpStep = 2;
-    rules.secondsBeforeWorkerClears = 0;
+    if (next !== "each event comes up by itself")
+      rules.secondsBeforeWorkerClears = 0;
     try {
       await pool.query(`
         create function break_off() returns trigger language plpgsql as $$ begin
@@ -768,7 +836,8 @@ test.each(["nothing more", "Save again", "tick it again"])(
         create trigger break_off before update on "Delivery" for each row
           when (new.state = 'not_sent') execute function break_off()`);
       try {
-        await expect(owner.untick()).rejects.toThrow("broken off");
+        // Off is what she asked for, and that is saved.
+        await owner.untick();
       } finally {
         await pool.query("drop function break_off cascade");
       }
@@ -783,9 +852,15 @@ test.each(["nothing more", "Save again", "tick it again"])(
       app.answer = () => ({ status: 200 });
       if (next === "Save again") await owner.untick();
       if (next === "tick it again") await owner.tick();
-      if (next !== "nothing more") expect((await owner.page()).waiting).toBe(0);
+      if (next === "Save again" || next === "tick it again")
+        expect((await owner.page()).waiting).toBe(0);
       await runWorker();
       await owner.finished();
+      if (next === "each event comes up by itself") {
+        // The clearing is not over, so more could still come.
+        expect((await outages()).open).toMatchObject({ waited: 7 });
+        await owner.untick();
+      }
       for (const { deliveries } of await owner.events())
         expect(deliveries).toMatchObject([
           { state: "not_sent", finishedAt: turnedOffAt, outageId: outage.id },
@@ -827,6 +902,213 @@ test("the receiver still saves an event when the dashboard goes silent while it 
     routes: [{ isOn: true, turnedOffAt: null }],
   });
 }, 20_000);
+
+test("unticking is one save: it changes everything or nothing", async () => {
+  const { owner, worker, outages, outage } = await openFailingApp(3);
+  await worker.stop();
+  await pool.query(`
+    create function break_off() returns trigger language plpgsql as $$ begin raise 'broken off'; end $$;
+    create trigger break_off before update on "Delivery" for each row
+      when (new.state = 'not_sent') execute function break_off()`);
+  try {
+    await expect(owner.untick()).rejects.toThrow("broken off");
+  } finally {
+    await pool.query("drop function break_off cascade");
+  }
+  expect(await owner.page()).toMatchObject({
+    state: "failing",
+    waiting: 3,
+    routes: [{ isOn: true, turnedOffAt: null }],
+  });
+  expect((await outages()).open).toMatchObject({ id: outage.id, waiting: 3 });
+
+  await owner.untick();
+  expect(await owner.page()).toMatchObject({
+    state: "working",
+    waiting: 0,
+    routes: [{ isOn: false }],
+  });
+  expect(await outages()).toMatchObject({
+    open: null,
+    last24Hours: [{ id: outage.id, waited: 3, waiting: 0 }],
+  });
+  const { rows: saves } = await pool.query(`
+    select xmin::text from "Route" union select xmin::text from "Delivery" union select xmin::text from "Outage"`);
+  expect(saves).toHaveLength(1);
+});
+
+test.each([
+  "all in one save",
+  "an event is being saved at that moment",
+  "more wait than fit in one save",
+  "the worker does the rest",
+])(
+  "after unticking, everything reads the same, whichever way it went (%s)",
+  async (way) => {
+    const { app, owner, worker, outages, outage } = await openFailingApp(3);
+    await worker.stop();
+    if (way === "more wait than fit in one save")
+      rules.deliveriesPerCatchUpStep = 1;
+    if (way === "the worker does the rest") rules.secondsBeforeWorkerClears = 0;
+    // As the receiver holds it while it saves an event.
+    const saving = await pool.connect();
+    try {
+      if (
+        way === "an event is being saved at that moment" ||
+        way === "the worker does the rest"
+      )
+        await saving.query('begin; select from "Route" for key share');
+      const unticked = owner.untick();
+      if (way === "an event is being saved at that moment") {
+        await until(async () => !(await owner.page()).routes[0]?.isOn);
+        // Off already, and what is still to be cleared is not told as saved for a Resume.
+        const page = await owner.page();
+        expect(page).toMatchObject({
+          waiting: 3,
+          held: 0,
+          since: null,
+          workingSince: page.routes[0]?.turnedOffAt,
+        });
+        expect(isSendingAgain(page)).toBe(false);
+        expect((await outages()).open).toMatchObject({ waited: 3, waiting: 3 });
+        await saving.query("rollback");
+      }
+      await unticked;
+    } finally {
+      await saving.query("rollback");
+      saving.release();
+      rules.deliveriesPerCatchUpStep = 1_000;
+      rules.secondsBeforeWorkerClears = 30;
+    }
+    const sends = app.requests.length;
+    if (way === "the worker does the rest") {
+      expect((await owner.page()).waiting).toBe(3);
+      expect((await outages()).open).toMatchObject({ waited: 3, waiting: 3 });
+      await runWorker();
+    }
+    await until(async () => (await outages()).open === null);
+    const page = await owner.page();
+    const turnedOffAt = page.routes[0]?.turnedOffAt;
+    expect(turnedOffAt).toBeInstanceOf(Date);
+    expect(page).toMatchObject({
+      state: "working",
+      waiting: 0,
+      held: 0,
+      stuck: 0,
+      last24Hours: { arrived: 3, delivered: 0, hasFailedTry: true },
+      routes: [
+        {
+          isOn: false,
+          state: "sending",
+          outageId: null,
+          heldUpTo: null,
+          jobId: null,
+          isSendingAgain: false,
+        },
+      ],
+    });
+    expect((await outages()).last24Hours).toMatchObject([
+      { id: outage.id, waited: 3, waiting: 0, delivered: 0, stuck: 0 },
+    ]);
+    for (const { deliveries } of await owner.events())
+      expect(deliveries).toMatchObject([
+        { state: "not_sent", finishedAt: turnedOffAt, outageId: outage.id },
+      ]);
+    expect(app.requests).toHaveLength(sends);
+  },
+);
+
+test("a sender is off without an error when a save goes on for longer than unticking can wait, and the worker does the rest", async () => {
+  const app = apps.add();
+  const owner = await openAppPage(app.url);
+  for (const body of ["1", "2"]) await owner.post(body);
+  rules.secondsBeforeWorkerClears = 0;
+  // As the receiver holds it while it saves an event.
+  const saving = await pool.connect();
+  try {
+    await saving.query('begin; select from "Route" for key share');
+    await owner.untick();
+    expect(await owner.page()).toMatchObject({
+      waiting: 2,
+      routes: [{ isOn: false }],
+    });
+  } finally {
+    await saving.query("rollback");
+    saving.release();
+    rules.secondsBeforeWorkerClears = 30;
+  }
+  await runWorker();
+  await owner.finished();
+  for (const { deliveries } of await owner.events())
+    expect(deliveries).toMatchObject([{ state: "not_sent" }]);
+  expect(app.requests).toEqual([]);
+});
+
+test("a sender can be unticked while its events never stop coming in", async () => {
+  const owner = await openAppPage(apps.add().url);
+  await pool.query(`
+    create function slow() returns trigger language plpgsql as $$ begin perform pg_sleep(1); return new; end $$;
+    create trigger slow after insert on "Delivery" for each row execute function slow()`);
+  try {
+    const unticked = new AbortController();
+    const saving: Promise<void>[] = [];
+    const posting = (async () => {
+      while (!unticked.signal.aborted) {
+        saving.push(owner.post());
+        await sleep(300);
+      }
+    })();
+    try {
+      await sleep(600);
+      await owner.untick();
+    } finally {
+      unticked.abort();
+      await posting;
+      await Promise.all(saving);
+    }
+  } finally {
+    await pool.query("drop function slow cascade");
+  }
+  expect(await owner.page()).toMatchObject({
+    waiting: 0,
+    routes: [{ isOn: false }],
+  });
+  const events = await owner.events();
+  expect(events[0]?.deliveries[0]?.state).toBe("not_sent");
+});
+
+test("a sender that is ticked again while its unticking still goes on elsewhere stays on", async () => {
+  const app = apps.add();
+  const owner = await openAppPage(app.url);
+  for (const body of ["1", "2", "3"]) await owner.post(body);
+  const goOn = await untickHalfWay(owner);
+  await owner.tick();
+  await goOn();
+  expect(await owner.page()).toMatchObject({
+    waiting: 0,
+    routes: [{ isOn: true }],
+  });
+  await runWorker();
+  await owner.post("later");
+  await owner.finished();
+  expect(bodies(app.requests)).toEqual(["later"]);
+});
+
+test("Resume counts only what it sends, not what is still being cleared for a sender that is off", async () => {
+  const owner = await openAppPage(apps.add().url);
+  const postFromShopify = await owner.addPoster("shopify");
+  await owner.pause();
+  for (const body of ["1", "2", "3"]) await owner.post(body);
+  for (const body of ["4", "5"]) await postFromShopify(body);
+  expect((await owner.page()).held).toBe(5);
+  const goOn = await untickHalfWay(owner);
+  const page = await owner.page();
+  expect(page.waiting).toBeGreaterThan(2);
+  expect(page).toMatchObject({ held: 2, routes: [{ held: 0 }, { held: 2 }] });
+  expect(tellResume(page)).toBe("Resume and send 2");
+  await goOn();
+  expect(await owner.page()).toMatchObject({ held: 2, waiting: 2 });
+});
 
 test.each(["Event", "Delivery"])(
   "a sender unticked while an event is being saved leaves no waiting event behind (slow at %s)",
@@ -911,17 +1193,20 @@ test("a URL that nothing can be sent to and an empty name are refused, and nothi
   expect(await owner.page()).toEqual(before);
 
   // We host a test app, so its URL is ours.
-  await prisma.app.update({
-    where: { id: owner.appId },
-    data: { kind: "test_app" },
-  });
+  const testApp = await addTestApp(
+    prisma,
+    { accountId: owner.accountId, name: "Test app" },
+    apps.add().url,
+  );
+  const changeTestApp = (settings: Parameters<typeof updateApp>[3]) =>
+    updateApp(prisma, owner.accountId, testApp.id, settings);
   await expect(
-    owner.change({ url: "https://orders.shop.in/" }),
+    changeTestApp({ url: "https://orders.shop.in/" }),
   ).rejects.toThrow();
-  await owner.change({ name: "Renamed" });
-  expect(await owner.page()).toMatchObject({
+  await changeTestApp({ name: "Renamed" });
+  expect(await findApp(prisma, owner.accountId, testApp.id)).toMatchObject({
     name: "Renamed",
-    url: before.url,
+    url: testApp.url,
   });
 });
 
@@ -1024,17 +1309,15 @@ test("the page says how often we check at that moment, and since when the app fa
     ],
   });
 
-  const pausedMinutesAgo = (minutes: number) =>
-    prisma.route.updateMany({
-      where: { appId: owner.appId, state: "paused" },
-      data: { pausedAt: new Date(Date.now() - minutes * 60_000) },
-    });
-  const checkedEvery = async () =>
-    (await owner.page()).routes[0]?.secondsBetweenChecks;
-  await pausedMinutesAgo(29);
-  expect(await checkedEvery()).toBe(60);
-  await pausedMinutesAgo(31);
-  expect(await checkedEvery()).toBe(300);
+  const checkedEvery = async (minutesLater: number) => {
+    const { routes } = await whenItIs(
+      Date.now() + minutesLater * 60_000,
+      owner.page,
+    );
+    return routes[0]?.secondsBetweenChecks;
+  };
+  expect(await checkedEvery(29)).toBe(60);
+  expect(await checkedEvery(31)).toBe(300);
 });
 
 test.each(["an accepted check", "Resume"])(
@@ -1071,20 +1354,440 @@ test.each(["an accepted check", "Resume"])(
   },
 );
 
+test("events are accepted without a wait and counted while the database update runs over 4,000 deliveries, also after it was stopped", async () => {
+  const owner = await openAppPage(apps.add().url, apps.add().url);
+  for (let sent = 0; sent < 2_000; sent += 25)
+    await Promise.all(Array.from({ length: 25 }, () => owner.post()));
+  const arrived = async () => (await owner.page()).last24Hours.arrived;
+
+  // As it was before the update. The receiver of today needs the column itself.
+  const updates = ["%_failed_tries", "%_delivery_received_at_%"];
+  await pool.query(`
+    alter table "Delivery" drop column "receivedAt";
+    alter table "Delivery" add column "receivedAt" timestamptz(3);
+    drop index "Try_failed"`);
+  await pool.query(
+    "delete from _prisma_migrations where migration_name like any($1)",
+    [updates],
+  );
+  expect(await arrived()).toBe(2_000);
+
+  // What index builds leave behind when they are stopped.
+  const indexes = ["Try_failed", "Delivery_routeId_receivedAt_state_idx"];
+  const areUsed = async () => {
+    const { rows } = await pool.query<{ indisvalid: boolean }>(
+      `select indisvalid from pg_index join pg_class on oid = indexrelid where relname = any($1)`,
+      [indexes],
+    );
+    return rows.map(({ indisvalid }) => indisvalid);
+  };
+  const other = await pool.connect();
+  const builder = new pg.Client(databaseUrl);
+  await builder.connect();
+  await builder.query("set statement_timeout = '500ms'");
+  await other.query(
+    'begin; lock table "Try", "Delivery" in row exclusive mode',
+  );
+  await expect(
+    builder.query(
+      `create index concurrently "Try_failed" on "Try"("routeId", "finishedAt") where "outcome" = 'failure'`,
+    ),
+  ).rejects.toThrow("statement timeout");
+  await expect(
+    builder.query(
+      `create index concurrently "Delivery_routeId_receivedAt_state_idx" on "Delivery"("routeId", "receivedAt", "state")`,
+    ),
+  ).rejects.toThrow("statement timeout");
+  await builder.end();
+  await other.query("rollback");
+  expect(await areUsed()).toEqual([false, false]);
+
+  // A slow database that stops long statements, as Supabase does.
+  const { pathname } = new URL(databaseUrl);
+  await pool.query(`
+    alter database "${pathname.slice(1)}" set statement_timeout = '2s';
+    create function slow() returns trigger language plpgsql as $$ begin perform pg_sleep(0.001); return new; end $$;
+    create trigger slow before update on "Delivery" for each row execute function slow()`);
+  // A save that goes on when the first step wants the table.
+  await other.query('begin; lock table "Delivery" in row exclusive mode');
+  const ending = (async () => {
+    await until(async () => {
+      const { rowCount } = await pool.query(
+        `select from pg_locks where relation = '"Delivery"'::regclass and mode = 'AccessExclusiveLock' and not granted`,
+      );
+      return rowCount !== 0;
+    }, 60_000);
+    await sleep(2_500);
+  })().finally(async () => {
+    await other.query("rollback");
+    other.release();
+  });
+
+  let accepted = 2_000;
+  let longest = 0;
+  const updated = new AbortController();
+  const posting = (async () => {
+    while (!updated.signal.aborted) {
+      const postedAt = performance.now();
+      await owner.post();
+      longest = Math.max(longest, performance.now() - postedAt);
+      accepted += 1;
+    }
+  })();
+  const reading = (async () => {
+    while (!updated.signal.aborted) {
+      const atLeast = accepted;
+      const counted = await arrived();
+      expect(counted).toBeGreaterThanOrEqual(atLeast);
+      // One more can be saved whose answer is still on its way.
+      expect(counted).toBeLessThanOrEqual(accepted + 1);
+    }
+  })();
+  const updating = (async () => {
+    try {
+      await promisify(exec)("pnpm --filter database run migrate", {
+        env: { ...process.env, DIRECT_URL: databaseUrl, DO_NOT_TRACK: "1" },
+      });
+    } finally {
+      updated.abort();
+      await Promise.allSettled([ending]);
+      await pool.query("drop function slow cascade");
+    }
+  })();
+  const results = await Promise.allSettled([
+    updating,
+    ending,
+    posting,
+    reading,
+  ]);
+  for (const result of results)
+    if (result.status === "rejected") throw result.reason;
+  expect(accepted).toBeGreaterThan(2_010);
+  expect(longest).toBeLessThan(1_000);
+  expect(await arrived()).toBe(accepted);
+  expect(await areUsed()).toEqual([true, true]);
+  const { rowCount: wrong } = await pool.query(`
+    select from "Delivery" delivery join "Event" event on event.id = "eventId"
+    where delivery."receivedAt" is distinct from event."receivedAt"`);
+  expect(wrong).toBe(0);
+}, 180_000);
+
+test("the database update gets through while Postgres cleans the tables up, and holds a save up for 1.5 seconds at most", async () => {
+  const owner = await openAppPage(apps.add().url);
+  await owner.post();
+  // As it was before the update. The receiver of today needs the column itself.
+  await pool.query(`
+    alter table "Delivery" drop column "receivedAt";
+    alter table "Delivery" add column "receivedAt" timestamptz(3)`);
+  await pool.query(
+    "delete from _prisma_migrations where migration_name like any($1)",
+    [["%_failed_tries", "%_delivery_received_at_%"]],
+  );
+  // The lock of the clean-up. It goes when somebody has waited for it for 1 second, as Postgres sees to by itself.
+  const cleanUp = async (table: string) => {
+    const cleaner = await pool.connect();
+    await cleaner.query(
+      `begin; lock table "${table}" in share update exclusive mode`,
+    );
+    return async () => {
+      try {
+        await until(async () => {
+          const { rowCount } = await pool.query(
+            `select from pg_locks where relation = $1::regclass and mode = 'AccessExclusiveLock'
+              and waitstart < clock_timestamp() - interval '1 second'`,
+            [`"${table}"`],
+          );
+          return rowCount !== 0;
+        }, 90_000);
+      } finally {
+        await cleaner.query("rollback");
+        cleaner.release();
+      }
+    };
+  };
+  const ends = [await cleanUp("Try"), await cleanUp("Delivery")];
+  const updated = new AbortController();
+  let accepted = 1;
+  let longest = 0;
+  const posting = (async () => {
+    while (!updated.signal.aborted) {
+      const postedAt = performance.now();
+      await owner.post();
+      longest = Math.max(longest, performance.now() - postedAt);
+      accepted += 1;
+    }
+  })();
+  const updating = promisify(exec)("pnpm --filter database run migrate", {
+    env: { ...process.env, DIRECT_URL: databaseUrl, DO_NOT_TRACK: "1" },
+  }).finally(() => {
+    updated.abort();
+  });
+  const results = await Promise.allSettled([
+    updating,
+    posting,
+    ...ends.map((end) => end()),
+  ]);
+  for (const result of results)
+    if (result.status === "rejected") throw result.reason;
+  expect(longest).toBeGreaterThan(900);
+  expect(longest).toBeLessThan(2_000);
+  expect((await owner.page()).last24Hours.arrived).toBe(accepted);
+}, 180_000);
+
+test("the page counts only what came in for its own app", async () => {
+  const [app, other] = [apps.add(), apps.add()];
+  const owner = await openAppPage(app.url, other.url);
+  await runWorker();
+  await owner.untick();
+  for (const body of ["1", "2", "3"]) await owner.post(body);
+  await owner.finished();
+  expect((await owner.page()).last24Hours).toMatchObject({
+    arrived: 0,
+    delivered: 0,
+  });
+  await owner.tick();
+  await owner.post("4");
+  await owner.finished();
+  expect((await owner.page()).last24Hours).toMatchObject({
+    arrived: 1,
+    delivered: 1,
+  });
+  expect((await owner.routeTo(other.url)).last24Hours).toMatchObject({
+    arrived: 4,
+    delivered: 4,
+  });
+});
+
+test("the page counts 1,000 events that waited in an outage and are then delivered, and is there within 2 seconds", async () => {
+  const { app, owner, outages, outage } = await openFailingApp(1, {
+    openTriesPerApp: 10,
+  });
+  for (let sent = 1; sent < 1_000; sent += 37)
+    await Promise.all(
+      Array.from({ length: Math.min(37, 1_000 - sent) }, () => owner.post()),
+    );
+  const openPage = async () => {
+    const askedAt = performance.now();
+    const page = await owner.page();
+    const listed = await findOutages(prisma, owner.accountId, owner.appId);
+    expect(performance.now() - askedAt).toBeLessThan(2_000);
+    return { page, listed };
+  };
+  await until(async () => (await outages()).open?.waited === 1_000);
+  expect(await openPage()).toMatchObject({
+    page: {
+      waiting: 1_000,
+      last24Hours: { arrived: 1_000, delivered: 0 },
+    },
+    listed: [{ id: outage.id, endedAt: null, waited: 1_000, waiting: 1_000 }],
+  });
+
+  app.switch = "working";
+  await owner.resume();
+  await owner.finished(90_000);
+  await until(async () => (await outages()).open === null);
+  expect(await openPage()).toMatchObject({
+    page: {
+      state: "working",
+      waiting: 0,
+      last24Hours: { arrived: 1_000, delivered: 1_000 },
+      lastReply: { outcome: "success" },
+    },
+    listed: [{ id: outage.id, waited: 1_000, waiting: 0, delivered: 1_000 }],
+  });
+  expect(await findOutages(prisma, randomUUID(), owner.appId)).toEqual([]);
+}, 120_000);
+
+test("the page always says since when the app works: since its last outage or pause by hand, or since it was added", async () => {
+  const before = Date.now();
+  const { app, owner, outages } = await openFailingApp(1);
+  expect((await owner.page()).workingSince).toBeNull();
+  app.switch = "working";
+  await owner.resume();
+  await owner.finished();
+  await until(async () => (await outages()).open === null);
+  const [{ recoveredAt } = { recoveredAt: null }] = (await outages())
+    .last24Hours;
+  expect(recoveredAt).toBeInstanceOf(Date);
+  expect((await owner.page()).workingSince).toEqual(recoveredAt);
+
+  const threeDaysLater = Date.now() + 3 * DAY_MS;
+  expect(await whenItIs(threeDaysLater, owner.page)).toMatchObject({
+    workingSince: recoveredAt,
+    last24Hours: { hasFailedTry: false },
+  });
+
+  await owner.pause();
+  expect((await owner.page()).workingSince).toBeNull();
+  const resumedFrom = Date.now();
+  await owner.resume();
+  const resumedAt = (await owner.page()).workingSince;
+  expect(resumedAt?.getTime()).toBeGreaterThanOrEqual(resumedFrom);
+  expect(resumedAt?.getTime()).toBeLessThanOrEqual(Date.now());
+  await owner.untick();
+  expect((await owner.page()).workingSince).toEqual(resumedAt);
+
+  const { workingSince } = await (await openAppPage(apps.add().url)).page();
+  expect(workingSince?.getTime()).toBeGreaterThanOrEqual(before);
+  expect(workingSince?.getTime()).toBeLessThanOrEqual(Date.now());
+});
+
+test("an app whose only failing sender is unticked works since then, and the page does not say that no delivery failed", async () => {
+  const { owner, outages } = await openFailingApp(1);
+  // Its last try is from long before.
+  const untickedAt = Date.now() + 25 * 60 * 60_000;
+  await whenItIs(untickedAt, owner.untick);
+  const [outage] = (await outages()).last24Hours;
+  expect(outage?.endedAt?.getTime()).toBeGreaterThanOrEqual(untickedAt);
+  expect(await whenItIs(untickedAt + 60_000, owner.page)).toMatchObject({
+    state: "working",
+    workingSince: outage?.endedAt,
+    last24Hours: { hasFailedTry: true },
+  });
+});
+
+test("the page tells since when an app fails until it answers, and since when it works from then on, not from the end of the outage", async () => {
+  const { app, owner, outages, outage } = await openFailingApp(3, {
+    secondsBetweenTries: [600, 600, 600, 600],
+  });
+  const zone = "Asia/Kolkata";
+  const { startedAt } = outage;
+  const failingSince = `Failing since ${when(startedAt, zone)}.`;
+  const failing = await owner.page();
+  expect(tellState(failing, zone)).toBe(
+    `${failingSince} We try again every minute.`,
+  );
+  expect(isSendingAgain(failing)).toBe(false);
+
+  app.answer = ({ body }) => ({
+    status: body.toString() === "1" ? 500 : 200,
+    afterMs: 3_000,
+  });
+  await owner.resume();
+  const resumed = await owner.page();
+  expect(resumed).toMatchObject({
+    state: "working",
+    since: startedAt,
+    workingSince: null,
+  });
+  expect(isSendingAgain(resumed)).toBe(true);
+  expect(tellState(resumed, zone)).toBe(failingSince);
+
+  // One of the three has to wait 10 minutes for its next try, so the outage goes on.
+  await until(async () => {
+    const page = await owner.page();
+    return page.waiting === 1 && !isSendingAgain(page);
+  });
+  const { open } = await outages();
+  expect(open).toMatchObject({ waiting: 1, endedAt: null });
+  expect(open?.overAt).toBeInstanceOf(Date);
+  const answered = await owner.page();
+  expect(answered).toMatchObject({
+    state: "working",
+    since: null,
+    workingSince: open?.overAt,
+  });
+  expect(isSendingAgain(answered)).toBe(false);
+  expect(tellState(answered, zone)).toBe(
+    `Working since ${when(open?.overAt ?? new Date(0), zone)}.`,
+  );
+
+  // The outage ends when that one is dealt with, and the app has worked since long before.
+  await sleep(1_100);
+  await owner.untick();
+  const [ended] = (await outages()).last24Hours;
+  expect(Number(ended?.endedAt)).toBeGreaterThan(Number(open?.overAt) + 1_000);
+  expect((await owner.page()).workingSince).toEqual(open?.overAt);
+});
+
+test("the page tells how many events are saved for an app that we stopped trying, without those of a sender that is off", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openAppPage(app.url);
+  const postFromShopify = await owner.addPoster("shopify");
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 1,
+    checkingStopsAfterSeconds: 3,
+  });
+  for (const body of ["1", "2", "3"]) await owner.post(body);
+  for (const body of ["4", "5"]) await postFromShopify(body);
+  await until(
+    async () =>
+      (await owner.page()).routes.every(
+        ({ checkingStoppedAt }) => checkingStoppedAt,
+      ),
+    20_000,
+  );
+  expect(tellStoppedTrying(await owner.page())).toBe(
+    "Orders app has failed for 0 minutes and we have stopped trying. 5 events are saved. Press Resume when the app is fixed.",
+  );
+  const goOn = await untickHalfWay(owner);
+  const page = await owner.page();
+  expect(page.waiting).toBeGreaterThan(2);
+  expect(tellStoppedTrying(page)).toContain(" 2 events are saved.");
+  await goOn();
+}, 40_000);
+
+test("the page offers to re-send exactly the stuck events of the senders that are on", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openAppPage(app.url);
+  const postFromShopify = await owner.addPoster("shopify");
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    failuresInARowBeforePause: 100,
+  });
+  for (const body of ["1", "2"]) await owner.post(body);
+  for (const body of ["3", "4", "5"]) await postFromShopify(body);
+  await owner.finished();
+  expect(countStuckToResend(await owner.page())).toBe(5);
+  await owner.untick();
+  const page = await owner.page();
+  expect(page.stuck).toBe(5);
+  expect(countStuckToResend(page)).toBe(3);
+
+  app.switch = "working";
+  const { deliveryIds, askedAt } = await countResendable(
+    prisma,
+    owner.accountId,
+    { filters: { state: "stuck", appId: owner.appId } },
+  );
+  expect(deliveryIds).toHaveLength(3);
+  await resendDeliveries(prisma, queue, owner.accountId, deliveryIds, askedAt);
+  await owner.finished();
+  expect(await owner.page()).toMatchObject({
+    stuck: 2,
+    last24Hours: { arrived: 5, delivered: 3 },
+  });
+  expect(countStuckToResend(await owner.page())).toBe(0);
+});
+
 test("the page reads a handful of tries, however many its app has had", async () => {
   const app = apps.add();
+  app.switch = "failing";
   const owner = await openAppPage(app.url);
-  await runWorker();
-  await owner.post();
+  const worker = await runWorker({
+    openTriesPerApp: 10,
+    secondsBetweenTries: [0, 0, 0, 0],
+    failuresInARowBeforePause: 1_000_000,
+  });
+  for (let sent = 0; sent < 400; sent += 50)
+    await Promise.all(Array.from({ length: 50 }, () => owner.post()));
+  await owner.finished(120_000);
+  app.switch = "working";
+  await owner.post("last");
   await owner.finished();
-  await pool.query(`
-    insert into "Try" (id, "deliveryId", "routeId", kind, resend, "startedAt", "finishedAt", outcome, reason)
-    select gen_random_uuid(), "deliveryId", "routeId", kind, resend, "startedAt" - n * interval '1 minute', "finishedAt" - n * interval '1 minute', 'failure', 'the connection was refused'
-    from "Try", generate_series(1, 5000) n`);
-  await pool.query('analyze "Try"');
+  await worker.stop();
+  await pool.query("analyze");
   // One connection, because Postgres counts what each one reads and adds it up later.
   const onePool = new pg.Pool({ connectionString: databaseUrl, max: 1 });
   const onePrisma = createPrisma(onePool);
+  onTestFinished(async () => {
+    await onePrisma.$disconnect();
+    await onePool.end();
+  });
+  expect(await onePrisma.try.count()).toBe(2_001);
   const triesRead = async () => {
     await onePool.query("select pg_stat_force_next_flush()");
     const { rows } = await onePool.query<{ read: number }>(
@@ -1094,11 +1797,45 @@ test("the page reads a handful of tries, however many its app has had", async ()
   };
   const before = await triesRead();
   const page = await findApp(onePrisma, owner.accountId, owner.appId);
-  expect(page?.lastReply?.outcome).toBe("success");
+  expect(page).toMatchObject({
+    stuck: 400,
+    last24Hours: { arrived: 401, delivered: 1, hasFailedTry: true },
+    lastReply: { outcome: "success" },
+  });
   expect((await triesRead()) - before).toBeLessThan(10);
-  await onePrisma.$disconnect();
-  await onePool.end();
-});
+}, 180_000);
+
+/** Starts to untick the first sender and holds it up between two of its saves, the first of which turned the sender off. */
+async function untickHalfWay({
+  accountId,
+  appId,
+  page,
+}: Awaited<ReturnType<typeof openAppPage>>) {
+  const onePool = new pg.Pool({ connectionString: databaseUrl, max: 1 });
+  const onePrisma = createPrisma(onePool);
+  rules.deliveriesPerCatchUpStep = 1;
+  const senderId = (await page()).routes[0]?.senderId ?? "";
+  const unticking = turnRouteOff(onePrisma, queue, accountId, appId, senderId);
+  // Whoever has the only connection holds up the next save.
+  let connection = await onePool.connect();
+  while ((await page()).routes[0]?.isOn) {
+    connection.release();
+    connection = await onePool.connect();
+  }
+  let isHeldUp = true;
+  const goOn = async () => {
+    if (isHeldUp) connection.release();
+    isHeldUp = false;
+    await unticking;
+  };
+  onTestFinished(async () => {
+    await goOn();
+    rules.deliveriesPerCatchUpStep = 1_000;
+    await onePrisma.$disconnect();
+    await onePool.end();
+  });
+  return goOn;
+}
 
 /** The page of an app that has failed `failed` events and has one open outage. */
 async function openFailingApp(
@@ -1250,6 +1987,72 @@ test("unticking the only failing sender ends the outage, once the event that was
   expect((await outages()).last24Hours).toMatchObject([
     { id: outage.id, waited: 3, waiting: 0, delivered: 0, stuck: 0 },
   ]);
+});
+
+test("an event that is being saved while its failing sender is unticked is counted in the outage", async () => {
+  const { owner, outages } = await openFailingApp(1);
+  await pool.query(`
+    create function slow() returns trigger language plpgsql as $$ begin perform pg_sleep(1); return new; end $$;
+    create trigger slow after insert on "Delivery" for each row execute function slow()`);
+  try {
+    const saving = owner.post("2");
+    await sleep(500);
+    await owner.untick();
+    await saving;
+  } finally {
+    await pool.query("drop function slow cascade");
+  }
+  await until(async () => (await outages()).open === null);
+  expect(await outages()).toMatchObject({
+    last24Hours: [{ waited: 2, waiting: 0, delivered: 0, stuck: 0 }],
+  });
+});
+
+test.each(["the only one", "one of two", "after a Resume"])(
+  "the page says Working as soon as the failing sender is unticked, also while an event of it is on its way (%s)",
+  async (which) => {
+    const { app, owner, outages, outage } = await openFailingApp(3, {
+      secondsBetweenChecks: 1,
+    });
+    if (which === "one of two") await owner.addPoster("shopify");
+    app.answer = () => ({ status: 500, afterMs: 3_000 });
+    if (which === "after a Resume") await owner.resume();
+    const onTheirWay = which === "after a Resume" ? 3 : 1;
+    await until(() => app.open === onTheirWay);
+    await owner.untick();
+    const page = await owner.page();
+    expect((await outages()).open).toMatchObject({ id: outage.id });
+    const turnedOffAt = page.routes[0]?.turnedOffAt ?? new Date(0);
+    expect(page).toMatchObject({
+      state: "working",
+      since: null,
+      workingSince: turnedOffAt,
+      waiting: onTheirWay,
+    });
+    expect(isSendingAgain(page)).toBe(false);
+    expect(tellState(page, "Asia/Kolkata")).toBe(
+      `Working since ${when(turnedOffAt, "Asia/Kolkata")}.`,
+    );
+    await until(async () => (await outages()).open === null);
+  },
+);
+
+test("Failing since stays the first failed try when the app is paused by hand, resumed and fails again in the same outage", async () => {
+  const { app, owner, outages, outage } = await openFailingApp(1);
+  const zone = "Asia/Kolkata";
+  await owner.pause();
+  await sleep(1_100);
+  const before = app.requests.length;
+  await owner.resume();
+  expect((await owner.page()).since).toEqual(outage.startedAt);
+  await until(() => app.requests.length > before);
+  await owner.failing();
+  const page = await owner.page();
+  expect((await outages()).open).toMatchObject({ id: outage.id });
+  expect(page.since).toEqual(outage.startedAt);
+  expect(tellState(page, zone)).toBe(
+    `Failing since ${when(outage.startedAt, zone)}. We try again every minute.`,
+  );
 });
 
 test("unticking a sender whose events are going out again ends the outage", async () => {

@@ -1,0 +1,66 @@
+import type { findApp } from "database/app";
+import { count, timeSince, when } from "./time.ts";
+
+export type App = NonNullable<Awaited<ReturnType<typeof findApp>>>;
+type Route = App["routes"][number];
+
+/** The first line of the app's page. */
+export function tellState(app: App, timeZone: string | null) {
+  const { state, since, workingSince, routes, last24Hours } = app;
+  if (state === "paused_by_owner")
+    return `Paused by you${tellSince(since, timeZone)}.`;
+  if (state === "failing")
+    return [
+      `Failing${tellSince(since, timeZone)}.`,
+      tryAgain(sharedPace(routes.filter(({ state }) => state === "paused"))),
+    ]
+      .filter(Boolean)
+      .join(" ");
+  // After a Resume, until the app answers.
+  if (!workingSince) return `Failing${tellSince(since, timeZone)}.`;
+  return `Working${tellSince(workingSince, timeZone)}.${last24Hours.hasFailedTry ? "" : " No failed delivery in the last 24 hours."}`;
+}
+
+const tellSince = (at: Date | null, timeZone: string | null) =>
+  at ? ` since ${when(at, timeZone)}` : "";
+
+/** What was held goes out, or nothing has shown yet that the app works again. */
+export const isSendingAgain = ({ state, workingSince, routes }: App) =>
+  state === "working" &&
+  (!workingSince || routes.some(({ isSendingAgain }) => isSendingAgain));
+
+/** When we still try one of its senders, it is Failing. */
+export const hasStoppedTrying = ({ state, routes }: App) =>
+  state === "failing" &&
+  routes.every((route) => route.state === "sending" || route.checkingStoppedAt);
+
+export const tellStoppedTrying = (app: App) =>
+  hasStoppedTrying(app) && app.since
+    ? `${app.name} has failed for ${timeSince(app.since)} and we have stopped trying. ${areSaved(app.held)}`
+    : null;
+
+export const tellResume = ({ state, held }: App) =>
+  state === "paused_by_owner" && held > 0
+    ? `Resume and send ${held.toLocaleString("en-IN")}`
+    : "Resume";
+
+/** How many of its stuck events can be re-sent. The app gets nothing from a sender that is off. */
+export const countStuckToResend = ({ routes }: App) =>
+  routes.reduce((sum, { isOn, stuck }) => sum + (isOn ? stuck : 0), 0);
+
+/** How often each of these is tried, or null when that is not the same for all of them. */
+function sharedPace(failing: Route[]) {
+  const [pace = null, ...others] = new Set(
+    failing.map(({ secondsBetweenChecks }) => secondsBetweenChecks),
+  );
+  return others.length === 0 ? pace : null;
+}
+
+export function tryAgain(seconds: number | null) {
+  if (seconds === null) return undefined;
+  const minutes = seconds / 60;
+  return `We try again every ${minutes === 1 ? "minute" : count(minutes, "minute")}.`;
+}
+
+export const areSaved = (events: number) =>
+  `${count(events, "event")} ${events === 1 ? "is" : "are"} saved. Press Resume when the app is fixed.`;

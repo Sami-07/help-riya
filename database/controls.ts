@@ -164,7 +164,11 @@ export async function updateApp(
   if (count === 0) throw new Error("The account has no such app");
 }
 
-/** No new delivery is made for the route, and the waiting ones become Not sent. One that is on its way may still get through. */
+/**
+ * No new delivery is made for the route, and the waiting ones become Not sent. One that is on its way may still get through.
+ * All in one save, unless an event is being saved for the route at that moment or more wait than fit in one. Then it is
+ * off after the first save, and whatever happens to the others, the worker makes sure that the rest becomes Not sent.
+ */
 export async function turnRouteOff(
   prisma: PrismaClient,
   boss: PgBoss,
@@ -173,44 +177,57 @@ export async function turnRouteOff(
   senderId: string,
 ) {
   await boss.start();
-  let isCleared = false;
-  while (!isCleared)
-    isCleared = await inShortSave(prisma, async (tx) => {
-      const where = {
-        senderId_appId: { senderId, appId },
-        app: { accountId },
-      };
-      const found = await tx.route.findUnique({ where, select: { id: true } });
-      if (!found) throw new Error("The account has no such route");
-      // The receiver shares a lock on the route while it saves an event, and this one waits for it.
-      await tx.$queryRaw`select id from "Route" where id = ${found.id}::uuid for update`;
-      const { app, ...route } = await tx.route.findUniqueOrThrow({
-        where,
-        include: { app: { select: { pausedByOwnerAt: true } } },
-      });
-      if (!route.isOn) return clearStep(tx, boss, route);
-
-      // Off from the first save on, so that a break before the last one leaves no sender that looks ticked.
-      await dropJob(tx, boss, route);
-      const isPaused = route.state === "paused" || app.pausedByOwnerAt !== null;
-      const { heldUpTo, pauseEndedAt } = await endPause(tx, route.id);
-      const off = await tx.route.update({
-        where: { id: route.id },
-        data: {
-          isOn: false,
-          // The bar on Home shows one right after the other.
-          turnedOffAt: pauseEndedAt,
-          jobId: null,
-          heldUpTo: isPaused ? heldUpTo : route.heldUpTo,
-          pauseEndedAt: isPaused ? pauseEndedAt : route.pauseEndedAt,
-        },
-      });
-      const isDone = await clearStep(tx, boss, off);
-      // The worker does the rest if this program stops before it has.
-      if (!isDone)
-        await queueRouteJob(tx, boss, off, {}, rules.secondsBeforeWorkerClears);
-      return isDone;
+  const found = await prisma.route.findUnique({
+    where: { senderId_appId: { senderId, appId }, app: { accountId } },
+    select: { id: true },
+  });
+  if (!found) throw new Error("The account has no such route");
+  let isCleared = await inShortSave(prisma, async (tx) => {
+    const route = await lockRoute(tx, found.id);
+    if (!route.isOn) return false;
+    const app = await tx.app.findUniqueOrThrow({ where: { id: appId } });
+    await dropJob(tx, boss, route);
+    const isPaused = route.state === "paused" || app.pausedByOwnerAt !== null;
+    const { heldUpTo, pauseEndedAt } = await endPause(tx, route.id);
+    const off = await tx.route.update({
+      where: { id: route.id },
+      data: {
+        isOn: false,
+        // The bar on Home shows one right after the other.
+        turnedOffAt: pauseEndedAt,
+        jobId: null,
+        heldUpTo: isPaused ? heldUpTo : route.heldUpTo,
+        pauseEndedAt: isPaused ? pauseEndedAt : route.pauseEndedAt,
+      },
     });
+    // It does not wait for the events that are being saved, of which there may always be some.
+    const free = await tx.$queryRaw<unknown[]>`
+      select id from "Route" where id = ${route.id}::uuid for update skip locked`;
+    if (free.length > 0 && (await clearStep(tx, boss, off))) return true;
+    // The worker does the rest if this program stops before it has.
+    await queueRouteJob(tx, boss, off, {}, rules.secondsBeforeWorkerClears);
+    return false;
+  });
+  try {
+    while (!isCleared)
+      isCleared = await inShortSave(prisma, async (tx) => {
+        const route = await lockRoute(tx, found.id);
+        // Ticked again meanwhile, in another tab. That has cleared it, and it was the owner's last word.
+        return route.isOn || clearOff(tx, boss, route);
+      });
+  } catch (error) {
+    // It is off, as she asked, so she gets no error.
+    console.error("The worker clears the rest of a route:", error);
+  }
+}
+
+/**
+ * The receiver shares a lock on each route that it saves an event for, and takes none on one that is off. So this waits
+ * for the few saves that found the route on, and none of their events is left waiting.
+ */
+async function clearOff(tx: Transaction, boss: PgBoss, route: Route) {
+  await tx.$queryRaw`select id from "Route" where id = ${route.id}::uuid for update`;
+  return clearStep(tx, boss, route);
 }
 
 /** Only events that arrive from now on are delivered. A sender that was left unticked from the start has no route yet. */
@@ -237,7 +254,7 @@ export async function turnRouteOn(
       if (found) {
         const route = await lockRoute(tx, found.id);
         // Its events from before must not go out, also when turning it off broke off half way.
-        if (!route.isOn && !(await clearStep(tx, boss, route))) return false;
+        if (!route.isOn && !(await clearOff(tx, boss, route))) return false;
         if (!route.isOn && route.turnedOffAt)
           await tx.routeOff.create({
             data: {

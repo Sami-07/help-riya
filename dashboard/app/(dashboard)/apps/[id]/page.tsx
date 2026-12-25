@@ -2,16 +2,22 @@ import { findApp } from "database/app";
 import { MINUTES_BEFORE_FAILING_MESSAGE } from "database/controls";
 import { findAppCodeLine, findRepositories } from "database/merge";
 import { findFailingMessage } from "database/message";
-import { findOutages } from "database/outage";
+import { findEventPanel } from "database/event-panel";
+import { findBesideInOutage, findOutages } from "database/outage";
+import { findOutagePanel } from "database/outage-panel";
 import { listReceipts } from "database/test-app";
 import { cn } from "cn";
+import Link from "next/link";
 import { notFound } from "next/navigation";
 import { STATUS_CODES } from "node:http";
 import { ActionButton } from "@/components/action-button";
 import { ActionForm } from "@/components/action-form";
 import { CodeNote } from "@/components/code-note";
 import { RepositoryPicker } from "@/components/repository-picker";
-import { readShown, type ShowParams } from "@/components/show-older";
+import { EventPanel } from "@/components/event-panel";
+import { OutagePanel } from "@/components/outage-panel";
+import { ResendSelected } from "@/components/resend-selected";
+import { readShown } from "@/components/show-older";
 import { StatusDot, StatusWord, type Status } from "@/components/status-word";
 import { TestAppSwitch } from "@/components/test-app-switch";
 import { NameField, UrlField } from "@/components/text-field";
@@ -22,25 +28,35 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { WaitPicker } from "@/components/wait-picker";
 import { getAccount, getSendersAndApps, prisma } from "@/lib/account";
 import { changeApp, pauseApp, resumeApp, tryAppNow } from "@/lib/actions";
-import { keepLastGood } from "@/lib/keep-last-good";
 import {
-  count,
-  fromTo,
-  happenedAt,
-  howLong,
-  timeSince,
-  when,
-} from "@/lib/time";
+  areSaved,
+  countStuckToResend,
+  hasStoppedTrying,
+  isSendingAgain,
+  tellResume,
+  tellState,
+  tellStoppedTrying,
+  tryAgain,
+  type App,
+} from "@/lib/app-status";
+import { homeHref, readHomeAddress } from "@/lib/home-address";
+import { keepLastGood } from "@/lib/keep-last-good";
+import { fromTo, happenedAt, howLong, when } from "@/lib/time";
 
 export default keepLastGood(async function AppPage({
   params,
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: ShowParams;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const { id } = await params;
   const limit = await readShown(searchParams);
+  const {
+    outage: outageId,
+    event: eventId,
+    show,
+  } = readHomeAddress(await searchParams);
   const { id: accountId, timeZone } = await getAccount();
   const app = await findApp(prisma, accountId, id);
   if (!app) notFound();
@@ -49,15 +65,32 @@ export default keepLastGood(async function AppPage({
     sender,
     route: app.routes.find(({ senderId }) => senderId === sender.id),
   }));
-  const outages = (await findOutages(prisma, accountId)).filter(
-    (outage) => outage.app.id === app.id,
-  );
+  const outages = await findOutages(prisma, accountId, app.id);
   // Read here and not in a component below, where `keepLastGood` would not see it fail.
   const receipts =
     app.testAppSwitch && (await listReceipts(prisma, accountId, app.id, limit));
   const failingMessage = await findFailingMessage(prisma, accountId, app.id);
   const repositories = await findRepositories(prisma, accountId);
   const code = await findAppCodeLine(prisma, app);
+  const zone = timeZone ?? "UTC";
+  const outage = outageId
+    ? await findOutagePanel(prisma, accountId, outageId, zone, show)
+    : null;
+  const event =
+    outage && eventId
+      ? await findEventPanel(prisma, accountId, eventId, zone)
+      : null;
+  const beside =
+    outage && event && (await findBesideInOutage(prisma, outage.id, event.id));
+  const hrefTo = (event: string | null | undefined) =>
+    event ? homeHref({ app: app.id, outage: outageId, show, event }) : null;
+  const failing = app.routes.filter((route) => route.state === "paused");
+  const tryNow = app.state === "failing" && {
+    isBeingTried: failing.some((route) => route.isBeingChecked),
+    lastReplyAt: failing
+      .map((route) => route.lastReply?.finishedAt?.toISOString())
+      .join(),
+  };
   return (
     <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_20rem]">
       <div className="min-w-0 space-y-4">
@@ -65,7 +98,11 @@ export default keepLastGood(async function AppPage({
           <h1 className="flex gap-2 text-xl font-semibold">
             <StatusDot
               status={
-                hasStoppedTrying(app) ? "Stopped trying" : STATUS_OF[app.state]
+                hasStoppedTrying(app)
+                  ? "Stopped trying"
+                  : isSendingAgain(app)
+                    ? "Sending again"
+                    : STATUS_OF[app.state]
               }
               className="mt-2.25 size-2.5"
             />
@@ -80,7 +117,7 @@ export default keepLastGood(async function AppPage({
         </div>
         <Status
           app={app}
-          lastOutage={outages[0]}
+          tryNow={tryNow}
           message={failingMessage}
           code={code}
           timeZone={timeZone}
@@ -129,7 +166,14 @@ export default keepLastGood(async function AppPage({
                   {outages.map((outage) => (
                     <TableRow key={outage.id}>
                       <TableCell className="px-3 py-1.5 font-mono text-xs whitespace-normal">
-                        {fromTo(outage.startedAt, outage.overAt, timeZone)}
+                        <Link
+                          href={homeHref({ app: app.id, outage: outage.id })}
+                          prefetch={false}
+                          scroll={false}
+                          className="hover:underline"
+                        >
+                          {fromTo(outage.startedAt, outage.overAt, timeZone)}
+                        </Link>
                       </TableCell>
                       <TableCell className="px-3 py-1.5 whitespace-normal">
                         {howLong(outage.lastedMs)}
@@ -225,13 +269,36 @@ export default keepLastGood(async function AppPage({
           </section>
         )}
       </div>
+      {outage && !event && (
+        <OutagePanel
+          outage={outage}
+          timeZone={zone}
+          show={show}
+          onPageOfApp={app.id}
+          tryNow={
+            !outage.endedAt && !hasStoppedTrying(app) && tryNow
+              ? tryNow
+              : undefined
+          }
+        />
+      )}
+      {outage && event && (
+        <EventPanel
+          event={event}
+          timeZone={zone}
+          closeHref={homeHref({ app: app.id, outage: outage.id, show })}
+          newerHref={hrefTo(beside?.newer)}
+          olderHref={hrefTo(beside?.older)}
+          position={
+            beside ? `${inFull(beside.place)} of ${inFull(beside.count)}` : null
+          }
+        />
+      )}
     </div>
   );
 });
 
-type App = NonNullable<Awaited<ReturnType<typeof findApp>>>;
 type Route = App["routes"][number];
-type Outage = Awaited<ReturnType<typeof findOutages>>[number];
 type FailingMessage = Awaited<ReturnType<typeof findFailingMessage>>;
 
 const STATUS_OF = {
@@ -263,43 +330,33 @@ function Stat({
 
 function Status({
   app,
-  lastOutage,
+  tryNow,
   message,
   code,
   timeZone,
 }: {
   app: App;
-  lastOutage: Outage | undefined;
+  tryNow: { isBeingTried: boolean; lastReplyAt: string } | false;
   message: FailingMessage;
   code: Awaited<ReturnType<typeof findAppCodeLine>>;
   timeZone: string | null;
 }) {
-  const { state, since, waiting, lastReply } = app;
+  const { state, lastReply } = app;
   const failing = app.routes.filter((route) => route.state === "paused");
   const isPaused = state === "paused_by_owner";
   const hasStopped = hasStoppedTrying(app);
+  const stoppedTrying = tellStoppedTrying(app);
+  const stuck = countStuckToResend(app);
   const aboutMessage =
     state === "failing" && !hasStopped && describeMessage(message, timeZone);
   return (
     <section className="rounded-lg border p-3 text-sm">
-      <h2 className="font-medium">
-        {state === "working" ? (
-          <Working app={app} lastOutage={lastOutage} timeZone={timeZone} />
-        ) : (
-          <>
-            {STATUS_OF[state]}
-            {since && ` since ${when(since, timeZone)}`}.{" "}
-            {!isPaused && tryAgain(sharedPace(failing))}
-          </>
-        )}
+      <h2 className="flex flex-wrap gap-x-3 font-medium">
+        {isSendingAgain(app) && <StatusWord status="Sending again" />}
+        <span>{tellState(app, timeZone)}</span>
       </h2>
       <div className="mt-1 space-y-1">
-        {hasStopped && since && (
-          <p>
-            {app.name} has failed for {timeSince(since)} and we have stopped
-            trying. {areSaved(waiting)}
-          </p>
-        )}
+        {stoppedTrying && <p>{stoppedTrying}</p>}
         {aboutMessage && <p>{aboutMessage}</p>}
         {isPaused && (
           <p>
@@ -321,25 +378,28 @@ function Status({
         <CodeNote appId={app.id} code={code} />
       </div>
       <div className="mt-3 flex flex-wrap gap-2">
-        {state === "failing" && (
+        {tryNow && (
           <TryNowButton
+            {...tryNow}
             action={tryAppNow.bind(null, app.id)}
-            isBeingTried={failing.some((route) => route.isBeingChecked)}
-            lastReplyAt={failing
-              .map((route) => route.lastReply?.finishedAt?.toISOString())
-              .join()}
             variant={hasStopped ? "outline" : "default"}
           />
         )}
+        {/* Always here, so that its answer stays when nothing is left to re-send. */}
+        <ResendSelected
+          number={stuck}
+          selection={{ filters: { state: "stuck", appId: app.id } }}
+          size="lg"
+        >
+          Re-send {inFull(stuck)} stuck
+        </ResendSelected>
         {state !== "working" && (
           <ActionButton
             variant={state === "failing" && !hasStopped ? "outline" : "default"}
             action={resumeApp.bind(null, app.id)}
             workingText="Resuming"
           >
-            {isPaused && waiting > 0
-              ? `Resume and send ${inFull(waiting)}`
-              : "Resume"}
+            {tellResume(app)}
           </ActionButton>
         )}
         {!isPaused && (
@@ -361,44 +421,6 @@ function Status({
       )}
     </section>
   );
-}
-
-/** When we still try one of its senders, it is Failing. */
-const hasStoppedTrying = ({ state, routes }: App) =>
-  state === "failing" &&
-  routes.every((route) => route.state === "sending" || route.checkingStoppedAt);
-
-function Working({
-  app: { routes, last24Hours },
-  lastOutage,
-  timeZone,
-}: {
-  app: App;
-  lastOutage: Outage | undefined;
-  timeZone: string | null;
-}) {
-  // After a Resume that is so until the app answers.
-  const hasNotAnswered = lastOutage && !lastOutage.overAt;
-  if (hasNotAnswered || routes.some(({ isSendingAgain }) => isSendingAgain))
-    return <StatusWord status="Sending again" />;
-  if (lastOutage?.overAt)
-    return `Working since ${when(lastOutage.overAt, timeZone)}.`;
-  if (last24Hours.hasFailedTry) return "Working.";
-  return "Working. No failed delivery in the last 24 hours.";
-}
-
-/** How often each of these is tried, or null when that is not the same for all of them. */
-function sharedPace(failing: Route[]) {
-  const [pace = null, ...others] = new Set(
-    failing.map(({ secondsBetweenChecks }) => secondsBetweenChecks),
-  );
-  return others.length === 0 ? pace : null;
-}
-
-function tryAgain(seconds: number | null) {
-  if (seconds === null) return undefined;
-  const minutes = seconds / 60;
-  return `We try again every ${minutes === 1 ? "minute" : count(minutes, "minute")}.`;
 }
 
 function describeRoute(
@@ -431,8 +453,5 @@ function describeMessage(message: FailingMessage, timeZone: string | null) {
   if (dueAt <= new Date()) return null;
   return `If it is still failing at ${when(dueAt, timeZone)}, we will ${isEmailed ? "email you" : "post a message here"}.`;
 }
-
-const areSaved = (events: number) =>
-  `${count(events, "event")} ${events === 1 ? "is" : "are"} saved. Press Resume when the app is fixed.`;
 
 const inFull = (number: number) => number.toLocaleString("en-IN");

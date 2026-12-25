@@ -122,12 +122,14 @@ export async function sendTo(
       name: NAMES[kind],
     });
     return async (
-      body: string | Uint8Array<ArrayBuffer> = "{}",
+      body: string | Uint8Array<ArrayBuffer> | ReadableStream = "{}",
       headers: Record<string, string> = {},
     ) => {
       const reply = await fetch(`${served.url}/${kind}/${token}`, {
         method: "POST",
         body,
+        // Needed for a stream.
+        duplex: "half",
         headers,
       });
       expect(reply.status).toBe(200);

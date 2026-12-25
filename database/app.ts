@@ -1,8 +1,5 @@
-import {
-  DeliveryState,
-  type PrismaClient,
-  type Route,
-} from "./generated/client.ts";
+import type { PrismaClient, Route } from "./generated/client.ts";
+import { findLastOutage } from "./outage.ts";
 import { findOpenCheck, secondsBetweenChecks } from "./route.ts";
 import { rules } from "./rules.ts";
 
@@ -20,6 +17,7 @@ export async function findApp(
 ) {
   // It comes from the address of a page, and Postgres gives an error for anything else.
   if (!UUID.test(appId)) return null;
+  const aDayAgo = new Date(Date.now() - DAY_MS);
   const app = await prisma.app.findUnique({
     where: { id: appId, accountId },
     include: {
@@ -28,11 +26,12 @@ export async function findApp(
         include: { sender: { select: { kind: true, name: true } } },
       },
       outages: { where: { endedAt: null } },
+      ownerPauses: { orderBy: { startedAt: "desc" }, take: 1 },
     },
   });
   if (!app) return null;
+  const lastOutage = await findLastOutage(prisma, appId);
   const isPausedByOwner = app.pausedByOwnerAt !== null;
-  const aDayAgo = new Date(Date.now() - DAY_MS);
   const routes = await Promise.all(
     app.routes.map(async (route) => {
       const isFailing = route.state === "paused";
@@ -44,7 +43,7 @@ export async function findApp(
         openCheck,
         reply,
         arrived,
-        failedTry,
+        hasFailedTry,
       ] = await Promise.all([
         prisma.delivery.count({
           where: { routeId: route.id, state: "waiting" },
@@ -57,21 +56,15 @@ export async function findApp(
           : isHeldGoingOut(prisma, route),
         findOpenCheck(prisma, route),
         findLastReply(prisma, route.id),
-        countArrived(prisma, route, aDayAgo),
-        prisma.try.findFirst({
-          where: {
-            routeId: route.id,
-            outcome: "failure",
-            finishedAt: { gte: aDayAgo },
-          },
-          select: { id: true },
-        }),
+        countArrived(prisma, route.id, aDayAgo),
+        hasFailedSince(prisma, route.id, aDayAgo),
       ]);
       return {
         ...route,
         waiting,
         stuck,
-        held: isPaused ? waiting : 0,
+        /** How many events wait for a check, Resume or the owner. Those of a sender that is off are being cleared. */
+        held: isPaused && route.isOn ? waiting : 0,
         isSendingAgain,
         isBeingChecked: openCheck !== null,
         /** How often we check it at this moment, or null when we do not. */
@@ -80,7 +73,7 @@ export async function findApp(
             ? secondsBetweenChecks(route)
             : null,
         lastReply: reply,
-        last24Hours: { ...arrived, hasFailedTry: failedTry !== null },
+        last24Hours: { ...arrived, hasFailedTry },
       };
     }),
   );
@@ -92,18 +85,41 @@ export async function findApp(
     .toSorted(
       (one, other) => Number(other.finishedAt) - Number(one.finishedAt),
     );
+  const state = isPausedByOwner
+    ? ("paused_by_owner" as const)
+    : failing.length > 0
+      ? ("failing" as const)
+      : ("working" as const);
+  const {
+    ownerPauses: [ownerPause],
+    ...own
+  } = app;
+  const hasNotAnswered = lastOutage !== null && lastOutage.worksSince === null;
+  // An ID begins with the time at which it was made.
+  const addedAt = parseInt(appId.replace("-", "").slice(0, 12), 16);
   return {
-    ...app,
+    ...own,
     routes,
-    state: isPausedByOwner
-      ? ("paused_by_owner" as const)
-      : failing.length > 0
-        ? ("failing" as const)
-        : ("working" as const),
+    state,
+    /** Since when it is paused, or fails. After a Resume it counts as failing until it answers. */
     since:
       app.pausedByOwnerAt ??
-      (failing.length > 0 ? (app.outages[0]?.startedAt ?? null) : null),
+      (failing.length > 0 || hasNotAnswered
+        ? (lastOutage?.startedAt ?? null)
+        : null),
+    /** Since when it answers: after its last outage or pause, or since it was added. */
+    workingSince:
+      state === "working" && !hasNotAnswered
+        ? new Date(
+            Math.max(
+              addedAt,
+              Number(lastOutage?.worksSince ?? 0),
+              Number(ownerPause?.endedAt ?? 0),
+            ),
+          )
+        : null,
     waiting: routes.reduce((sum, route) => sum + route.waiting, 0),
+    held: routes.reduce((sum, route) => sum + route.held, 0),
     stuck: routes.reduce((sum, route) => sum + route.stuck, 0),
     last24Hours: {
       arrived: routes.reduce(
@@ -114,38 +130,45 @@ export async function findApp(
         (sum, { last24Hours: { delivered } }) => sum + delivered,
         0,
       ),
-      hasFailedTry: routes.some(({ last24Hours }) => last24Hours.hasFailedTry),
+      // An outage can be from this time with no try in it: we had stopped trying, or the owner had paused the app.
+      hasFailedTry:
+        (lastOutage !== null &&
+          Number(lastOutage.endedAt ?? Infinity) >= Number(aDayAgo)) ||
+        routes.some(({ last24Hours }) => last24Hours.hasFailedTry),
     },
     lastReply,
   };
 }
 
-/** Finds the first one and counts from its number on. A join with every event of the day would read a row for each. */
-async function countArrived(
+async function hasFailedSince(
   prisma: PrismaClient,
-  { id: routeId, senderId }: Route,
+  routeId: string,
   since: Date,
 ) {
-  const first = await prisma.delivery.findFirst({
-    where: { routeId, event: { senderId, receivedAt: { gte: since } } },
-    orderBy: { event: { receivedAt: "asc" } },
-    select: { number: true },
-  });
-  if (!first) return { arrived: 0, delivered: 0 };
-  const byState = await prisma.delivery.groupBy({
-    by: "state",
-    where: {
-      routeId,
-      // Every state by name, because the index has the state before the number.
-      state: { in: Object.values(DeliveryState) },
-      number: { gte: first.number },
-    },
-    _count: true,
-  });
-  return {
-    arrived: byState.reduce((sum, { _count }) => sum + _count, 0),
-    delivered: byState.find(({ state }) => state === "delivered")?._count ?? 0,
-  };
+  // Not through Prisma: it sends 'failure' as a parameter, and then Postgres can't use the index of the failures.
+  const failed = await prisma.$queryRaw<unknown[]>`
+    select 1 from "Try" where "routeId" = ${routeId}::uuid and "finishedAt" >= ${since} and outcome = 'failure' limit 1`;
+  return failed.length > 0;
+}
+
+/** How many came in, and how many of them are Delivered. */
+async function countArrived(
+  prisma: PrismaClient,
+  routeId: string,
+  since: Date,
+) {
+  // One statement, so that a delivery whose time is just being filled in is counted once.
+  const [counted] = await prisma.$queryRaw<
+    { arrived: number; delivered: number }[]
+  >`
+    select count(*)::int as arrived, count(*) filter (where state = 'delivered')::int as delivered
+    from (
+      select state from "Delivery" where "routeId" = ${routeId}::uuid and "receivedAt" >= ${since}
+      union all
+      select delivery.state from "Delivery" delivery join "Event" event on event.id = delivery."eventId"
+      where delivery."routeId" = ${routeId}::uuid and delivery."receivedAt" is null and event."receivedAt" >= ${since}
+    ) delivery`;
+  return counted ?? { arrived: 0, delivered: 0 };
 }
 
 /** Whether one that was held when the pause ended still has no reply since. */

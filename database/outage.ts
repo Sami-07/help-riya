@@ -36,7 +36,8 @@ export async function endOutageIfOver(
   await tx.$executeRaw`
     update "Outage" outage set "endedAt" = ${new Date()}
     where id = ${outageId}::uuid and "endedAt" is null
-      and not exists (select from "Route" where "outageId" = outage.id and "isOn")
+      -- Also one that is off: it leaves the outage when all its events are cleared.
+      and not exists (select from "Route" where "outageId" = outage.id)
       and not exists (select from "Delivery" where "outageId" = outage.id and state = 'waiting')`;
 }
 
@@ -122,11 +123,15 @@ export const tellSince = (
 export const tellPace = (secondsBetweenChecks: number[]) =>
   `We try again every ${every(Math.min(...secondsBetweenChecks))}.`;
 
-/** The open outages of the account's apps and those that ended in the last 24 hours, the newest first. */
-export async function findOutages(prisma: PrismaClient, accountId: string) {
+/** The open outages of the account's apps, or of one of them, and those that ended in the last 24 hours, the newest first. */
+export async function findOutages(
+  prisma: PrismaClient,
+  accountId: string,
+  appId?: string,
+) {
   const outages = await prisma.outage.findMany({
     where: {
-      app: { accountId },
+      app: { id: appId, accountId },
       OR: [
         { endedAt: null },
         { endedAt: { gte: new Date(Date.now() - DAY_MS) } },
@@ -141,6 +146,35 @@ export async function findOutages(prisma: PrismaClient, accountId: string) {
     findAnswers(prisma, ids),
   ]);
   return outages.map((outage) => tell(outage, counts, answers));
+}
+
+/** The newest outage of the app, however long ago, without what waited in it. */
+export async function findLastOutage(prisma: PrismaClient, appId: string) {
+  const outage = await prisma.outage.findFirst({
+    where: { appId },
+    orderBy: { pausedAt: "desc" },
+    include: WITH_APP,
+  });
+  if (!outage) return null;
+  const answers = await findAnswers(prisma, [outage.id]);
+  const told = tell(outage, [], answers);
+  // Nobody waits for an answer to a sender that is off, also while the last of its events are still being cleared.
+  const isWaitedFor = answers.some(
+    ({ answeredAt, isTurnedOff }) => !answeredAt && !isTurnedOff,
+  );
+  return {
+    ...told,
+    /** Since when nothing shows that the app fails, or null while something does. */
+    worksSince:
+      told.overAt ??
+      (isWaitedFor
+        ? null
+        : latest(
+            answers.map(
+              ({ answeredAt, turnedOffAt }) => answeredAt ?? turnedOffAt,
+            ),
+          )),
+  };
 }
 
 function tell(
@@ -209,11 +243,12 @@ function findAnswers(prisma: PrismaClient, outageIds: string[]) {
     {
       outageId: string;
       isTurnedOff: boolean;
+      turnedOffAt: Date | null;
       pauseEndedAt: Date | null;
       answeredAt: Date | null;
     }[]
   >`
-    select pause."outageId", pause."endedAt" as "pauseEndedAt",
+    select pause."outageId", pause."endedAt" as "pauseEndedAt", route."turnedOffAt",
       -- Its owner may have turned it on again since.
       coalesce(route."turnedOffAt" >= pause."endedAt", false) as "isTurnedOff", (
       select min("finishedAt") from "Try"
@@ -244,7 +279,9 @@ const waitedIn = (outageIds: string[]) => Prisma.sql`
     -- route was paused is not held until its reply is here.
     select route."outageId", delivery.id, "eventId", number, delivery.state, "finishedAt", cardinality("resentAt")
     from "Route" route join "Delivery" delivery on "routeId" = route.id and delivery.state = 'waiting'
-    where route."outageId" = any(${outageIds}::uuid[]) and route.state = 'paused'
+    where route."outageId" = any(${outageIds}::uuid[])
+      -- Or it was, until its owner turned it off, and its events are still being cleared.
+      and (route.state = 'paused' or not route."isOn" and route."turnedOffAt" = route."pauseEndedAt")
       and delivery."outageId" is distinct from route."outageId"
       and not exists (select from "Try" where "deliveryId" = delivery.id and outcome is null)
   ) run
