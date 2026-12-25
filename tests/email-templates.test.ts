@@ -90,6 +90,12 @@ const withoutStops = (text: string) =>
 
 const tagsOf = (html: string) => html.match(/<[^>]*>/g) ?? [];
 
+/** The small grey lines, without the one at the foot. */
+const labelsOf = (html: string) =>
+  [...html.matchAll(/<p class="muted"[^>]*>(.*?)<\/p>/gs)]
+    .map(([, label]) => visible(String(label)))
+    .slice(0, -1);
+
 const rowsOf = (html: string) =>
   [...html.matchAll(/<tr[^>]*><td[^>]*>(\d+)<\/td><td[^>]*>(.*?)<\/td><\/tr>/g)]
     .map(([, count, from]) => `${String(count)} ${String(from)}`)
@@ -131,6 +137,7 @@ test.each<{
   words: Words;
   label: string;
   heading: string;
+  labels: string[];
   rows: string[];
   text: string;
 }>([
@@ -139,6 +146,7 @@ test.each<{
     words: failingWords(failing),
     label: "Action needed",
     heading: "Orders app is failing. 14 events are waiting",
+    labels: ["Last reply from the app:"],
     rows: ["6 from Stripe", "5 from Shopify", "3 from GitHub"],
     text: `Orders app has failed every delivery since 12:15, for 30 minutes now.
 
@@ -161,6 +169,7 @@ Open Orders app in Catchup`,
     }),
     label: "Action needed",
     heading: "Orders app is still failing",
+    labels: ["That is", "Last reply from the app:"],
     rows: ["9 from Stripe", "7 from Shopify", "4 from GitHub"],
     text: `Orders app is still failing, since Thursday 12:15. 20 events are waiting.
 
@@ -183,6 +192,7 @@ Open Orders app in Catchup`,
     }),
     label: "Action needed",
     heading: "Orders app has failed for 3 days and we have stopped trying",
+    labels: ["That is", "Last reply from the app:"],
     rows: ["12 from Stripe", "8 from Shopify", "6 from GitHub"],
     text: `Orders app has failed for 3 days and we have stopped trying. 26 events are saved. Press Resume when the app is fixed.
 
@@ -205,6 +215,7 @@ Open Orders app in Catchup`,
     }),
     label: "Resolved",
     heading: "Orders app is working again. All 14 events delivered",
+    labels: [],
     rows: [],
     text: `Orders app is working again since 12:45. All 14 waiting events were delivered. Nothing needs you.
 
@@ -220,6 +231,7 @@ Open Orders app in Catchup`,
     }),
     label: "Action needed",
     heading: "1 event to Orders app is stuck",
+    labels: ["Last reply from the app:"],
     rows: [],
     text: `1 event to Orders app failed 5 times and we stopped trying. More events may get stuck after this one. We will not message you about them again for 24 hours. See the current list here.
 
@@ -238,6 +250,7 @@ Open Orders app in Catchup`,
     }),
     label: "Action needed",
     heading: "You paused Orders app and it is still paused",
+    labels: ["That is"],
     rows: ["4 from Stripe", "2 from Shopify", "1 from GitHub"],
     text: `You paused Orders app at 11:46 and it is still paused. 7 events are waiting. Press Resume to send them.
 
@@ -248,7 +261,7 @@ Open Orders app in Catchup`,
   },
 ])(
   'the "$kind" email says in its HTML all that its text says',
-  async ({ kind, words, label, heading, rows, text }) => {
+  async ({ kind, words, label, heading, labels, rows, text }) => {
     const email = await send(kind, words);
     expect(email.subject).toBe(`[${label}] ${heading}`);
     expect(email.text).toBe(`${text}: ${LINK}`);
@@ -257,6 +270,7 @@ Open Orders app in Catchup`,
         `Catchup ● ${label} ${heading} ${text} You get this email because this app is in your Catchup account.`,
       ),
     );
+    expect(labelsOf(email.html)).toEqual(labels);
     expect(rowsOf(email.html)).toEqual(rows);
     // The one link is the button.
     const links = [...email.html.matchAll(/<a [^>]*href="([^"]*)".*?<\/a>/gs)];
@@ -333,4 +347,17 @@ test("a paragraph that only some messages have is in the HTML too", async () => 
     last,
   ])
     expect(visible(html)).toContain(text);
+});
+
+test("two emails with the same subject carry their own ID, so that Gmail keeps them apart", async () => {
+  const words = stillFailingWords(failing);
+  await send("still_failing", words);
+  await send("still_failing", words);
+  const ids = [...resend.sent].slice(-2).map(([key, { json }]) => {
+    expect(JSON.parse(json)).toMatchObject({
+      headers: { "X-Entity-Ref-ID": key },
+    });
+    return key;
+  });
+  expect(new Set(ids).size).toBe(2);
 });
