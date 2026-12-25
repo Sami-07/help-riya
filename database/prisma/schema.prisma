@@ -84,6 +84,20 @@ model App {
   pausedByOwnerAt             DateTime?      @db.Timestamptz(3)
   routes                      Route[]
   deliveries                  Delivery[]
+  testAppReceipts             TestAppReceipt[]
+}
+
+/// What a test app wrote down: one row for each event it acted on, however often the event came in.
+model TestAppReceipt {
+  appId         String   @db.Uuid
+  app           App      @relation(fields: [appId], references: [id])
+  /// The sender's own ID, or ours when the event has none.
+  eventId       String
+  timesReceived Int      @default(1)
+  firstAt       DateTime @db.Timestamptz(3)
+  lastAt        DateTime @db.Timestamptz(3)
+
+  @@id([appId, eventId])
 }
 
 model Route {
