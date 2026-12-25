@@ -3,7 +3,6 @@
 import type { DeliveryState } from "database/client";
 import type { Selection } from "database/resend";
 import { cn } from "cn";
-import Link from "next/link";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -17,7 +16,7 @@ import {
 } from "@/components/ui/table";
 import { count } from "@/lib/count";
 import { numberTicked, setTicks, ticksOnScreen, type Ticks } from "@/lib/ticks";
-import { LinkSpinner } from "./link-spinner";
+import { WaitingLink } from "./waiting-link";
 import { ResendSelected } from "./resend-selected";
 import { StateWord } from "./state-word";
 
@@ -28,7 +27,8 @@ type Row = {
   sender: string;
   title: string;
   customer: string;
-  states: Record<string, DeliveryState>;
+  type: string | null;
+  deliveries: Record<string, { state: DeliveryState; isSendingAgain: boolean }>;
 };
 
 /** On a phone each row stacks: the status words, then the event, then its facts. */
@@ -159,35 +159,47 @@ export function EventList({
                 </TableCell>
                 <TableCell className="max-w-40 truncate py-1.5 max-md:order-4 max-md:col-start-2 max-md:max-w-none max-md:py-0.5 max-md:text-xs max-md:text-muted-foreground">
                   {row.sender}
+                  {row.type && (
+                    <span className="font-mono md:hidden"> {row.type}</span>
+                  )}
                 </TableCell>
-                <TableCell className="max-w-80 py-1.5 max-md:order-2 max-md:col-start-2 max-md:max-w-none max-md:py-0.5">
-                  <Link
+                <TableCell className="max-w-96 py-1.5 max-md:order-2 max-md:col-start-2 max-md:max-w-none max-md:py-0.5">
+                  <WaitingLink
                     href={row.href}
-                    prefetch={false}
                     scroll={false}
                     className="flex items-center gap-1.5 hover:underline"
                   >
                     <span className="truncate max-md:break-words max-md:whitespace-normal">
                       {row.title}
                     </span>
-                    <LinkSpinner />
-                  </Link>
+                    {row.type && (
+                      <span
+                        title={row.type}
+                        className="min-w-0 shrink-[1000] truncate font-mono text-xs text-muted-foreground max-md:hidden"
+                      >
+                        {row.type}
+                      </span>
+                    )}
+                  </WaitingLink>
                 </TableCell>
                 <TableCell className="max-w-56 truncate py-1.5 text-muted-foreground max-md:order-5 max-md:col-start-2 max-md:max-w-none max-md:py-0.5 max-md:text-xs">
                   {row.customer}
                 </TableCell>
                 {apps.map((app) => {
-                  const state = row.states[app.id];
+                  const delivery = row.deliveries[app.id];
                   return (
                     <TableCell
                       key={app.id}
                       className={cn(
                         "py-1.5 text-xs max-md:order-1 max-md:col-start-2 max-md:flex max-md:items-center max-md:gap-2 max-md:py-0.5",
-                        !state && "max-md:hidden",
+                        !delivery && "max-md:hidden",
                       )}
                     >
-                      {state ? (
-                        <StateWord state={state} />
+                      {delivery ? (
+                        <StateWord
+                          state={delivery.state}
+                          isSendingAgain={delivery.isSendingAgain}
+                        />
                       ) : (
                         <span
                           className="text-muted-foreground"

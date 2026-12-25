@@ -1,6 +1,5 @@
 import type { findEventPanel } from "database/event-panel";
 import { cn } from "cn";
-import Link from "next/link";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Collapsible,
@@ -14,11 +13,12 @@ import {
 } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { when } from "@/lib/when";
-import { LinkSpinner } from "./link-spinner";
+import { WaitingLink } from "./waiting-link";
 import { Payload } from "./payload";
 import { ResendOne } from "./resend-one";
 import { SidePanel } from "./side-panel";
 import { StateWord } from "./state-word";
+import { TimesInMono } from "./times-in-mono";
 
 type Event = NonNullable<Awaited<ReturnType<typeof findEventPanel>>>;
 type Delivery = Event["deliveries"][number];
@@ -49,7 +49,8 @@ export function EventPanel({
           ) : (
             "this event"
           )}
-          , arrived {when(event.receivedAt, timeZone)}
+          , arrived{" "}
+          <TimesInMono>{when(event.receivedAt, timeZone)}</TimesInMono>
         </SheetDescription>
         <SheetTitle className="break-words">
           {event.title ?? "Event"}
@@ -138,16 +139,14 @@ function Beside({ href, children }: { href: string | null; children: string }) {
       </Button>
     );
   return (
-    <Link
+    <WaitingLink
       href={href}
       replace
-      prefetch={false}
       scroll={false}
       className={buttonVariants({ size: "xs", variant: "outline" })}
     >
       {children}
-      <LinkSpinner />
-    </Link>
+    </WaitingLink>
   );
 }
 
@@ -168,14 +167,14 @@ function DeliveryBlock({
             {isRouteOn ? (
               <ResendOne deliveryId={id} isStuck={state === "stuck"} />
             ) : (
-              <>
-                <span className="text-muted-foreground">
-                  You turned off {route}. Turn it on to re-send.
-                </span>
-                <Button size="xs" variant="outline" disabled>
-                  Re-send
-                </Button>
-              </>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled
+                className="h-auto min-h-6 shrink py-0.5 text-left whitespace-normal text-muted-foreground disabled:opacity-100"
+              >
+                Can&apos;t re-send. You turned off {route}.
+              </Button>
             )}
           </div>
         )}
@@ -199,7 +198,7 @@ function DeliveryBlock({
                   !isResult && "text-muted-foreground",
                 )}
               >
-                {words}
+                <TimesInMono>{words}</TimesInMono>
                 {ms !== null && (
                   <span className="text-muted-foreground">
                     {" "}
@@ -207,6 +206,11 @@ function DeliveryBlock({
                   </span>
                 )}
               </p>
+              {replyText === "" && (
+                <p className="text-xs text-muted-foreground">
+                  What the app sent back: nothing. Its reply was empty.
+                </p>
+              )}
               {replyText && (
                 <Collapsible>
                   <CollapsibleTrigger

@@ -10,13 +10,13 @@ import {
 import { rules } from "database/rules";
 import { findTestBatch } from "database/test-batch";
 import { cn } from "cn";
-import Link from "next/link";
 import type { ReactNode } from "react";
 import { EventList } from "@/components/event-list";
 import { EventPanel } from "@/components/event-panel";
-import { LinkSpinner } from "@/components/link-spinner";
+import { WaitingLink } from "@/components/waiting-link";
 import { Message } from "@/components/message";
 import { stateWords } from "@/components/state-word";
+import { TimesInMono } from "@/components/times-in-mono";
 import { buttonVariants } from "@/components/ui/button";
 import {
   getAccount,
@@ -137,12 +137,17 @@ async function EventsPage({ searchParams }: Props) {
         ))}
         {batch && (
           <Chip href={eventsHref({ state, app, sender, search })} isOn>
-            Sent from Test{sent && `, ${when(sent.sentAt, timeZone)}`} ×
+            Sent from Test
+            {sent && (
+              <TimesInMono>{`, ${when(sent.sentAt, timeZone)}`}</TimesInMono>
+            )}{" "}
+            ×
           </Chip>
         )}
         {list.olderThan && (
           <Chip href={eventsHref({ state, app, sender, search, batch })} isOn>
-            Older than {when(list.olderThan, timeZone)} ×
+            Older than{" "}
+            <TimesInMono>{when(list.olderThan, timeZone)}</TimesInMono> ×
           </Chip>
         )}
         {search && (
@@ -163,8 +168,10 @@ async function EventsPage({ searchParams }: Props) {
           sender: event.sender.name,
           title: event.title ?? "Event",
           customer: event.customer,
-          states: Object.fromEntries(
-            event.deliveries.map((one) => [one.appId, one.state]),
+          // Without a plain name the title is the type already.
+          type: event.title === event.type ? null : event.type,
+          deliveries: Object.fromEntries(
+            event.deliveries.map((one) => [one.appId, one]),
           ),
         }))}
         total={count}
@@ -180,20 +187,18 @@ async function EventsPage({ searchParams }: Props) {
         }
       />
       {next > 0 && (
-        <Link
+        <WaitingLink
           href={eventsHref({ ...address, show: events.length + next })}
-          prefetch={false}
           scroll={false}
           className={buttonVariants({ variant: "outline" })}
         >
           {left > next
             ? `Show ${String(next)} more of the ${left.toLocaleString("en-IN")} left`
             : `Show the ${String(left)} left`}
-          <LinkSpinner />
-        </Link>
+        </WaitingLink>
       )}
       {left > 0 && next <= 0 && (
-        <Link
+        <WaitingLink
           href={eventsHref({
             state,
             app,
@@ -202,12 +207,10 @@ async function EventsPage({ searchParams }: Props) {
             search,
             olderThan: events.at(-1)?.id,
           })}
-          prefetch={false}
           className={buttonVariants({ variant: "outline" })}
         >
           Go on with the {left.toLocaleString("en-IN")} older
-          <LinkSpinner />
-        </Link>
+        </WaitingLink>
       )}
       {open && (
         <EventPanel
@@ -237,20 +240,16 @@ function Chip({
   children: ReactNode;
 }) {
   return (
-    <Link
+    <WaitingLink
       href={href}
-      prefetch={false}
       aria-current={isOn ? "true" : undefined}
       className={cn(
-        "flex max-w-full items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs whitespace-nowrap",
-        isOn
-          ? "border-foreground bg-foreground text-background"
-          : "hover:bg-muted",
+        buttonVariants({ size: "xs", variant: isOn ? "default" : "outline" }),
+        "max-w-full rounded-full px-2.5 font-normal",
       )}
     >
       <span className="truncate">{children}</span>
-      <LinkSpinner />
-    </Link>
+    </WaitingLink>
   );
 }
 

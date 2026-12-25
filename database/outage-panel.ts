@@ -1,4 +1,4 @@
-import { isSendingAgain } from "./event-panel.ts";
+import { isSendingAgain } from "./event.ts";
 import { withTitles } from "./events.ts";
 import type { DeliveryState, PrismaClient } from "./generated/client.ts";
 import { findCodeLine } from "./merge.ts";

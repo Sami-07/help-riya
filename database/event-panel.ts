@@ -1,13 +1,17 @@
 import { STATUS_CODES } from "node:http";
 import { customerOf, LARGEST_BODY_NAMED, titleOf } from "./event-title.ts";
 import { headersOf, textOf } from "./event-text.ts";
-import { findEvent } from "./event.ts";
+import { findEvent, isSendingAgain } from "./event.ts";
 import type { PrismaClient } from "./generated/client.ts";
+import { isAddedByOurHosts } from "./host-headers.ts";
 import { readJson } from "./json.ts";
+import { rules } from "./rules.ts";
+import { count } from "./words.ts";
 
 type Event = NonNullable<Awaited<ReturnType<typeof findEvent>>>;
 type Delivery = Event["deliveries"][number];
 type Try = Delivery["tries"][number];
+type Pause = { startedAt: Date; endedAt: Date | null };
 
 /** An event of the account as its panel shows it: every try of each delivery in words, the payload and the headers. */
 export async function findEventPanel(
@@ -19,6 +23,23 @@ export async function findEventPanel(
   const event = await findEvent(prisma, accountId, eventId);
   if (!event) return null;
   const { sender, type, body, receivedAt } = event;
+  const since = {
+    OR: [{ endedAt: null }, { endedAt: { gt: receivedAt } }],
+  };
+  const [pauses, ownerPauses] = await Promise.all([
+    prisma.routePause.findMany({
+      where: {
+        routeId: { in: event.deliveries.map(({ routeId }) => routeId) },
+        ...since,
+      },
+    }),
+    prisma.ownerPause.findMany({
+      where: {
+        appId: { in: event.deliveries.map(({ appId }) => appId) },
+        ...since,
+      },
+    }),
+  ]);
   const bodyText = textOf(event);
   const namedBy =
     type !== null && body.length <= LARGEST_BODY_NAMED ? bodyText : null;
@@ -41,48 +62,51 @@ export async function findEventPanel(
         isRouteOn: delivery.route.isOn,
         state: delivery.state,
         isSendingAgain: isSendingAgain(delivery),
-        history: historyOf(delivery, route, timeZone),
+        history: historyOf(
+          delivery,
+          {
+            route,
+            receivedAt,
+            pauses: pauses.filter(
+              ({ routeId }) => routeId === delivery.routeId,
+            ),
+            ownerPauses: ownerPauses.filter(
+              ({ appId }) => appId === delivery.appId,
+            ),
+          },
+          timeZone,
+        ),
       };
     }),
     /** Null when the body is not text. */
     payload: laidOut ?? bodyText,
     isTooLongLaidOut: isJson && laidOut === null,
-    headers: headersOf(event),
+    /** As the sender sent them, without what our hosts added. */
+    headers: headersOf(event).filter(({ name }) => !isAddedByOurHosts(name)),
   };
 }
 
-/** Whether it was held, the pause of its route is over, and its app has not answered it since. */
-export function isSendingAgain({
-  number,
-  state,
-  app,
-  route,
-  resentAt,
-  tries,
-}: Pick<Delivery, "number" | "state" | "resentAt"> & {
-  app: Pick<Delivery["app"], "pausedByOwnerAt">;
-  route: Pick<
-    Delivery["route"],
-    "isOn" | "state" | "heldUpTo" | "pauseEndedAt"
-  >;
-  tries: Pick<Try, "finishedAt">[];
-}) {
-  const { heldUpTo, pauseEndedAt } = route;
-  if (state !== "waiting" || !heldUpTo || !pauseEndedAt) return false;
-  if (!route.isOn || route.state === "paused" || app.pausedByOwnerAt)
-    return false;
-  return (
-    number <= heldUpTo &&
-    !resentAt.some((at) => at > pauseEndedAt) &&
-    !tries.some(({ finishedAt }) => finishedAt && finishedAt > pauseEndedAt)
-  );
-}
-
-const NO_REPLY = { ms: null, replyText: null, isResult: false };
+const told = (at: Date, words: string) => ({
+  at,
+  words,
+  ms: null,
+  replyText: null,
+  isResult: false,
+});
 
 function historyOf(
-  { state, tries, resentAt, finishedAt, earlierRuns }: Delivery,
-  route: string,
+  { app, state, tries, resentAt, finishedAt, earlierRuns }: Delivery,
+  {
+    route,
+    receivedAt,
+    pauses,
+    ownerPauses,
+  }: {
+    route: string;
+    receivedAt: Date;
+    pauses: Pause[];
+    ownerPauses: Pause[];
+  },
   timeZone: string,
 ) {
   const time = new Intl.DateTimeFormat("en-GB", {
@@ -91,42 +115,77 @@ function historyOf(
     timeZone,
   });
   const lastRun = { resend: resentAt.length, state, finishedAt };
-  return [null, ...resentAt].flatMap((at, resend) => [
-    ...(at
-      ? [
-          {
-            at,
-            words: `Re-sent by you at ${time.format(at)}`,
-            ...NO_REPLY,
-          },
-        ]
-      : []),
-    ...tries
-      .filter((one) => one.resend === resend)
-      .map((one, index) => ({
-        at: one.startedAt,
-        words: inWords(one, index),
-        /** How long the app took to reply. */
-        ms:
-          one.finishedAt && one.replyCode !== null
-            ? one.finishedAt.getTime() - one.startedAt.getTime()
-            : null,
-        replyText: one.replyText,
-        isResult: one.outcome === "success" || one.outcome === "failure",
-      })),
-    ...[...earlierRuns, lastRun].flatMap(
-      ({ resend: run, state, finishedAt }) =>
-        run === resend && state === "not_sent" && finishedAt
-          ? [
-              {
-                at: finishedAt,
-                words: `Not sent. You turned off ${route} at ${time.format(finishedAt)}.`,
-                ...NO_REPLY,
-              },
-            ]
-          : [],
-    ),
-  ]);
+  const isDuring = (at: Date, { startedAt, endedAt }: Pause) =>
+    startedAt <= at && (!endedAt || at < endedAt);
+  const arrival = ownerPauses.some((pause) => isDuring(receivedAt, pause))
+    ? [told(receivedAt, `Arrived while you had ${app.name} paused. Held.`)]
+    : pauses.some((pause) => isDuring(receivedAt, pause))
+      ? [told(receivedAt, `Arrived while ${route} was paused. Held.`)]
+      : [];
+  return [null, ...resentAt].flatMap((at, resend) => {
+    const triesOfRun = tries.filter((one) => one.resend === resend);
+    const run =
+      earlierRuns.find((one) => one.resend === resend) ??
+      (resend === lastRun.resend ? lastRun : undefined);
+    const ranFrom = at ?? receivedAt;
+    const held = pauses
+      .filter(
+        ({ startedAt }) =>
+          ranFrom < startedAt &&
+          (!run?.finishedAt || startedAt < run.finishedAt) &&
+          // One that was on its way when the pause began is held only when it fails.
+          !triesOfRun.some(
+            (one) =>
+              one.startedAt <= startedAt &&
+              (one.finishedAt
+                ? one.finishedAt > startedAt && one.outcome === "success"
+                : one.outcome === null),
+          ),
+      )
+      .map(({ startedAt }) =>
+        told(
+          startedAt,
+          `Held. We paused ${route} after ${String(rules.failuresInARowBeforePause)} failed tries in a row.`,
+        ),
+      );
+    const answered = triesOfRun.map((one, index) => ({
+      at: one.startedAt,
+      words: inWords(one, index),
+      /** How long the app took to reply. */
+      ms:
+        one.finishedAt && one.replyCode !== null
+          ? one.finishedAt.getTime() - one.startedAt.getTime()
+          : null,
+      /** Empty when the app replied with nothing, and null when it did not reply. */
+      replyText: one.replyText,
+      isResult: one.outcome === "success" || one.outcome === "failure",
+    }));
+    const failed = triesOfRun.filter(
+      ({ outcome }) => outcome === "failure",
+    ).length;
+    return [
+      ...(at ? [told(at, `Re-sent by you at ${time.format(at)}`)] : arrival),
+      ...[...held, ...answered].sort(
+        (one, other) => one.at.getTime() - other.at.getTime(),
+      ),
+      ...(run?.state === "stuck" && run.finishedAt
+        ? [
+            told(
+              run.finishedAt,
+              `Stuck. It failed ${count(failed, "time")}, so we stopped trying.`,
+            ),
+          ]
+        : []),
+      ...(run?.state === "not_sent" && run.finishedAt
+        ? [
+            told(
+              run.finishedAt,
+              `Not sent. You turned off ${route} at ${time.format(run.finishedAt)}.`,
+            ),
+          ]
+        : []),
+    ];
+  });
 }
 
 function inWords(

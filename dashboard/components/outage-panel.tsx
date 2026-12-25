@@ -13,7 +13,7 @@ import { SHOWN_AT_A_TIME } from "@/lib/events-address";
 import { homeHref } from "@/lib/home-address";
 import { when } from "@/lib/when";
 import { CodeNote } from "./code-note";
-import { LinkSpinner } from "./link-spinner";
+import { WaitingLink } from "./waiting-link";
 import { ResendSelected } from "./resend-selected";
 import { SidePanel } from "./side-panel";
 import { StateWord } from "./state-word";
@@ -154,10 +154,9 @@ export function OutagePanel({
             ))}
           </ul>
           {left > 0 && (
-            <Link
+            <WaitingLink
               href={homeHref({ outage: id, show: show + SHOWN_AT_A_TIME })}
               replace
-              prefetch={false}
               scroll={false}
               className={cn(
                 buttonVariants({ variant: "outline", size: "sm" }),
@@ -167,8 +166,7 @@ export function OutagePanel({
               {left > SHOWN_AT_A_TIME
                 ? `Show ${String(SHOWN_AT_A_TIME)} older of the ${left.toLocaleString("en-IN")} left`
                 : `Show the ${String(left)} older`}
-              <LinkSpinner />
-            </Link>
+            </WaitingLink>
           )}
         </section>
       </div>

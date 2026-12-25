@@ -1,13 +1,18 @@
 import type { SenderKind } from "database/client";
 import { findEventPanel } from "database/event-panel";
+import { pauseApp, resumeApp } from "database/controls";
 import {
   countEventsByState,
   findEvents,
   findNewerAndOlder,
 } from "database/events";
+import { openQueue } from "database/open-queue";
 import { rules } from "database/rules";
-import { expect, test } from "vitest";
-import { apps, prisma, runWorker, sendTo } from "./event-path.ts";
+import { afterAll, expect, test } from "vitest";
+import { apps, pool, prisma, runWorker, sendTo } from "./event-path.ts";
+
+const boss = openQueue(pool, "pgboss");
+afterAll(() => boss.stop());
 
 /** An account whose events go to "Orders app" and "Inventory app". */
 async function setUp(kind: SenderKind = "stripe") {
@@ -64,6 +69,29 @@ test("the list holds the account's events, newest first, and never another accou
       { state: "delivered", appId: riya.inventoryId },
     ],
   });
+});
+
+test("the list says which events are being sent again after a pause", async () => {
+  const { accountId, ordersId, post, finished } = await setUp();
+  const sendingAgain = async () =>
+    (await findEvents(prisma, accountId, {}, 50)).events.map(({ deliveries }) =>
+      deliveries.map(({ isSendingAgain }) => isSendingAgain),
+    );
+  await pauseApp(prisma, boss, accountId, ordersId);
+  await post("held");
+  expect(await sendingAgain()).toEqual([[false, false]]);
+  await resumeApp(prisma, boss, accountId, ordersId);
+  await post("new");
+  expect(await sendingAgain()).toEqual([
+    [false, false],
+    [true, false],
+  ]);
+  await runWorker();
+  await finished();
+  expect(await sendingAgain()).toEqual([
+    [false, false],
+    [false, false],
+  ]);
 });
 
 test("each filter narrows the list, and they combine", async () => {

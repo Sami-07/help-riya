@@ -5,6 +5,7 @@ import type {
   PrismaClient,
   SenderKind,
 } from "./generated/client.ts";
+import { isSendingAgain } from "./event.ts";
 import { decoded, textOf } from "./event-text.ts";
 import { customerOf, LARGEST_BODY_NAMED, titleOf } from "./event-title.ts";
 import { rules } from "./rules.ts";
@@ -63,7 +64,29 @@ export async function findEvents(
           sender: { select: { id: true, kind: true, name: true } },
           deliveries: {
             orderBy: { number: "asc" },
-            select: { id: true, state: true, appId: true },
+            select: {
+              id: true,
+              state: true,
+              appId: true,
+              number: true,
+              resentAt: true,
+              app: { select: { pausedByOwnerAt: true } },
+              route: {
+                select: {
+                  isOn: true,
+                  state: true,
+                  heldUpTo: true,
+                  pauseEndedAt: true,
+                },
+              },
+              // The last answer tells whether one came since the pause.
+              tries: {
+                where: { finishedAt: { not: null } },
+                orderBy: { finishedAt: "desc" },
+                take: 1,
+                select: { finishedAt: true },
+              },
+            },
           },
         },
       }),
@@ -73,7 +96,15 @@ export async function findEvents(
     count,
     left: (inList ?? count) - events.length,
     olderThan: start?.receivedAt ?? null,
-    events: await withTitles(prisma, events),
+    events: (await withTitles(prisma, events)).map((event) => ({
+      ...event,
+      deliveries: event.deliveries.map((delivery) => ({
+        id: delivery.id,
+        state: delivery.state,
+        appId: delivery.appId,
+        isSendingAgain: isSendingAgain(delivery),
+      })),
+    })),
   };
 }
 

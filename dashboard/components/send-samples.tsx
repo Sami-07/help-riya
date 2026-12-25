@@ -4,7 +4,6 @@ import type { SampleEvent, SenderKind } from "database/client";
 import { rules } from "database/rules";
 import type { findAppsReached, findTestBatch } from "database/test-batch";
 import { cn } from "cn";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 import { Button } from "@/components/ui/button";
@@ -29,7 +28,7 @@ import {
 import { count } from "@/lib/count";
 import { eventsHref } from "@/lib/events-address";
 import { when } from "@/lib/when";
-import { LinkSpinner } from "./link-spinner";
+import { WaitingLink } from "./waiting-link";
 import { WorkingButton } from "./working-button";
 
 type App = Awaited<ReturnType<typeof findAppsReached>>[number];
@@ -306,16 +305,14 @@ function Result({
         <span className="font-mono text-xs">{when(sentAt, timeZone)}</span>
       </p>
       {saved > 0 && (
-        <Link
+        <WaitingLink
           href={eventsHref({ batch: id, show: 100 })}
-          prefetch={false}
           className="inline-flex items-center gap-1.5 underline underline-offset-4"
         >
           {saved === 1
             ? "See this event"
             : `See these ${count(saved, "event")}`}
-          <LinkSpinner />
-        </Link>
+        </WaitingLink>
       )}
     </div>
   );
