@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { lockAccount } from "database/account";
 import type {
   createPrisma,
+  DeliveryState,
   MessageKind,
   Outage,
   Prisma,
@@ -194,6 +195,16 @@ async function findWorkingAgain(
     const over = await findOutage(prisma, app.accountId, outage.id);
     if (!over) continue;
     const { waited, delivered, stuck, waiting, events, lastReply } = over;
+    const wereStuck = events.flatMap(({ delivery }) =>
+      delivery.state === "stuck" ? [delivery.id] : [],
+    );
+    // Its owner can have re-sent some of them already.
+    const theirStates = await prisma.delivery.findMany({
+      where: { id: { in: wereStuck } },
+      select: { state: true },
+    });
+    const countNow = (state: DeliveryState) =>
+      theirStates.filter((one) => one.state === state).length;
     const recoveredAt = await findRecovery(prisma, outage);
     if (!recoveredAt) {
       endedByOwner.add(outage.id);
@@ -206,15 +217,13 @@ async function findWorkingAgain(
       id: outageMessageId("working_again", outage),
       kind: "working_again",
       outageId: outage.id,
-      stuckDeliveryIds: events
-        .filter(({ delivery }) => delivery.state === "stuck")
-        .map(({ delivery }) => delivery.id),
+      stuckDeliveryIds: wereStuck,
       words: workingAgainWords({
         ...factsOf(app, now),
         since,
         waited,
-        delivered,
-        stuck,
+        delivered: delivered + countNow("delivered"),
+        stuck: countNow("stuck"),
         notSent: waited - delivered - stuck - waiting,
       }),
     };
@@ -224,17 +233,23 @@ async function findWorkingAgain(
 /** When the last of the senders that recovered got an event through after its own last failure. */
 async function findRecovery(prisma: Database, { id, pausedAt }: Outage) {
   const [found] = await prisma.$queryRaw<{ at: Date | null }[]>`
-    with failed as (
-      select delivery."routeId", max(coalesce(one."finishedAt", one."startedAt")) as at
-      from "Delivery" delivery join "Try" one on one."deliveryId" = delivery.id
-      where delivery."outageId" = ${id}::uuid and one.outcome = 'failure' and (one."pausedRoute" or one.kind = 'check')
-      group by delivery."routeId"
+    with run as (
+      select id as "deliveryId", "routeId", coalesce(cardinality("resentAt"), 0) as resend, state, "finishedAt"
+      from "Delivery" where "outageId" = ${id}::uuid
+      union all
+      select earlier."deliveryId", delivery."routeId", earlier.resend, earlier.state, earlier."finishedAt"
+      from "EarlierRun" earlier join "Delivery" delivery on delivery.id = earlier."deliveryId"
+      where earlier."outageId" = ${id}::uuid
+    ), failed as (
+      select run."routeId", max(coalesce(one."finishedAt", one."startedAt")) as at
+      from run join "Try" one on one."deliveryId" = run."deliveryId" and one.resend = run.resend
+      where one.outcome = 'failure' and (one."pausedRoute" or one.kind = 'check')
+      group by run."routeId"
     ), recovered as (
-      select min(delivery."finishedAt") as at
-      from "Delivery" delivery left join failed on failed."routeId" = delivery."routeId"
-      where delivery."outageId" = ${id}::uuid and delivery.state = 'delivered'
-        and delivery."finishedAt" > coalesce(failed.at, ${pausedAt})
-      group by delivery."routeId"
+      select min(run."finishedAt") as at
+      from run left join failed on failed."routeId" = run."routeId"
+      where run.state = 'delivered' and run."finishedAt" > coalesce(failed.at, ${pausedAt})
+      group by run."routeId"
     )
     select max(at) as at from recovered`;
   return found?.at ?? null;

@@ -12,6 +12,7 @@ import {
 } from "database/controls";
 import { findFailingMessage, findMessages } from "database/message";
 import { openQueue } from "database/open-queue";
+import { resendDeliveries } from "database/resend";
 import type { rules } from "database/rules";
 import {
   afterAll,
@@ -92,6 +93,20 @@ async function openAccount(url: string, minutesBeforeFailingMessage = 1) {
     page,
     change,
     outage,
+    /** Re-sends the event with this body, and waits until it is delivered. */
+    resend: async (body: string) => {
+      const event = { accountId, body: Buffer.from(body) };
+      const { id } = await prisma.delivery.findFirstOrThrow({
+        where: { appId, event },
+      });
+      await resendDeliveries(prisma, queue, accountId, [id]);
+      await until(async () => {
+        const again = await prisma.delivery.count({
+          where: { id, state: "delivered", resentAt: { isEmpty: false } },
+        });
+        return again === 1;
+      });
+    },
     pause: () => pauseApp(...press),
     resume: () => resumeApp(...press),
     tryNow: () => tryAppNow(...press),
@@ -681,6 +696,33 @@ The stuck event failed 5 times and we stopped trying. Re-send it in Catchup when
 Open Orders app in Catchup`,
       );
     }, 30_000);
+
+    test("a stuck event that its owner has re-sent already is not called stuck when the app works again", async () => {
+      const app = apps.add();
+      app.switch = "failing";
+      const owner = await openAccount(app.url);
+      await runWorker({
+        secondsBetweenTries: [1, 0, 0, 0],
+        secondsBetweenChecks: 600,
+        failuresInARowBeforePause: 6,
+      });
+      for (const body of ["1", "bad", "3"]) await owner.post(body);
+      const first = (await owner.failing(3)) + MINUTE;
+      expect(await owner.lookAt(first)).toEqual([
+        "Orders app is failing. 3 events are waiting",
+      ]);
+      app.answer = ({ body }) => ({
+        status: body.toString() === "bad" ? 500 : 200,
+      });
+      await owner.tryNow();
+      await owner.isOver();
+      expect((await owner.outage()).stuck).toBe(1);
+      app.answer = () => ({ status: 200 });
+      await owner.resend("bad");
+      expect(await owner.lookAt(first + MINUTE)).toEqual([
+        "Orders app is working again. All 3 events delivered",
+      ]);
+    }, 30_000);
   });
 
   describe("when nothing changes until the owner presses a button", () => {
@@ -1028,6 +1070,31 @@ Open Orders app in Catchup`,
       expect((await owner.lastMessage()).body).toContain(
         `Orders app is working again since ${inIndia(endedAt, first + 10 * MINUTE)}. 1 delivered, 1 was not sent.`,
       );
+    });
+
+    test("an app is still said to work again when the event that showed it was re-sent", async () => {
+      const app = apps.add();
+      const failing = new Set(["from Stripe", "from Shopify"]);
+      app.answer = ({ body }) => ({
+        status: failing.has(body.toString()) ? 500 : 200,
+      });
+      const owner = await openAccount(app.url);
+      const postFromShopify = await owner.addPoster("shopify");
+      await owner.post("from Stripe");
+      await postFromShopify("from Shopify");
+      const first = (await owner.failing(2, 2)) + MINUTE;
+      expect(await owner.lookAt(first)).toEqual([
+        "Orders app is failing. 2 events are waiting",
+      ]);
+      failing.delete("from Stripe");
+      await owner.tryNow();
+      await owner.failing(1);
+      await owner.resend("from Stripe");
+      await owner.untick("Shopify");
+      await owner.isOver();
+      expect(await owner.lookAt(first + MINUTE)).toEqual([
+        "Orders app is working again. 1 delivered, 1 was not sent",
+      ]);
     });
 
     test("an app that its owner paused gets a reminder after an hour and then once a day, until Resume", async () => {

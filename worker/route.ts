@@ -189,12 +189,13 @@ async function startsWaitAgain(
   outage: Outage,
 ) {
   if (!outage.waitsFrom) return true;
+  const isTaken = {
+    outageId: outage.id,
+    state: "delivered",
+    finishedAt: { gt: outage.failingSince },
+  } as const;
   const taken = await tx.delivery.findFirst({
-    where: {
-      outageId: outage.id,
-      state: "delivered",
-      finishedAt: { gt: outage.failingSince },
-    },
+    where: { OR: [isTaken, { earlierRuns: { some: isTaken } }] },
     select: { id: true },
   });
   const pausedToo = await tx.route.count({
