@@ -108,6 +108,7 @@ function partsOf(pauses: Stretch[], ownerPauses: Stretch[], from: Date) {
 }
 
 function countDeliveries(prisma: PrismaClient, accountId: string, from: Date) {
+  // With "offset 0" Postgres looks up each event's deliveries in their index. It would read all deliveries ever made.
   return prisma.$queryRaw<
     {
       routeId: string;
@@ -121,8 +122,11 @@ function countDeliveries(prisma: PrismaClient, accountId: string, from: Date) {
       count(*) filter (where delivery.state = 'delivered')::int as delivered,
       count(*) filter (where delivery.state = 'waiting')::int as waiting,
       count(*) filter (where delivery.state = 'stuck')::int as stuck
-    from "Event" event join "Delivery" delivery on delivery."eventId" = event.id
-    where event."accountId" = ${accountId}::uuid and event."receivedAt" >= ${from} and delivery.state <> 'not_sent'
+    from "Event" event
+    cross join lateral (
+      select "routeId", state from "Delivery" where "eventId" = event.id and state <> 'not_sent' offset 0
+    ) delivery
+    where event."accountId" = ${accountId}::uuid and event."receivedAt" >= ${from}
     group by delivery."routeId"`;
 }
 
