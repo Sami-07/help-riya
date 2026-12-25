@@ -89,8 +89,10 @@ export async function findNewerAndOlder(
   if (!event) return { place: null, newer: null, older: null };
   const { receivedAt } = event;
   const where = matching(accountId, filters);
+  // The time on its own makes Postgres start at this event. With the "or" alone it reads from the end of the list.
   const isNewer = {
     ...where,
+    receivedAt: { gte: receivedAt },
     OR: [
       { receivedAt: { gt: receivedAt } },
       { receivedAt, id: { gt: eventId } },
@@ -107,6 +109,7 @@ export async function findNewerAndOlder(
     prisma.event.findFirst({
       where: {
         ...where,
+        receivedAt: { lte: receivedAt },
         OR: [
           { receivedAt: { lt: receivedAt } },
           { receivedAt, id: { lt: eventId } },
