@@ -17,6 +17,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { cutBar } from "@/lib/bar";
 import { eventsHref } from "@/lib/events-address";
 import { homeHref } from "@/lib/home-address";
 import { StatusDot, type Status } from "./status-word";
@@ -248,16 +249,19 @@ function SenderRow({ app, row, day }: { app: App; row: Row; day: Day }) {
         </Link>
         <Arrow className="@min-[52rem]:hidden" />
       </div>
-      <div className="pointer-events-none relative h-5 overflow-hidden rounded-sm bg-track">
-        {parts.map((part, index) => (
-          <Mark
-            key={`${part.kind} ${String(part.startedAt.getTime())}`}
-            part={part}
-            next={parts[index + 1]}
-            day={day}
-            rowHref={href}
-          />
-        ))}
+      {/* Each piece is as wide as its time. The least widths keep a short mark visible and apart from the next one. */}
+      <div className="pointer-events-none relative flex h-5 overflow-hidden rounded-sm bg-track">
+        {cutBar(parts, day).map(({ ms, part }, index) =>
+          part ? (
+            <Mark key={index} part={part} ms={ms} day={day} rowHref={href} />
+          ) : (
+            <div
+              key={index}
+              className="min-w-0.5 basis-0 first:min-w-0 last:min-w-0"
+              style={{ flexGrow: ms }}
+            />
+          ),
+        )}
       </div>
       <Cell>{count(arrived)}</Cell>
       <Cell>{count(delivered)}</Cell>
@@ -277,7 +281,7 @@ function SenderRow({ app, row, day }: { app: App; row: Row; day: Day }) {
         <span className="flex min-w-0">{reply}</span>
         <Arrow />
       </div>
-      <div className="text-xs text-muted-foreground @min-[52rem]:hidden">
+      <div className="min-w-0 text-xs text-muted-foreground @min-[52rem]:hidden">
         <p>
           {count(arrived)} arrived, {count(delivered)} delivered,{" "}
           <span className={cn(waiting > 0 && "font-medium text-warn")}>
@@ -318,22 +322,19 @@ const timesOf = ({ startedAt, endedAt }: Part, { timeZone }: Day) =>
     ? fromTo(startedAt, endedAt, timeZone)
     : `${clock(startedAt, timeZone)} to now`;
 
-/** A stretch of the bar that was not delivering. A short one is drawn 3 px wide, but never up to the next one. */
+/** A stretch of the bar that was not delivering. */
 function Mark({
   part,
-  next,
+  ms,
   day,
   rowHref,
 }: {
   part: Part;
-  next: Part | undefined;
+  ms: number;
   day: Day;
   rowHref: string;
 }) {
   const { startedAt, endedAt } = part;
-  const from = placeOf(startedAt, day);
-  const width = placeOf(endedAt ?? day.to, day) - from;
-  const untilNext = next ? placeOf(next.startedAt, day) - from : 100;
   const isFailure = part.kind === "failing";
   const title = isFailure ? "Every delivery failed" : "Paused by you";
   const times = timesOf(part, day);
@@ -349,13 +350,10 @@ function Mark({
             scroll={!isFailure}
             aria-label={`${title}, ${times}, ${lasted}`}
             className={cn(
-              "pointer-events-auto absolute inset-y-0 before:absolute before:-inset-x-0.5 before:inset-y-0",
+              "pointer-events-auto relative min-w-[3px] basis-0 before:absolute before:-inset-x-0.5 before:inset-y-0",
               isFailure ? "bg-warn hover:brightness-110" : HATCHED,
             )}
-            style={{
-              left: `min(${String(from)}%, 100% - 3px)`,
-              width: `max(1px, min(max(${String(width)}%, 3px), ${String(untilNext)}% - 2px))`,
-            }}
+            style={{ flexGrow: ms }}
           />
         }
       />
