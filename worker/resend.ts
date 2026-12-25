@@ -1,4 +1,5 @@
 import type { Prisma } from "database/client";
+import { STUCK_LINK } from "database/message";
 import { renderEmail } from "./email.ts";
 
 const SENDER = "Catchup <notify@alerts.trycatchup.cloud>";
@@ -68,12 +69,22 @@ export async function askResend(message: Message) {
 async function emailOf(message: Message) {
   const { id, kind, appId, subject, body, account } = message;
   const link = new URL(`/apps/${appId}`, DASHBOARD_URL).href;
+  const stuckLink = new URL(`/events?state=stuck&app=${appId}`, DASHBOARD_URL)
+    .href;
+  const text = body
+    .split("\n\n")
+    .map((paragraph) =>
+      STUCK_LINK.test(paragraph)
+        ? paragraph.replace(/\.$/, `: ${stuckLink}`)
+        : paragraph,
+    )
+    .join("\n\n");
   return {
     from: SENDER,
     to: [account.email],
     subject,
-    text: `${body}: ${link}`,
-    html: await renderEmail({ kind, subject, body, link }),
+    text: `${text}: ${link}`,
+    html: await renderEmail({ kind, subject, body, link, stuckLink }),
     // Gmail puts emails with the same subject into one conversation without it, and hides there what repeats.
     headers: { "X-Entity-Ref-ID": id },
   };

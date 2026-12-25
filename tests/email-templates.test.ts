@@ -8,10 +8,12 @@ import {
   stuckEventsWords,
   workingAgainWords,
 } from "worker/words";
+import { eventsHref } from "../dashboard/lib/events-address.ts";
 import { PLAYED_API_KEY, playResend } from "./play-resend.ts";
 
 const APP_ID = "01a2ac0e-1f63-7358-9d27-538839680353";
 const LINK = `https://catchup.test/apps/${APP_ID}`;
+const STUCK_LINK = `https://catchup.test${eventsHref({ state: "stuck", app: APP_ID })}`;
 
 let resend: Awaited<ReturnType<typeof playResend>>;
 let askResend: typeof import("worker/resend").askResend;
@@ -100,6 +102,11 @@ const rowsOf = (html: string) =>
   [...html.matchAll(/<tr[^>]*><td[^>]*>(\d+)<\/td><td[^>]*>(.*?)<\/td><\/tr>/g)]
     .map(([, count, from]) => `${String(count)} ${String(from)}`)
     .map((row) => visible(row));
+
+const linksOf = (html: string) =>
+  [...html.matchAll(/<a [^>]*href="([^"]*)".*?<\/a>/gs)].map(
+    ([link, href = ""]) => [visible(link), visible(href)],
+  );
 
 const at = (time: string) => new Date(`2026-12-25T${time}:00+05:30`);
 const facts = {
@@ -234,11 +241,11 @@ Open Orders app in Catchup`,
     heading: "1 event to Orders app is stuck",
     labels: ["Last reply from the app:"],
     rows: [],
-    text: `1 event to Orders app failed 5 times and we stopped trying. More events may get stuck after this one. We will not message you about them again for 24 hours. See the current list here.
+    text: `1 event to Orders app failed 5 times and we stopped trying. More events may get stuck after this one. We will not message you about them again for 24 hours. See the current list here: ${STUCK_LINK}
 
 Last reply from the app: 422 Unprocessable Entity, No such order.
 
-The event is saved. Re-send it in Catchup when the app is ready.
+The event is saved. Re-send it in Catchup when the app is ready: ${STUCK_LINK}
 
 Open Orders app in Catchup`,
   },
@@ -268,15 +275,20 @@ Open Orders app in Catchup`,
     expect(email.text).toBe(`${text}: ${LINK}`);
     expect(withoutStops(visible(email.html))).toBe(
       withoutStops(
-        `Catchup ● ${label} ${heading} ${text} You get this email because this app is in your Catchup account.`,
+        `Catchup ● ${label} ${heading} ${text.replaceAll(`: ${STUCK_LINK}`, ".")} You get this email because this app is in your Catchup account.`,
       ),
     );
     expect(labelsOf(email.html)).toEqual(labels);
     expect(rowsOf(email.html)).toEqual(rows);
-    // The one link is the button.
-    const links = [...email.html.matchAll(/<a [^>]*href="([^"]*)".*?<\/a>/gs)];
-    expect(links.map(([, href]) => href)).toEqual([LINK]);
-    expect(visible(links[0]?.[0] ?? "")).toBe("Open Orders app in Catchup");
+    expect(linksOf(email.html)).toEqual([
+      ...(kind === "stuck_events"
+        ? [
+            ["See the current list here", STUCK_LINK],
+            ["Re-send it in Catchup", STUCK_LINK],
+          ]
+        : []),
+      ["Open Orders app in Catchup", LINK],
+    ]);
   },
 );
 
@@ -336,10 +348,17 @@ test("a paragraph that only some messages have is in the HTML too", async () => 
   });
   const last =
     "This is the last email today. Further messages are in the product.";
-  const { html } = await send("working_again", {
+  const { html, text } = await send("working_again", {
     subject,
     paragraphs: [...paragraphs, last],
   });
+  expect(linksOf(html)).toEqual([
+    ["Re-send them in Catchup", STUCK_LINK],
+    ["Open Orders app in Catchup", LINK],
+  ]);
+  expect(text).toContain(
+    `Re-send them in Catchup when the app is ready: ${STUCK_LINK}\n`,
+  );
   for (const text of [
     "Orders app is working again. 28 delivered, 2 are stuck, 1 was not sent",
     "Orders app is working again since 12:45. 28 delivered, 2 are stuck, 1 was not sent.",

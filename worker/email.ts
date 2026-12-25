@@ -1,4 +1,5 @@
 import type { MessageKind } from "database/client";
+import { STUCK_LINK } from "database/message";
 import { createElement as h, Fragment, type CSSProperties } from "react";
 import {
   Body,
@@ -8,6 +9,7 @@ import {
   Head,
   Heading,
   Html,
+  Link,
   Preview,
   render,
   Section,
@@ -20,6 +22,8 @@ type Email = {
   /** Its last paragraph is the text of the button. */
   body: string;
   link: string;
+  /** Where the app's stuck events are. */
+  stuckLink: string;
 };
 
 // The dashboard's colours, in hex because email clients do not read oklch. It has no light look, so the light ones are
@@ -110,7 +114,7 @@ const SMALL: CSSProperties = {
 };
 
 /** The HTML of a message, with the same words as its text. */
-export function renderEmail({ kind, subject, body, link }: Email) {
+export function renderEmail({ kind, subject, body, link, stuckLink }: Email) {
   const [, label, heading] = /^\[(.+?)\] (.*)$/.exec(subject) ?? [];
   const paragraphs = body.split("\n\n");
   const buttonText = paragraphs.pop();
@@ -208,7 +212,9 @@ export function renderEmail({ kind, subject, body, link }: Email) {
                 },
                 heading,
               ),
-              ...paragraphs.flatMap((text) => text.split("\n")).map(line),
+              ...paragraphs
+                .flatMap((text) => text.split("\n"))
+                .map((text) => line(text, stuckLink)),
               h(
                 Button,
                 {
@@ -292,7 +298,7 @@ function countsTable(counts: string[]) {
   );
 }
 
-function line(text: string) {
+function line(text: string, stuckLink: string) {
   const [, replyIs, reply] =
     /^(Last reply from the app:) (.*)$/.exec(text) ?? [];
   if (reply)
@@ -339,5 +345,25 @@ function line(text: string) {
           ),
       countsTable(counts.split(/, (?=\d+ from )/)),
     );
-  return h(Text, { className: "text", style: TEXT }, text);
+  return h(
+    Text,
+    { className: "text", style: TEXT },
+    ...text.split(STUCK_LINK).map((part, index) =>
+      index % 2 === 0
+        ? part
+        : h(
+            Link,
+            {
+              href: stuckLink,
+              className: "text",
+              style: {
+                color: LIGHT.text,
+                fontFamily: SANS,
+                textDecoration: "underline",
+              },
+            },
+            part,
+          ),
+    ),
+  );
 }
