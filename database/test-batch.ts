@@ -19,7 +19,7 @@ const RESULT = {
   tookMs: true,
 } satisfies Prisma.TestBatchSelect;
 
-/** The account's last send, or the one with this ID. One without its counts has how far it got. */
+/** The account's last send, or the one with this ID, and how many of its events are saved. */
 export async function findTestBatch(
   prisma: PrismaClient,
   accountId: string,
@@ -31,13 +31,14 @@ export async function findTestBatch(
     select: RESULT,
   });
   if (!batch) return null;
-  if (batch.tookMs !== null) return { ...batch, unfinished: null };
+  // An event can be saved and still count as refused: when its answer came too late, or not at all.
   const saved = await prisma.event.count({ where: { testBatchId: batch.id } });
+  if (batch.tookMs !== null) return { ...batch, saved, unfinished: null };
   const sentFor = Date.now() - batch.sentAt.getTime();
   return {
     ...batch,
+    saved,
     unfinished: {
-      saved,
       isStopped: sentFor > rules.testSendStoppedAfterSeconds * 1_000,
     },
   };

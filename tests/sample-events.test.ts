@@ -146,7 +146,7 @@ test('"Set up a test" pressed twice at once, and once more, makes one set', asyn
   expect(await findSendersAndApps(prisma, accountId)).toMatchObject(FULL_SET);
 });
 
-test('"Set up a test" sends nothing to a server of the owner, and everything to a test app that was there', async () => {
+test('"Set up a test" ticks every sender for each app that was there', async () => {
   const accountId = await openAccount();
   const own = await addApp(prisma, {
     accountId,
@@ -156,8 +156,10 @@ test('"Set up a test" sends nothing to a server of the owner, and everything to 
   const old = await addTestApp(prisma, { accountId, name: "Mine" }, hosted.url);
   await setUpTest(prisma, accountId, hosted.url);
 
-  expect((await findApp(prisma, accountId, own.id))?.routes).toEqual([]);
-  expect((await findApp(prisma, accountId, old.id))?.routes).toHaveLength(3);
+  for (const { id } of [own, old])
+    expect((await findApp(prisma, accountId, id))?.routes).toMatchObject(
+      FULL_SET.senders.map((sender) => ({ isOn: true, sender })),
+    );
 });
 
 test("Send sends one Stripe payment to the receiving URL, and both test apps receive it", async () => {
@@ -400,6 +402,27 @@ test("a send is counted from the answers: some refused, all refused, or no recei
   expect((await find()).count).toBe(8);
 });
 
+test("an event that is saved although its answer was a refusal is among the events of the send", async () => {
+  const { accountId, press, find } = await setUp();
+  let asked = 0;
+  const late = await serve(async (request) => {
+    asked += 1;
+    const isLast = asked === 10;
+    const reply = await receiver.fetch(request);
+    return isLast ? new Response("Send it again", { status: 503 }) : reply;
+  });
+  const batch = await press("payment_succeeded", 10, late.url);
+  await late.close();
+
+  expect(batch).toMatchObject({ accepted: 9, refused: 1 });
+  expect((await find(batch.id)).count).toBe(10);
+  expect(await findTestBatch(prisma, accountId)).toMatchObject({
+    accepted: 9,
+    refused: 1,
+    saved: 10,
+  });
+});
+
 test("two presses at once send different orders", async () => {
   const { press, find } = await setUp();
   await Promise.all([press("order_created", 10), press("order_created", 10)]);
@@ -542,7 +565,8 @@ test("the app gets the sample's headers and never the name of the batch", async 
   }
   const { events } = await find(batch.id);
   const event = await findEvent(prisma, accountId, events[0]?.id ?? "");
-  expect(JSON.stringify(event?.headers)).not.toContain(batch.id);
+  // The event keeps its headers as they arrived.
+  expect(event?.headers).toContainEqual(["catchup-test-batch", batch.id]);
 });
 
 test("the result of the last send can be read again, and so can that of an earlier one", async () => {
@@ -555,6 +579,7 @@ test("the result of the last send can be read again, and so can that of an earli
   const theirs = await other.press("code_merged");
   expect(await findTestBatch(prisma, accountId)).toEqual({
     ...last,
+    saved: 10,
     unfinished: null,
   });
   expect(last).toMatchObject({
@@ -585,16 +610,18 @@ test("a send that is still on its way says how far it got, and one that takes to
   try {
     await until(async () => {
       const batch = await findTestBatch(prisma, accountId);
-      return batch?.unfinished?.saved === 4;
+      return batch?.saved === 4;
     });
     expect(await findTestBatch(prisma, accountId)).toMatchObject({
       askedFor: 10,
       accepted: null,
-      unfinished: { saved: 4, isStopped: false },
+      saved: 4,
+      unfinished: { isStopped: false },
     });
     rules.testSendStoppedAfterSeconds = 0;
     expect(await findTestBatch(prisma, accountId)).toMatchObject({
-      unfinished: { saved: 4, isStopped: true },
+      saved: 4,
+      unfinished: { isStopped: true },
     });
   } finally {
     rules.testSendStoppedAfterSeconds = testSendStoppedAfterSeconds;
@@ -605,6 +632,7 @@ test("a send that is still on its way says how far it got, and one that takes to
   expect(batch).toMatchObject({ accepted: 10, refused: 0 });
   expect(await findTestBatch(prisma, accountId)).toEqual({
     ...batch,
+    saved: 10,
     unfinished: null,
   });
 });

@@ -32,15 +32,15 @@ export default keepLastGood(async function EventsPage({
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const address = readEventsAddress(await searchParams);
-  const { state, app, sender, batch, event: openId, show } = address;
+  const { state, app, sender, batch, olderThan, event: openId, show } = address;
   const filters = filtersOf(address);
   const { id: accountId, timeZone: savedTimeZone } = await getAccount();
   // The browser's is saved the moment a new account first opens the dashboard.
   const timeZone = savedTimeZone ?? "UTC";
-  const [{ senders, apps }, { count, events }, perState, sent, open, beside] =
+  const [{ senders, apps }, list, perState, sent, open, beside] =
     await Promise.all([
       getSendersAndApps(),
-      findEvents(prisma, accountId, filters, show),
+      findEvents(prisma, accountId, filters, show, olderThan),
       countEventsByState(prisma, accountId, filters),
       batch ? findTestBatch(prisma, accountId, batch) : null,
       openId ? findEventPanel(prisma, accountId, openId, timeZone) : null,
@@ -48,7 +48,7 @@ export default keepLastGood(async function EventsPage({
     ]);
   const hrefTo = (event: string | null | undefined) =>
     event ? eventsHref({ ...address, event }) : null;
-  const left = count - events.length;
+  const { count, left, events } = list;
   const next = Math.min(
     SHOWN_AT_A_TIME,
     left,
@@ -108,10 +108,15 @@ export default keepLastGood(async function EventsPage({
             Sent from Test{sent && `, ${when(sent.sentAt, timeZone)}`} ×
           </Chip>
         )}
+        {list.olderThan && (
+          <Chip href={eventsHref({ state, app, sender, batch })} isOn>
+            Older than {when(list.olderThan, timeZone)} ×
+          </Chip>
+        )}
       </nav>
       <EventList
-        // Other filters start with nothing ticked.
-        key={eventsHref({ state, app, sender, batch })}
+        // Other filters, and the next part of the list, start with nothing ticked.
+        key={eventsHref({ state, app, sender, batch, olderThan })}
         rows={events.map((event) => ({
           id: event.id,
           href: eventsHref({ ...address, event: event.id }),
@@ -128,7 +133,7 @@ export default keepLastGood(async function EventsPage({
         filters={filters}
         openId={openId}
         emptyText={
-          state || app || sender || batch
+          state || app || sender || batch || olderThan
             ? "No event matches these filters."
             : "No events yet. Each one shows here as soon as a sender sends it."
         }
@@ -147,10 +152,20 @@ export default keepLastGood(async function EventsPage({
         </Link>
       )}
       {left > 0 && next <= 0 && (
-        <p className="text-sm text-muted-foreground">
-          {left.toLocaleString("en-IN")} older not shown here. Choose a filter
-          above to find them.
-        </p>
+        <Link
+          href={eventsHref({
+            state,
+            app,
+            sender,
+            batch,
+            olderThan: events.at(-1)?.id,
+          })}
+          prefetch={false}
+          className={buttonVariants({ variant: "outline" })}
+        >
+          Go on with the {left.toLocaleString("en-IN")} older
+          <LinkSpinner />
+        </Link>
       )}
       {open && (
         <EventPanel

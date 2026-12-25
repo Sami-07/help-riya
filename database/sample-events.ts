@@ -231,11 +231,13 @@ export const sampleEvents = {
       });
     },
   },
+  // https://shopify.dev/docs/api/webhooks/2026-10 (orders/create)
   order_created: {
     kind: "shopify",
     name: "Order created",
     write: (turn) => shopifyOrder("orders/create", turn, shopifyTime()),
   },
+  // https://shopify.dev/docs/api/webhooks/2026-10 (orders/updated)
   order_updated: {
     kind: "shopify",
     name: "Order updated",
@@ -244,6 +246,7 @@ export const sampleEvents = {
         note: "Please leave it with the neighbour",
       }),
   },
+  // https://shopify.dev/docs/api/webhooks/2026-10 (orders/cancelled)
   order_cancelled: {
     kind: "shopify",
     name: "Order cancelled",
@@ -254,11 +257,13 @@ export const sampleEvents = {
         financial_status: "voided",
       }),
   },
+  // https://docs.github.com/en/webhooks/webhook-events-and-payloads#push
   code_merged: {
     kind: "github",
     name: "Code merged into main",
     write: (turn) => githubPush(turn, () => MAIN),
   },
+  // https://docs.github.com/en/webhooks/webhook-events-and-payloads#push
   code_pushed: {
     kind: "github",
     name: "Code pushed to another branch",
