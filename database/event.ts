@@ -9,10 +9,12 @@ export function findEvent(
   return prisma.event.findUnique({
     where: { id: eventId, accountId },
     include: {
+      sender: { select: { id: true, kind: true, name: true } },
       deliveries: {
         orderBy: { number: "asc" },
         include: {
-          app: { select: { name: true } },
+          app: { select: { id: true, name: true } },
+          route: { select: { isOn: true, state: true } },
           tries: { orderBy: { startedAt: "asc" } },
         },
       },

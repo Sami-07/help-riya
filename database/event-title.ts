@@ -1,5 +1,5 @@
 import type { SenderKind } from "./generated/client.ts";
-import { at } from "./json.ts";
+import { at, readJson } from "./json.ts";
 
 /** What an event says in plain words, where that is cheap to read. Otherwise its type. */
 export function titleOf(
@@ -8,7 +8,7 @@ export function titleOf(
   bodyText: string | null,
 ) {
   if (type === null || bodyText === null) return type;
-  const body = parse(bodyText);
+  const body = readJson(bodyText);
   switch (`${sender.kind} ${type}`) {
     case "stripe payment_intent.succeeded":
       return `Payment${of(money(body, "amount_received"))} succeeded`;
@@ -62,12 +62,4 @@ function push(body: unknown) {
   const message = at(body, "head_commit.message");
   const [firstLine] = typeof message === "string" ? message.split("\n") : [];
   return `Code ${branch === at(body, "repository.default_branch") ? "merged into" : "pushed to"} ${branch}${firstLine ? `: '${firstLine}'` : ""}`;
-}
-
-function parse(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return undefined;
-  }
 }

@@ -1,0 +1,267 @@
+import type { SenderKind } from "database/client";
+import { findEventPanel } from "database/event-panel";
+import { openQueue } from "database/open-queue";
+import { resendDeliveries } from "database/resend";
+import { afterAll, expect, test } from "vitest";
+import { apps, pool, prisma, runWorker, sendTo, until } from "./event-path.ts";
+
+const boss = openQueue(pool, "pgboss");
+afterAll(() => boss.stop());
+
+/** An account whose sender "Stripe" goes to "Orders app". */
+async function setUp(kind: SenderKind = "stripe") {
+  const app = apps.add();
+  const account = await sendTo([app.url], kind);
+  const { accountId } = account;
+  await prisma.sender.updateMany({
+    where: { accountId },
+    data: { name: "Stripe" },
+  });
+  await prisma.app.updateMany({
+    where: { accountId },
+    data: { name: "Orders app" },
+  });
+  const panels = async () =>
+    Promise.all(
+      (await account.events()).map(async ({ id }) => {
+        const panel = await findEventPanel(
+          prisma,
+          accountId,
+          id,
+          "Asia/Kolkata",
+        );
+        const [delivery] = panel?.deliveries ?? [];
+        if (!panel || !delivery) throw new Error("There is no panel");
+        return { panel, delivery };
+      }),
+    );
+  /** The panel of the only event. */
+  const onlyPanel = async () => {
+    const [first] = await panels();
+    if (!first) throw new Error("There is no event");
+    return first;
+  };
+  /** The lines of the only delivery of the only event, without the milliseconds, which are never the same. */
+  const lines = async () =>
+    (await onlyPanel()).delivery.history.map(({ words }) =>
+      words.replace(/ in \d+ ms$/, " in N ms"),
+    );
+  return { ...account, app, panels, onlyPanel, lines };
+}
+
+const timeInIndia = (at: Date | null | undefined) =>
+  new Date((at?.getTime() ?? 0) + 5.5 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(11, 16);
+
+test("the panel tells every try and re-send of an event in words", async () => {
+  const { accountId, app, post, finished, onlyPanel, onlyDelivery, lines } =
+    await setUp();
+  const answers = [
+    { status: 500, afterMs: 300, body: "TypeError in refunds.js" },
+    { status: 200, afterMs: 5_000 },
+    { status: 599 },
+    { status: 200, body: "OK" },
+    { status: 202, body: "Got it again" },
+  ];
+  app.answer = () => answers[app.requests.length - 1];
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    failuresInARowBeforePause: 100,
+    replyWaitSeconds: 1,
+  });
+  await post();
+  await finished();
+  expect(await lines()).toEqual([
+    "First try: failed, 500 Internal Server Error in N ms",
+    "Second try: failed, no answer within 1 seconds",
+    "Third try: failed, 599 in N ms",
+    "Fourth try: 200 OK in N ms",
+  ]);
+  const [first, second] = (await onlyPanel()).delivery.history;
+  expect(first?.replyText).toBe("TypeError in refunds.js");
+  expect(second?.replyText).toBeNull();
+  const ms = Number(/ in (\d+) ms$/.exec(first?.words ?? "")?.[1]);
+  expect(ms).toBeGreaterThanOrEqual(290);
+  expect(ms).toBeLessThan(1_000);
+
+  const { id } = (await onlyDelivery()).delivery;
+  await resendDeliveries(prisma, boss, accountId, [id]);
+  await finished();
+  const { delivery } = await onlyDelivery();
+  expect((await lines()).slice(4)).toEqual([
+    `Re-sent by you at ${timeInIndia(delivery.resentAt[0])}`,
+    "First try: 202 Accepted in N ms",
+  ]);
+  expect((await onlyPanel()).delivery).toMatchObject({
+    app: { name: "Orders app" },
+    route: "Stripe → Orders app",
+    isRouteOn: true,
+    state: "delivered",
+    isSendingAgain: false,
+  });
+});
+
+test("a check shows as a try of the event that was used", async () => {
+  const { app, post, finished, lines, routeTo } = await setUp();
+  app.switch = "failing";
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    secondsBetweenChecks: 1,
+  });
+  await post();
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  await until(() => app.requests.length === 5);
+  app.switch = "working";
+  await finished();
+  const failed = "failed, 500 Internal Server Error in N ms";
+  expect(await lines()).toEqual([
+    `First try: ${failed}`,
+    `Second try: ${failed}`,
+    `Third try: ${failed}`,
+    `Fourth try: ${failed}`,
+    `Fifth try: ${failed}`,
+    "6th try: 200 OK in N ms",
+  ]);
+});
+
+test("a try that is open and a try lost to a restart are told as they are", async () => {
+  const { app, post, finished, lines } = await setUp();
+  app.answer = () => ({ status: 200, afterMs: 60_000 });
+  const running = await runWorker();
+  await post();
+  expect(await lines()).toEqual([]);
+  await until(() => app.requests.length === 1);
+  expect(await lines()).toEqual(["First try: waiting for an answer"]);
+  await running.kill();
+  app.answer = undefined;
+  await runWorker();
+  await finished(35_000);
+  expect(await lines()).toEqual([
+    "No reply recorded. Our worker restarted. Sent again.",
+    "Second try: 200 OK in N ms",
+  ]);
+}, 60_000);
+
+test("a Not sent delivery says when its route was turned off", async () => {
+  const { post, lines, onlyPanel, onlyDelivery } = await setUp();
+  await post();
+  const { delivery } = await onlyDelivery();
+  // What turning the route off will do to a Waiting delivery.
+  const finishedAt = new Date(Date.now() - 60 * 60 * 1000);
+  await prisma.route.update({
+    where: { id: delivery.routeId },
+    data: { isOn: false, turnedOffAt: finishedAt },
+  });
+  await prisma.delivery.update({
+    where: { id: delivery.id },
+    data: { state: "not_sent", finishedAt, nextTryAt: null, jobId: null },
+  });
+  await pool.query("delete from pgboss.job");
+  expect(await lines()).toEqual([
+    `Not sent. You turned off Stripe → Orders app at ${timeInIndia(finishedAt)}.`,
+  ]);
+  expect((await onlyPanel()).delivery).toMatchObject({
+    state: "not_sent",
+    isRouteOn: false,
+  });
+});
+
+test("an event that was held is being sent again once the pause is over, until its app has answered", async () => {
+  const { app, post, panels, finished, routeTo } = await setUp();
+  const sendingAgain = async () =>
+    (await panels()).map(({ delivery }) => delivery.isSendingAgain);
+  app.switch = "failing";
+  await runWorker({
+    secondsBetweenTries: [600, 600, 600, 600],
+    secondsBetweenChecks: 2,
+    openTriesPerApp: 1,
+    failuresInARowBeforePause: 2,
+  });
+  for (const body of ["1", "1"]) await post(body);
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  for (const body of ["2", "3"]) await post(body);
+  expect(await sendingAgain()).toEqual([false, false, false, false]);
+
+  // The first event is the check and the second goes out after it. Event 2 stays open, then fails once.
+  let isAnswered = false;
+  app.answer = ({ body }) => {
+    if (body.toString() !== "2") return { status: 200 };
+    return isAnswered ? { status: 200 } : { status: 500, afterMs: 2_000 };
+  };
+  await until(async () => (await routeTo(app.url)).state === "sending");
+  await post("new");
+  await until(() => app.open === 1);
+  expect(await sendingAgain()).toEqual([false, false, true, true, false]);
+  isAnswered = true;
+  await until(async () => (await panels())[3]?.delivery.state === "delivered");
+  const [, , failedOnce] = await panels();
+  expect(failedOnce?.delivery).toMatchObject({
+    state: "waiting",
+    isSendingAgain: false,
+  });
+  await pool.query(
+    `update pgboss.job set start_after = now() where state = 'created'`,
+  );
+  await finished();
+}, 30_000);
+
+test.each([
+  {
+    body: '{"id":12345678901234567890,"total":1.00,"note":"a: {b}, \\"c\\"","empty":[{},[]],"items":[1,true,null]}',
+    payload: `{
+  "id": 12345678901234567890,
+  "total": 1.00,
+  "note": "a: {b}, \\"c\\"",
+  "empty": [
+    {},
+    []
+  ],
+  "items": [
+    1,
+    true,
+    null
+  ]
+}`,
+  },
+  { body: '{\r\n\t"a" : [ ]\r\n}', payload: '{\n  "a": []\n}' },
+  { body: "name=Asha&total=1", payload: "name=Asha&total=1" },
+  { body: '{"cut off": ', payload: '{"cut off": ' },
+  { body: "", payload: "" },
+  { body: new Uint8Array([0x89, 0x50, 0xff, 0x00]), payload: null },
+])("the payload of $body is laid out to be read", async ({ body, payload }) => {
+  const { post, onlyPanel } = await setUp();
+  await post(body);
+  expect((await onlyPanel()).panel.payload).toBe(payload);
+});
+
+test("the panel shows the event and its headers as they arrived, and only to its own account", async () => {
+  const { accountId, post, onlyPanel, events } = await setUp();
+  const other = await setUp();
+  await post(
+    JSON.stringify({
+      id: "evt_1",
+      type: "payment_intent.succeeded",
+      data: { object: { amount_received: 120000, currency: "inr" } },
+    }),
+    { "Stripe-Signature": "t=1,v1=abc" },
+  );
+  const { panel } = await onlyPanel();
+  expect(panel).toMatchObject({
+    title: "Payment of ₹1,200 succeeded",
+    type: "payment_intent.succeeded",
+    senderEventId: "evt_1",
+    customerEmail: null,
+    receivedAt: expect.any(Date) as Date,
+    sender: { kind: "stripe", name: "Stripe" },
+  });
+  expect(panel.headers).toContainEqual({
+    name: "stripe-signature",
+    value: "t=1,v1=abc",
+  });
+  const [event] = await events();
+  const open = (account: string) =>
+    findEventPanel(prisma, account, event?.id ?? "", "Asia/Kolkata");
+  expect(await open(other.accountId)).toBeNull();
+  expect(await open(accountId)).not.toBeNull();
+});

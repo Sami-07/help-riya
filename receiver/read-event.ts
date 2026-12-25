@@ -1,5 +1,5 @@
 import type { SenderKind } from "database/client";
-import { at } from "database/json";
+import { at, readJson } from "database/json";
 
 const emailFields = {
   stripe: [
@@ -61,15 +61,6 @@ function readText(body: Uint8Array) {
     return storable(new TextDecoder("utf-8", { fatal: true }).decode(body));
   } catch {
     return null;
-  }
-}
-
-function readJson(text: string | null): unknown {
-  if (text === null) return undefined;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return undefined;
   }
 }
 
