@@ -4,6 +4,7 @@ import {
   addSender,
   changeApp,
   findSendersAndApps,
+  isOnReceiver,
   openAccount,
   receivingUrl,
   renameSender,
@@ -56,6 +57,16 @@ test("the first sign-in makes the account, and later ones open the same one", as
     Promise.reject(new Error("The email is only read for a new account")),
   );
   expect(again).toEqual(first);
+});
+
+test("pages that a new login opens at the same moment all get one account", async () => {
+  for (let round = 0; round < 10; round++) {
+    const clerkUserId = `user_${randomUUID()}`;
+    const opened = await Promise.all(
+      Array.from({ length: 4 }, () => signIn(clerkUserId)),
+    );
+    expect(new Set(opened.map((account) => account.id)).size).toBe(1);
+  }
 });
 
 test("the account keeps the browser's time zone, and no other account changes", async () => {
@@ -191,6 +202,37 @@ test("a new sender goes to the apps left ticked and not to an unticked one", asy
   await delivered();
   expect(orders.requests).toHaveLength(1);
   expect(analytics.requests).toHaveLength(0);
+});
+
+test("an app whose URL is one of our own receiving URLs gets a failed try, and the event does not go round", async () => {
+  const { accountId, stripe, events, send } = await accountWithStripe();
+  await addApp(prisma, {
+    accountId,
+    name: "Orders app",
+    url: receivingUrl(served.url, stripe),
+  });
+  await send();
+  const tries = async () =>
+    (await events()).flatMap((event) =>
+      (event?.deliveries ?? []).flatMap((delivery) => delivery.tries),
+    );
+  await expect
+    .poll(async () => (await tries()).some((one) => one.finishedAt), {
+      timeout: 10_000,
+    })
+    .toBe(true);
+  expect(await tries()).toMatchObject([{ outcome: "failure", replyCode: 508 }]);
+  expect(await events()).toHaveLength(1);
+});
+
+test.each([
+  ["https://hooks.trycatchup.cloud/stripe/k7Qm2xVb9TfLw4Zr8NcJ6pHd", true],
+  ["https://HOOKS.trycatchup.cloud:443/", true],
+  ["http://hooks.trycatchup.cloud/other", true],
+  ["https://trycatchup.cloud/webhooks", false],
+  ["https://orders.shop.in/hooks.trycatchup.cloud", false],
+])("whether %s is on the receiver: %s", (url, expected) => {
+  expect(isOnReceiver("https://hooks.trycatchup.cloud", url)).toBe(expected);
 });
 
 test("a sender and an app are renamed and the app's URL changed, and the earlier events stay", async () => {

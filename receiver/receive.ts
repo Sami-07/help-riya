@@ -140,6 +140,13 @@ export function createReceiver(connectionString: string) {
           headers: { Allow: "POST" },
         });
       }
+      // Only our worker sends this header. Such an event saved again would go round for ever.
+      if (request.headers.has("Catchup-Event-Id")) {
+        return new Response(
+          "Catchup sent this event itself. Set the app's URL to your own app.",
+          { status: 508 },
+        );
+      }
       const [, kind, token, ...rest] = new URL(request.url).pathname.split("/");
       if (!kind || !token || rest.length > 0) return notFound();
 

@@ -24,11 +24,11 @@ export async function openAccount(
 ) {
   const account = await prisma.account.findUnique({ where: { clerkUserId } });
   if (account) return account;
-  // Two pages opened at once would both get here, so the second must find what the first has made.
+  // Two pages opened at once both get here. With an empty `update` Prisma reads and then inserts, and one would fail.
   return prisma.account.upsert({
     where: { clerkUserId },
     create: { clerkUserId, email: await readEmail(), hasRealInbox: true },
-    update: {},
+    update: { clerkUserId },
   });
 }
 
@@ -83,6 +83,11 @@ export function receivingUrl(
   { kind, token }: { kind: SenderKind; token: string },
 ) {
   return new URL(`/${kind}/${token}`, receiverUrl).href;
+}
+
+/** Whether the URL is on the receiver's own host. As an app's URL it would send each event back to us. */
+export function isOnReceiver(receiverUrl: string, url: string) {
+  return new URL(url).host === new URL(receiverUrl).host;
 }
 
 /** The sender goes to every app of the account except the unticked ones. */

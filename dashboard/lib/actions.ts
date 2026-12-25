@@ -5,6 +5,7 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { getAccount, prisma } from "./account";
+import { getReceiverUrl } from "./receiver-url";
 
 const name = z
   .string()
@@ -15,11 +16,17 @@ const url = z
   .url({
     protocol: /^https?$/,
     error: "Type the whole URL, starting with https://",
+    // The checks below read it as a URL.
+    abort: true,
   })
   .refine((text) => {
     const { username, password } = new URL(text);
     return !username && !password;
-  }, "The URL can't have a user name or password in it.");
+  }, "The URL can't have a user name or password in it.")
+  .refine(
+    (text) => !account.isOnReceiver(getReceiverUrl(), text),
+    "This is a receiving URL of Catchup. Type the URL of your own app here.",
+  );
 const unticked = z.array(z.string());
 const newSender = z.object({
   kind: z.enum(["stripe", "shopify", "github", "other"]),
