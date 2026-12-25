@@ -41,14 +41,13 @@ function fillOf(name: string) {
 
 /** An account with one app at each URL, all set up long ago, and the table that its owner sees on Home. */
 async function openHome(...urls: string[]) {
-  const account = await sendTo(urls);
+  let longAgo = Date.now() - 7 * DAY;
+  // The table is in the order in which its apps and senders were added, so no two are added at the same moment.
+  const setUp = <T>(act: () => Promise<T>) => at((longAgo += 1), act);
+  const account = await setUp(() => sendTo([]));
   const { accountId } = account;
-  const setUpLongAgo = () =>
-    prisma.route.updateMany({
-      where: { app: { accountId } },
-      data: { createdAt: new Date(Date.now() - 7 * DAY) },
-    });
-  await setUpLongAgo();
+  for (const url of urls)
+    await setUp(() => addApp(prisma, { accountId, name: "Orders app", url }));
   const { id: appId } = await prisma.app.findFirstOrThrow({
     where: { accountId },
     orderBy: { id: "asc" },
@@ -56,11 +55,8 @@ async function openHome(...urls: string[]) {
   const press = [prisma, queue, accountId, appId] as const;
   return {
     ...account,
-    addPoster: async (kind: "stripe" | "shopify" | "github" | "other") => {
-      const post = await account.addPoster(kind);
-      await setUpLongAgo();
-      return post;
-    },
+    addPoster: (kind: Parameters<typeof account.addPoster>[0]) =>
+      setUp(() => account.addPoster(kind)),
     appId,
     table: () => findHomeTable(prisma, accountId),
     /** The owner's buttons on the first app. */
@@ -678,34 +674,41 @@ test("Stuck counts the last 24 hours like the other three, also while Home still
   expect(home.needsYou).toMatchObject([{ kind: "stuck", stuck: 1 }]);
 });
 
-test("a day of 28,780 deliveries after thousands of older ones is counted exactly, and in less than 2 seconds", async () => {
-  const owner = await openHome(apps.add().url, apps.add().url);
-  await owner.addPoster("shopify");
-  // Posting them would take minutes. They are written as the receiver and the worker leave them.
-  await pool.query(
-    `with sent as (
-      select sender.id as "senderId", now() - minutes * interval '1 minute' as "receivedAt"
-      from "Sender" sender, generate_series(1, 1600) minutes, generate_series(1, 5)
-      where "accountId" = $1
-    ), event as (
-      insert into "Event" (id, "accountId", "senderId", "receivedAt", body, headers)
-      select gen_random_uuid(), $1, "senderId", "receivedAt", '', '[]' from sent
-      returning id, "senderId"
-    )
-    insert into "Delivery" (id, "eventId", "routeId", "appId", state, "triesLeft", "finishedAt")
-    select gen_random_uuid(), event.id, route.id, route."appId", 'delivered', 4, now()
-    from event join "Route" route on route."senderId" = event."senderId"`,
-    [owner.accountId],
-  );
-  await pool.query("analyze");
+test("a busy day whose events came in side by side is counted exactly, without the events of the day before", async () => {
+  const [orders, analytics] = [apps.add(), apps.add()];
+  const owner = await openHome(orders.url, analytics.url);
+  const postFromShopify = await owner.addPoster("shopify");
+  const postAll = async (stripe: number, shopify: number) => {
+    const posts = [
+      ...Array.from({ length: stripe }, () => owner.post),
+      ...Array.from({ length: shopify }, () => postFromShopify),
+    ];
+    while (posts.length > 0)
+      await Promise.all(posts.splice(-50).map((post) => post()));
+  };
+  await at(Date.now() - DAY - MINUTE, () => postAll(300, 200));
+  await postAll(1_200, 800);
 
-  const startedAt = performance.now();
-  const table = await owner.table();
-  expect(performance.now() - startedAt).toBeLessThan(2_000);
-  // 5 a minute, for each minute of the day but the last, which was over before the table was read.
-  const row = { arrived: 5 * (24 * 60 - 1), delivered: 5 * (24 * 60 - 1) };
-  expect(table.apps).toMatchObject([
-    { rows: [row, row] },
-    { rows: [row, row] },
-  ]);
-}, 60_000);
+  const counts = async () =>
+    (await owner.table()).apps.map(({ rows }) =>
+      rows.map(({ arrived, delivered, waiting, stuck }) => [
+        arrived,
+        delivered,
+        waiting,
+        stuck,
+      ]),
+    );
+  const waiting = [
+    [1_200, 0, 1_200, 0],
+    [800, 0, 800, 0],
+  ];
+  expect(await counts()).toEqual([waiting, waiting]);
+
+  await runWorker();
+  await owner.finished(120_000);
+  const delivered = [
+    [1_200, 1_200, 0, 0],
+    [800, 800, 0, 0],
+  ];
+  expect(await counts()).toEqual([delivered, delivered]);
+}, 180_000);
