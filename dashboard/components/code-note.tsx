@@ -1,0 +1,40 @@
+import type { findCodeLine } from "database/merge";
+import { cn } from "cn";
+import { useId } from "react";
+import { RepositoryPicker } from "./repository-picker";
+
+/** The code merged before an outage, or the picker that links its app to a repository. */
+export function CodeNote({
+  appId,
+  code,
+}: {
+  appId: string;
+  code: Awaited<ReturnType<typeof findCodeLine>>;
+}) {
+  const lineId = useId();
+  if (!code) return null;
+  const { form, line, earlier } = code;
+  if ("repositories" in code) {
+    return (
+      <div className="flex flex-wrap items-center gap-2 py-1 text-sm">
+        <span id={lineId}>{line}</span>
+        <RepositoryPicker
+          appId={appId}
+          labelledBy={lineId}
+          repositoryId={null}
+          repositories={code.repositories}
+        />
+      </div>
+    );
+  }
+  return (
+    <div className="text-sm break-words">
+      <p className={cn(form === "may_be_related" && "font-medium")}>{line}</p>
+      {earlier.map((text, index) => (
+        <p key={index} className="text-muted-foreground">
+          {text}
+        </p>
+      ))}
+    </div>
+  );
+}

@@ -9,6 +9,7 @@ import { eventsHref } from "@/lib/events-address";
 import { homeHref } from "@/lib/home-address";
 import { when } from "@/lib/when";
 import { ActionButton } from "./action-button";
+import { CodeNote } from "./code-note";
 import { LinkSpinner } from "./link-spinner";
 import { ResendSelected } from "./resend-selected";
 import { StatusWord, type Status } from "./status-word";
@@ -84,12 +85,14 @@ function Row({
   status,
   title,
   facts,
+  note,
   side,
   children,
 }: {
   status: Status;
   title: string;
   facts: string[];
+  note?: ReactNode;
   side: ReactNode;
   children?: ReactNode;
 }) {
@@ -105,6 +108,7 @@ function Row({
             {fact}
           </p>
         ))}
+        {note}
       </div>
       <div className="flex flex-wrap items-start gap-2 sm:max-w-sm sm:justify-end">
         {side}
@@ -188,6 +192,9 @@ function NeedsYouRow({ row, timeZone }: { row: NeedsYou; timeZone: string }) {
       status={row.kind === "paused" ? "Paused" : "Stopped trying"}
       title={title}
       facts={facts}
+      note={
+        row.kind === "stopped" && <CodeNote appId={app.id} code={row.code} />
+      }
       side={
         <>
           <ActionButton
@@ -217,6 +224,9 @@ function HappeningNowRow({ row }: { row: HappeningNow }) {
       status={NOW[row.kind]}
       title={title}
       facts={facts}
+      note={
+        row.kind === "failing" && <CodeNote appId={app.id} code={row.code} />
+      }
       side={
         <>
           {row.kind === "failing" ? (

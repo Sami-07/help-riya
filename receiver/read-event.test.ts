@@ -136,6 +136,32 @@ test.each([
   },
 );
 
+test.each([
+  "application/x-www-form-urlencoded",
+  "Application/X-WWW-Form-Urlencoded; charset=utf-8",
+])("GitHub: a body sent as %s is the JSON in its field payload", (type) => {
+  const json = '{"zen":"50% + ₹1 & more"}';
+  const headers = { "Content-Type": type, "X-GitHub-Event": "ping" };
+  const form = new URLSearchParams({ payload: json }).toString();
+  expect(read("github", form, headers)).toMatchObject({
+    bodyText: json,
+    type: "ping",
+  });
+  expect(read("other", form, headers).bodyText).toBe(form);
+  expect(read("github", json, { ...headers, "Content-Type": "" })).toEqual(
+    read("github", form, headers),
+  );
+});
+
+test.each([
+  ["a=1&b=2", "a=1&b=2"],
+  ["payload=fix+refund", "fix refund"],
+  ["payload=a%00b", null],
+])("GitHub: the text of the form %s is %j", (form, bodyText) => {
+  const headers = { "Content-Type": "application/x-www-form-urlencoded" };
+  expect(read("github", form, headers)).toEqual({ bodyText, ...nothing });
+});
+
 test("Other: nothing is read, whatever the event holds", () => {
   const body =
     '{"id":"WH-1","type":"PAYMENT.SALE","email":"a@shop.in","data":{"object":{"receipt_email":"b@shop.in"}}}';

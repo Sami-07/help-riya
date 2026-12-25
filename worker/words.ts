@@ -33,7 +33,12 @@ type Checked = Failure & {
  * the failing senders after the first of the failures.
  */
 export function failingWords(
-  facts: Checked & { onlyFrom: string[]; tookSome: boolean },
+  facts: Checked & {
+    onlyFrom: string[];
+    tookSome: boolean;
+    /** Empty unless code was merged shortly before the app began to fail. */
+    codeLine: string;
+  },
 ) {
   const { app, since, now, waiting, onlyFrom, tookSome } = facts;
   const from = onlyFrom.length > 0 ? ` from ${list(onlyFrom)}` : "";
@@ -44,6 +49,7 @@ export function failingWords(
       lines(
         `${areWaiting(waiting)}${waiting.length > 0 ? `: ${bySender(waiting)}` : ""}.`,
         lastReplyIs(facts.lastReply),
+        facts.codeLine,
       ),
       ...weGoOn(facts),
     ],

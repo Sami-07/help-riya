@@ -11,6 +11,7 @@ import {
   failingMessageDueAt,
   outageMessageId,
 } from "database/message";
+import { findCodeLine } from "database/merge";
 import { findOutage } from "database/outage";
 import { secondsBetweenChecks } from "database/route";
 import { rules } from "database/rules";
@@ -286,6 +287,7 @@ async function findStillFailing(
       },
       select: { id: true },
     });
+    const code = await findCodeLine(prisma, app.accountId, outage.id);
     return {
       id: failingId,
       kind: "failing",
@@ -298,6 +300,7 @@ async function findStillFailing(
             ? paused.map(({ sender }) => sender.name)
             : [],
         tookSome: taken !== null,
+        codeLine: code?.form === "may_be_related" ? code.line : "",
       }),
     };
   }

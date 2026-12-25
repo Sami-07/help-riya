@@ -82,8 +82,8 @@ enum SampleEvent {
 }
 
 model Account {
-  id           String      @id @default(uuid(7)) @db.Uuid
-  clerkUserId  String      @unique
+  id           String       @id @default(uuid(7)) @db.Uuid
+  clerkUserId  String       @unique
   email        String
   timeZone     String?
   hasRealInbox Boolean
@@ -92,6 +92,7 @@ model Account {
   events       Event[]
   messages     Message[]
   testBatches  TestBatch[]
+  repositories Repository[]
 }
 
 model Sender {
@@ -126,6 +127,9 @@ model App {
   /// When a message last told the owner about stuck events of this app.
   toldOfStuckAt               DateTime?        @db.Timestamptz(3)
   messages                    Message[]
+  /// The one that holds its code, picked by the owner.
+  repositoryId                String?          @db.Uuid
+  repository                  Repository?      @relation(fields: [repositoryId], references: [id])
 }
 
 /// What a test app wrote down: one row for each event it acted on, however often the event came in.
@@ -250,6 +254,7 @@ model Event {
   testBatchId   String?    @db.Uuid
   testBatch     TestBatch? @relation(fields: [testBatchId], references: [id])
   deliveries    Delivery[]
+  merge         Merge?
 
   @@index([senderId, receivedAt(sort: Desc)])
   @@index([accountId, receivedAt, id, senderId])
@@ -377,6 +382,46 @@ model Message {
   @@index([appId])
   @@index([outageId])
   @@index([outcome])
+}
+
+model Repository {
+  id          String    @id @default(uuid(7)) @db.Uuid
+  accountId   String    @db.Uuid
+  account     Account   @relation(fields: [accountId], references: [id])
+  /// GitHub's own ID of the repository. It stays when the repository is renamed. Until an event has it, the name is the key.
+  githubId    BigInt?
+  /// Such as `riya-shop/orders`, as the newest event about it had it. When another repository has taken the name since,
+  /// it says so and holds the ID.
+  fullName    String
+  /// The time in the event that gave the name. An older event that is sent again does not bring its name back.
+  namedAt     DateTime  @db.Timestamptz(3)
+  /// As it was when first seen. Whether a push is a merge is told by the main branch named in that push.
+  mainBranch  String
+  firstSeenAt DateTime  @db.Timestamptz(3)
+  /// Only a push tells about merges. A webhook can be set to send none.
+  firstPushAt DateTime? @db.Timestamptz(3)
+  apps        App[]
+  merges      Merge[]
+
+  @@unique([accountId, githubId])
+  @@unique([accountId, fullName])
+}
+
+model Merge {
+  id               String     @id @default(uuid(7)) @db.Uuid
+  repositoryId     String     @db.Uuid
+  repository       Repository @relation(fields: [repositoryId], references: [id])
+  eventId          String     @unique @db.Uuid
+  event            Event      @relation(fields: [eventId], references: [id])
+  /// GitHub's own ID of the event. It is the same when GitHub sends the event again, and that is not another merge.
+  githubDeliveryId String?
+  author           String
+  /// The commit message, which can be empty.
+  message          String
+  receivedAt       DateTime   @db.Timestamptz(3)
+
+  @@unique([repositoryId, githubDeliveryId])
+  @@index([repositoryId, receivedAt(sort: Desc)])
 }
 
 /// The index that finds the tries that are open is only in the migration, written by hand.

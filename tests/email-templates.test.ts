@@ -140,6 +140,7 @@ const failing = {
   stopped: [],
   onlyFrom: [],
   tookSome: false,
+  codeLine: "",
 };
 
 test.each<{

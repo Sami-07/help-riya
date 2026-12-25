@@ -71,7 +71,7 @@ export function ResendSelected({
         else {
           setQuestion(undefined);
           setProblem(
-            `${inIndia(resent)} of ${inIndia(asked)} re-sent. The other ${inIndia(asked - resent)} had changed in the meantime.${aboutPaused}`,
+            `${inIndia(resent)} of ${inIndia(asked)} re-sent. The other ${inIndia(asked - resent)} had been re-sent already or had changed in the meantime.${aboutPaused}`,
           );
         }
       } catch {

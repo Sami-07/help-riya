@@ -3,12 +3,13 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { attachDatabasePool, waitUntil } from "@vercel/functions";
 import { createPrisma, openPool, schemasOf } from "database/client";
 import { isNeverStored, TEST_BATCH_HEADER } from "database/host-headers";
+import { saveRepository } from "database/merge";
 import { openQueue } from "database/open-queue";
 import { DELIVERY_QUEUE, type DeliveryJob } from "database/queue";
 import { rules } from "database/rules";
 import { escapeIdentifier } from "pg";
 import { fromPrisma } from "pg-boss";
-import { readEvent } from "./read-event.ts";
+import { readEvent, readRepository } from "./read-event.ts";
 
 const REACH_POSTGRES_WITHIN_MS = 3_000;
 const TRY_POSTGRES_AGAIN_AFTER_MS = 250;
@@ -73,6 +74,8 @@ export function createReceiver(connectionString: string) {
     const body = new Uint8Array(await request.arrayBuffer());
     const sender = await findSender(token);
     if (sender?.kind !== kind) return false;
+    const fields = readEvent(sender.kind, headers, body);
+    const repository = sender.kind === "github" ? readRepository(fields) : null;
 
     await prisma.$transaction(
       async (tx) => {
@@ -90,11 +93,17 @@ export function createReceiver(connectionString: string) {
             receivedAt,
             body,
             headers: [...headers].filter(([name]) => !isNeverStored(name)),
-            ...readEvent(sender.kind, headers, body),
+            ...fields,
             testBatchId: testBatch?.id,
           },
           select: { id: true },
         });
+        if (repository)
+          await saveRepository(
+            tx,
+            { id: event.id, accountId: sender.accountId, receivedAt },
+            repository,
+          );
         // Turning a route off waits for this lock, or this one for it, so none of its events is left waiting.
         const routes = await tx.$queryRawUnsafe<
           { id: string; appId: string }[]
