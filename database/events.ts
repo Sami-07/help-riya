@@ -78,7 +78,7 @@ export async function countEventsByState(
   return { waiting, delivered, stuck, not_sent };
 }
 
-/** The events next to this one among those that match. It does not have to match itself. */
+/** The place of this event among those that match, and the events next to it. One that does not match has no place. */
 export async function findNewerAndOlder(
   prisma: PrismaClient,
   accountId: string,
@@ -89,18 +89,21 @@ export async function findNewerAndOlder(
     where: { id: eventId, accountId },
     select: { receivedAt: true },
   });
-  if (!event) return { newer: null, older: null };
+  if (!event) return { place: null, newer: null, older: null };
   const { receivedAt } = event;
   const where = matching(accountId, filters);
-  const [newer, older] = await Promise.all([
+  const isNewer = {
+    ...where,
+    OR: [
+      { receivedAt: { gt: receivedAt } },
+      { receivedAt, id: { gt: eventId } },
+    ],
+  };
+  const [matches, countNewer, newer, older] = await Promise.all([
+    prisma.event.count({ where: { ...where, id: eventId } }),
+    prisma.event.count({ where: isNewer }),
     prisma.event.findFirst({
-      where: {
-        ...where,
-        OR: [
-          { receivedAt: { gt: receivedAt } },
-          { receivedAt, id: { gt: eventId } },
-        ],
-      },
+      where: isNewer,
       orderBy: [{ receivedAt: "asc" }, { id: "asc" }],
       select: { id: true },
     }),
@@ -116,7 +119,11 @@ export async function findNewerAndOlder(
       select: { id: true },
     }),
   ]);
-  return { newer: newer?.id ?? null, older: older?.id ?? null };
+  return {
+    place: matches ? countNewer + 1 : null,
+    newer: newer?.id ?? null,
+    older: older?.id ?? null,
+  };
 }
 
 /** With a state and an app, one delivery has to match both: "Stuck, Orders app" is stuck on the way to Orders app. */

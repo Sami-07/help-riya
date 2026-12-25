@@ -1,4 +1,5 @@
 import type { findEventPanel } from "database/event-panel";
+import { cn } from "cn";
 import Link from "next/link";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
@@ -28,12 +29,15 @@ export function EventPanel({
   closeHref,
   newerHref,
   olderHref,
+  position,
 }: {
   event: Event;
   timeZone: string;
   closeHref: string;
   newerHref: string | null;
   olderHref: string | null;
+  /** For example "3 of 118", or null for an event that the filters leave out. */
+  position: string | null;
 }) {
   return (
     <SidePanel id={event.id} closeHref={closeHref}>
@@ -53,7 +57,10 @@ export function EventPanel({
         <p className="text-xs break-all text-muted-foreground">
           {event.customer}
         </p>
-        <div className="mt-2 flex justify-end gap-2">
+        <div className="mt-2 flex items-center justify-end gap-2">
+          {position && (
+            <span className="text-xs text-muted-foreground">{position}</span>
+          )}
           <Beside href={newerHref}>Newer</Beside>
           <Beside href={olderHref}>Older</Beside>
         </div>
@@ -166,7 +173,7 @@ function DeliveryBlock({
         )}
       </div>
       <ol className="space-y-1.5">
-        {history.map(({ at, words, replyText }) => (
+        {history.map(({ at, words, ms, replyText, isResult }) => (
           <li
             key={`${String(at.getTime())} ${words}`}
             className="grid grid-cols-[4.25rem_minmax(0,1fr)] gap-x-3 text-sm"
@@ -178,7 +185,20 @@ function DeliveryBlock({
               {when(at, timeZone, true)}
             </time>
             <div>
-              <p className="break-words">{words}</p>
+              <p
+                className={cn(
+                  "break-words",
+                  !isResult && "text-muted-foreground",
+                )}
+              >
+                {words}
+                {ms !== null && (
+                  <span className="text-muted-foreground">
+                    {" "}
+                    in {ms.toLocaleString("en-IN")} ms
+                  </span>
+                )}
+              </p>
               {replyText && (
                 <Collapsible>
                   <CollapsibleTrigger

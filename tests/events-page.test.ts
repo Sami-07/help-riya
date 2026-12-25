@@ -143,23 +143,36 @@ test("Newer and Older move through the filtered list, and stay inside the accoun
   const from = (id = "", filters = {}) =>
     findNewerAndOlder(prisma, riya.accountId, filters, id);
 
-  expect(await from(third?.id)).toEqual({ newer: null, older: second?.id });
+  expect(await from(third?.id)).toEqual({
+    place: 1,
+    newer: null,
+    older: second?.id,
+  });
   expect(await from(second?.id)).toEqual({
+    place: 2,
     newer: third?.id,
     older: order?.id,
   });
   expect(await from(second?.id, { senderId })).toEqual({
+    place: 2,
     newer: third?.id,
     older: first?.id,
   });
-  expect(await from(first?.id)).toEqual({ newer: order?.id, older: null });
+  expect(await from(first?.id)).toEqual({
+    place: 4,
+    newer: order?.id,
+    older: null,
+  });
+  expect(await from(first?.id, { senderId })).toMatchObject({ place: 3 });
   // An event that has left the filtered list, as after a re-send, still leads back into it.
   expect(await from(order?.id, { senderId })).toEqual({
+    place: null,
     newer: second?.id,
     older: first?.id,
   });
   const theirs = await findEvents(prisma, other.accountId, {}, 50);
   expect(await from(theirs.events[0]?.id)).toEqual({
+    place: null,
     newer: null,
     older: null,
   });

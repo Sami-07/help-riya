@@ -16,7 +16,10 @@ export function Payload({ text }: { text: string }) {
   return (
     <div>
       <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span>{count(lines.length, "line")}</span>
+        <span>
+          {count(lines.length, "line")},{" "}
+          {(new Blob([text]).size / 1024).toFixed(1)} KB
+        </span>
         <span className="flex items-center gap-3">
           <Button
             variant="link"

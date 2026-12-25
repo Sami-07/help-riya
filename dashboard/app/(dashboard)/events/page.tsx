@@ -126,8 +126,8 @@ export default keepLastGood(async function EventsPage({
           className={buttonVariants({ variant: "outline" })}
         >
           {left > SHOWN_AT_A_TIME
-            ? `Show ${String(SHOWN_AT_A_TIME)} older of the ${left.toLocaleString("en-IN")} left`
-            : `Show the ${String(left)} older`}
+            ? `Show ${String(SHOWN_AT_A_TIME)} more of the ${left.toLocaleString("en-IN")} left`
+            : `Show the ${String(left)} left`}
           <LinkSpinner />
         </Link>
       )}
@@ -138,6 +138,11 @@ export default keepLastGood(async function EventsPage({
           closeHref={eventsHref({ ...address, event: undefined })}
           newerHref={hrefTo(beside?.newer)}
           olderHref={hrefTo(beside?.older)}
+          position={
+            beside?.place
+              ? `${beside.place.toLocaleString("en-IN")} of ${count.toLocaleString("en-IN")}`
+              : null
+          }
         />
       )}
     </div>

@@ -50,8 +50,8 @@ async function setUp(kind: SenderKind = "stripe") {
   };
   /** The lines of the only delivery of the only event, without the milliseconds, which are never the same. */
   const lines = async () =>
-    (await onlyPanel()).delivery.history.map(({ words }) =>
-      words.replace(/ in \d+ ms$/, " in N ms"),
+    (await onlyPanel()).delivery.history.map(({ words, ms }) =>
+      ms === null ? words : `${words} in N ms`,
     );
   const { id: appId } = await prisma.app.findFirstOrThrow({
     where: { accountId },
@@ -104,9 +104,8 @@ test("the panel tells every try and re-send of an event in words", async () => {
   const [first, second] = (await onlyPanel()).delivery.history;
   expect(first?.replyText).toBe("TypeError in refunds.js");
   expect(second?.replyText).toBeNull();
-  const ms = Number(/ in (\d+) ms$/.exec(first?.words ?? "")?.[1]);
-  expect(ms).toBeGreaterThanOrEqual(290);
-  expect(ms).toBeLessThan(1_000);
+  expect(first?.ms).toBeGreaterThanOrEqual(290);
+  expect(first?.ms).toBeLessThan(1_000);
 
   const { id } = (await onlyDelivery()).delivery;
   await resendDeliveries(prisma, boss, accountId, [id]);
@@ -115,6 +114,11 @@ test("the panel tells every try and re-send of an event in words", async () => {
   expect((await lines()).slice(4)).toEqual([
     `Re-sent by you at ${timeInIndia(delivery.resentAt[0])}`,
     "First try: 202 Accepted in N ms",
+  ]);
+  const { history } = (await onlyPanel()).delivery;
+  expect(history.map(({ isResult }) => isResult)).toEqual([
+    ...[true, true, true, true],
+    ...[false, true],
   ]);
   expect((await onlyPanel()).delivery).toMatchObject({
     app: { name: "Orders app" },

@@ -61,6 +61,8 @@ function isSendingAgain(
   );
 }
 
+const NO_REPLY = { ms: null, replyText: null, isResult: false };
+
 function historyOf(
   { state, tries, resentAt, finishedAt }: Delivery,
   route: string,
@@ -77,7 +79,7 @@ function historyOf(
           {
             at,
             words: `Re-sent by you at ${time.format(at)}`,
-            replyText: null,
+            ...NO_REPLY,
           },
         ]
       : []),
@@ -86,20 +88,26 @@ function historyOf(
       .map((one, index) => ({
         at: one.startedAt,
         words: inWords(one, index),
+        /** How long the app took to reply. */
+        ms:
+          one.finishedAt && one.replyCode !== null
+            ? one.finishedAt.getTime() - one.startedAt.getTime()
+            : null,
         replyText: one.replyText,
+        isResult: one.outcome === "success" || one.outcome === "failure",
       })),
   ]);
   if (state === "not_sent" && finishedAt)
     runs.push({
       at: finishedAt,
       words: `Not sent. You turned off ${route} at ${time.format(finishedAt)}.`,
-      replyText: null,
+      ...NO_REPLY,
     });
   return runs;
 }
 
 function inWords(
-  { outcome, replyCode, reason, startedAt, finishedAt }: Try,
+  { outcome, replyCode, reason, finishedAt }: Try,
   index: number,
 ) {
   if (outcome === "no_reply_recorded" && reason) return reason;
@@ -108,8 +116,7 @@ function inWords(
   const failed = outcome === "failure" ? "failed, " : "";
   if (replyCode === null) return `${name}: ${failed}${reason ?? "no answer"}`;
   const reply = [replyCode, STATUS_CODES[replyCode]].filter(Boolean).join(" ");
-  const ms = finishedAt.getTime() - startedAt.getTime();
-  return `${name}: ${failed}${reply} in ${String(ms)} ms`;
+  return `${name}: ${failed}${reply}`;
 }
 
 const FIRST_ONES = ["First", "Second", "Third", "Fourth", "Fifth"];
