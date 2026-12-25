@@ -1,10 +1,12 @@
 import type { createPrisma } from "database/client";
 import type pg from "pg";
 import { expect } from "vitest";
-import type { playApps } from "./play-apps.ts";
+import type { ReceivedRequest } from "./play-apps.ts";
 
 // How far the clock of a request at the app may be from the try it belongs to. Both run on this machine.
 const SLACK_MS = 250;
+
+type App = { requests: Pick<ReceivedRequest, "eventId" | "at">[] };
 
 /**
  * Runs after every case, once the worker has stopped: what the apps got, what is recorded and what is still queued
@@ -13,7 +15,7 @@ const SLACK_MS = 250;
 export async function checkNothingDisagrees(
   prisma: ReturnType<typeof createPrisma>,
   pool: pg.Pool,
-  apps: Awaited<ReturnType<typeof playApps>>,
+  apps: { all: () => App[]; byUrl: (url: string) => App | undefined },
   queueSchema = "pgboss",
 ) {
   const deliveries = await prisma.delivery.findMany({

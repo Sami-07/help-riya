@@ -35,6 +35,9 @@ importers:
       receiver:
         specifier: workspace:*
         version: link:receiver
+      test-app:
+        specifier: workspace:*
+        version: link:test-app
       typescript:
         specifier: ~6.0.3
         version: 6.0.3
@@ -147,7 +150,14 @@ importers:
         specifier: ^8.23.1
         version: 8.23.1
 
-  test-app: {}
+  test-app:
+    dependencies:
+      '@vercel/functions':
+        specifier: 4.0.8
+        version: 4.0.8
+      database:
+        specifier: workspace:*
+        version: link:../database
 
   worker:
     dependencies:

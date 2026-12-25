@@ -11,4 +11,6 @@ export const rules = {
   deliveriesPerCatchUpStep: 1_000,
   openTriesPerApp: 3,
   openTriesInTotal: 33,
+  testAppSlowSeconds: 5,
+  testAppTooSlowSeconds: 15,
 };

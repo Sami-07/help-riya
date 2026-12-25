@@ -1,5 +1,12 @@
 {
   "name": "test-app",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "exports": {
+    "./*": "./*.ts"
+  },
+  "dependencies": {
+    "@vercel/functions": "4.0.8",
+    "database": "workspace:*"
+  }
 }
