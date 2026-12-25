@@ -89,10 +89,10 @@ export function EventPanel({
         <TabsContent value="payload" className="pt-2">
           {event.payload ? (
             <>
-              {event.isTooDeepToLayOut && (
+              {event.isTooLongLaidOut && (
                 <p className="mb-2 text-muted-foreground">
-                  This payload is nested too deep to lay out line by line, so it
-                  is shown as it arrived.
+                  Laid out line by line, this payload would be more than 5 times
+                  as long, so it is shown as it arrived.
                 </p>
               )}
               {/* A new event starts cut short again. */}

@@ -401,7 +401,7 @@ test.each([
   await post(body);
   expect((await onlyPanel()).panel).toMatchObject({
     payload,
-    isTooDeepToLayOut: false,
+    isTooLongLaidOut: false,
   });
 });
 
@@ -410,9 +410,9 @@ test("a payload that is nested very deep is shown as it arrived", async () => {
   // Laid out, it would be 200 million characters long.
   const body = "[".repeat(10_000) + "]".repeat(10_000);
   await post(body);
-  const { payload, isTooDeepToLayOut } = (await onlyPanel()).panel;
+  const { payload, isTooLongLaidOut } = (await onlyPanel()).panel;
   expect(payload?.length).toBe(body.length);
-  expect(isTooDeepToLayOut).toBe(true);
+  expect(isTooLongLaidOut).toBe(true);
 });
 
 test("the panel shows the event and its headers as they arrived, and only to its own account", async () => {

@@ -44,7 +44,7 @@ export async function findEventPanel(
     }),
     /** Null when the body is not text. */
     payload: laidOut ?? bodyText,
-    isTooDeepToLayOut: isJson && laidOut === null,
+    isTooLongLaidOut: isJson && laidOut === null,
     headers: pairs(event.headers),
   };
 }
@@ -150,7 +150,7 @@ const nth = (number: number) =>
 
 /**
  * Puts each value of a JSON text on its own line. Parsing it would change long numbers and drop repeated names. Null when
- * it is nested so deep that the spaces before its lines would be most of the text.
+ * the spaces before its lines would make it more than 5 times as long, as with thousands of brackets inside each other.
  */
 function layOut(json: string) {
   const longest = 100_000 + 5 * json.length;

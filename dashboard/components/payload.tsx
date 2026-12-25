@@ -42,7 +42,7 @@ export function Payload({ text }: { text: string }) {
       <pre
         className={cn(
           "max-h-[28rem] overflow-auto rounded-md bg-muted p-3 font-mono text-xs leading-5",
-          wraps && "break-all whitespace-pre-wrap",
+          wraps && "wrap-anywhere whitespace-pre-wrap",
         )}
       >
         {isLong && !showsAll ? lines.slice(0, LINES_SHOWN).join("\n") : text}

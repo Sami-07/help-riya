@@ -1,4 +1,5 @@
 import { fromPrisma, type PgBoss } from "pg-boss";
+import { inShortSave } from "./controls.ts";
 import { matching, type EventFilters } from "./events.ts";
 import { Prisma, type PrismaClient } from "./generated/client.ts";
 import { DELIVERY_QUEUE, type DeliveryJob } from "./queue.ts";
@@ -88,48 +89,45 @@ function resendStep(
   deliveryIds: string[],
   askedAt: Date,
 ) {
-  return prisma.$transaction(
-    async (tx) => {
-      // Turning a route off locks it too, so nothing can go out after that. In one order, so two re-sends never deadlock.
-      const routes = await tx.$queryRaw<{ id: string; isOn: boolean }[]>`
-        select route.id, route."isOn"
-        from "Route" route join "App" app on app.id = route."appId"
-        where app."accountId" = ${accountId}::uuid
-          and route.id in (select "routeId" from "Delivery" where id = any(${deliveryIds}::uuid[]))
-        order by route.id
-        for no key update of route`;
-      const routesOn = routes.filter(({ isOn }) => isOn).map(({ id }) => id);
-      const canBeResent = Prisma.sql`id = any(${deliveryIds}::uuid[]) and "routeId" = any(${routesOn}::uuid[])
-        and state <> 'waiting' and ("resentAt"[cardinality("resentAt")] > ${askedAt}) is not true`;
+  return inShortSave(prisma, async (tx) => {
+    // Turning a route off locks it too, so nothing can go out after that. In one order, so two re-sends never deadlock.
+    const routes = await tx.$queryRaw<{ id: string; isOn: boolean }[]>`
+      select route.id, route."isOn"
+      from "Route" route join "App" app on app.id = route."appId"
+      where app."accountId" = ${accountId}::uuid
+        and route.id in (select "routeId" from "Delivery" where id = any(${deliveryIds}::uuid[]))
+      order by route.id
+      for no key update of route`;
+    const routesOn = routes.filter(({ isOn }) => isOn).map(({ id }) => id);
+    const canBeResent = Prisma.sql`id = any(${deliveryIds}::uuid[]) and "routeId" = any(${routesOn}::uuid[])
+      and state <> 'waiting' and ("resentAt"[cardinality("resentAt")] > ${askedAt}) is not true`;
 
-      // The history and the outage it waited in keep how it ended. The new run may wait in another outage.
-      await tx.$executeRaw`
-        insert into "EarlierRun" ("deliveryId", resend, "outageId", state, "finishedAt")
-        select id, coalesce(cardinality("resentAt"), 0), "outageId", state, "finishedAt"
-        from "Delivery" where ${canBeResent}`;
-      const now = new Date();
-      const queued = await tx.$queryRaw<
-        { id: string; number: number; appId: string; jobId: string }[]
-      >`
-        update "Delivery"
-        set state = 'waiting', "triesLeft" = ${rules.triesPerDelivery}, "nextTryAt" = ${now}, "finishedAt" = null,
-          "resentAt" = "resentAt" || ${now}::timestamptz(3), "jobId" = gen_random_uuid(),
-          "outageId" = null
-        where ${canBeResent}
-        returning id, number, "appId", "jobId"`;
-      await boss.insert(
-        DELIVERY_QUEUE,
-        queued.map(({ id, number, appId, jobId }) => ({
-          id: jobId,
-          data: { deliveryId: id } satisfies DeliveryJob,
-          group: { id: appId },
-          // pg-boss takes the highest priority first, so the oldest delivery goes out first.
-          priority: -number,
-        })),
-        { db: fromPrisma(tx) },
-      );
-      return queued.length;
-    },
-    { maxWait: 5_000, timeout: 5_000 },
-  );
+    // The history and the outage it waited in keep how it ended. The new run may wait in another outage.
+    await tx.$executeRaw`
+      insert into "EarlierRun" ("deliveryId", resend, "outageId", state, "finishedAt")
+      select id, coalesce(cardinality("resentAt"), 0), "outageId", state, "finishedAt"
+      from "Delivery" where ${canBeResent}`;
+    const now = new Date();
+    const queued = await tx.$queryRaw<
+      { id: string; number: number; appId: string; jobId: string }[]
+    >`
+      update "Delivery"
+      set state = 'waiting', "triesLeft" = ${rules.triesPerDelivery}, "nextTryAt" = ${now}, "finishedAt" = null,
+        "resentAt" = "resentAt" || ${now}::timestamptz(3), "jobId" = gen_random_uuid(),
+        "outageId" = null
+      where ${canBeResent}
+      returning id, number, "appId", "jobId"`;
+    await boss.insert(
+      DELIVERY_QUEUE,
+      queued.map(({ id, number, appId, jobId }) => ({
+        id: jobId,
+        data: { deliveryId: id } satisfies DeliveryJob,
+        group: { id: appId },
+        // pg-boss takes the highest priority first, so the oldest delivery goes out first.
+        priority: -number,
+      })),
+      { db: fromPrisma(tx) },
+    );
+    return queued.length;
+  });
 }
