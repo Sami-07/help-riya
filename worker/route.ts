@@ -26,10 +26,7 @@ export async function lockRoute(tx: Transaction, routeId: string) {
   return route;
 }
 
-/**
- * pg-boss may take a newer job first: it puts jobs back for a moment, and one that it took during a pause waits here
- * for the route's lock. So the oldest delivery that is due gets the job that came up, and gives its own for it.
- */
+/** pg-boss puts jobs back for a moment, and a job can wait for the route's lock, so a newer one may come up first. */
 export async function giveJobToOldest(
   tx: Transaction,
   routeId: string,

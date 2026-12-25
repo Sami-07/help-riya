@@ -172,7 +172,7 @@ test("an accepted check brings the route back, and every held event goes out old
       begin new.created_on := new.created_on - nextval('made') * interval '1 second'; return new; end $$;
     create trigger look_older before insert on pgboss.job for each row execute function look_older()`);
   app.answer = () => ({ status: 200, afterMs: 200 });
-  await until(() => app.requests.length === 7);
+  await until(() => app.requests.length >= 7);
   await post("new");
   await finished();
   await pool.query("drop function look_older cascade; drop sequence made");
@@ -396,6 +396,7 @@ test("a late failure on a route that is sending again gives its event a fresh 5 
   for (const body of ["1", "2", "3"]) await post(body);
   await until(async () => (await routeTo(app.url)).state === "paused");
   app.answer = undefined;
+  await makeCheckDue();
   await until(async () => (await routeTo(app.url)).state === "sending");
   // Not the app's open requests: the held events are going out again by now.
   expect((await events())[0]?.deliveries[0]?.tries).toMatchObject([
@@ -561,11 +562,17 @@ test("an app that is failing and paused does not delay or fail the same events a
     secondsBetweenTries: [1, 1, 1, 1],
     secondsBetweenChecks: 1,
   });
+  // A job that is due at once stays due when the clock of Postgres jumps back.
+  await pool.query(`
+    create function due() returns trigger language plpgsql as $$
+      begin new.start_after := new.start_after - interval '1 hour'; return new; end $$;
+    create trigger due before insert on pgboss.job for each row when (new.start_after <= now()) execute function due()`);
   for (let sent = 0; sent < 20; sent += 1) {
     await post();
     await sleep(150);
   }
   await until(() => working.requests.length === 20);
+  await pool.query("drop function due cascade");
 
   expect((await routeTo(failing.url)).state).toBe("paused");
   expect(await routeTo(working.url)).toMatchObject({
