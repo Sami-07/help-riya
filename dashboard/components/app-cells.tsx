@@ -7,7 +7,7 @@ type App = { id: string; name: string };
 export type Delivery = { state: DeliveryState; isSendingAgain: boolean };
 
 /** With more, their columns do not fit on a laptop, so one column lists the apps of each event. */
-const MOST_COLUMNS = 3;
+const MOST_COLUMNS = Infinity;
 
 export function AppHeads({ apps }: { apps: App[] }) {
   if (apps.length > MOST_COLUMNS)
