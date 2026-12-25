@@ -601,10 +601,11 @@ test("replies that come after the pause are saved on their tries and change noth
     state: "waiting",
     tries: [{ outcome: "failure", replyCode: 500, pauseNumber: 0 }],
   });
-  const { lastReply, ...route } = await routeTo(app.url);
+  const { lastReply, last24Hours, ...route } = await routeTo(app.url);
   expect(route).toMatchObject({ state: "paused", failuresInARow: 3, held: 4 });
   // One of the 5 that were held is Delivered by now.
   expect(atThePause).toMatchObject({ ...route, waiting: 5, held: 5 });
+  expect(last24Hours).toMatchObject({ arrived: 5, delivered: 1 });
   expect(lastReply?.finishedAt).toEqual(
     [success, failure]
       .map((one) => one?.tries[0]?.finishedAt)
