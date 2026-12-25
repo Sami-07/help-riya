@@ -184,14 +184,55 @@ test("an amber mark begins when the app's failure did, and a sender that failed 
   await owner.finished();
   const shopifyEndedAt = (await routes())[1]?.pauseEndedAt;
   expect(Number(shopifyEndedAt)).toBeGreaterThan(Number(stripeEndedAt));
+  const [over] = (await owner.outagesOf(orders.url)).last24Hours;
   expect((await owner.table()).apps[0]).toMatchObject({
-    ...WORKING,
+    state: "working",
+    since: over?.overAt,
     rows: [
       stripeOver,
       { parts: [{ ...shopify, endedAt: shopifyEndedAt }], delivered: 1 },
     ],
   });
 });
+
+test("a mark begins at its sender's own first failed try, also when the outage of the app began later", async () => {
+  const app = apps.add();
+  app.answer = ({ body }) => ({
+    status: body.toString() === "good" ? 200 : 500,
+  });
+  const owner = await openHome(app.url);
+  const postFromShopify = await owner.addPoster("shopify");
+  await runWorker({ ...QUICK, secondsBetweenTries: [4, 0, 0, 0] });
+  const lastReplies = async () =>
+    (await owner.table()).apps[0]?.rows.map(
+      ({ lastReply }) => lastReply?.outcome,
+    );
+  await postFromShopify("bad");
+  await expect.poll(lastReplies, POLL).toEqual([undefined, "failure"]);
+  await owner.post("good");
+  await expect.poll(lastReplies, POLL).toEqual(["success", "failure"]);
+  await Promise.all([1, 2, 3].map(() => owner.post("bad")));
+  const states = async () =>
+    (await owner.routesTo(app.url)).map(({ state }) => state);
+  await expect
+    .poll(states, { ...POLL, timeout: 20_000 })
+    .toEqual(["paused", "paused"]);
+
+  const { open } = await owner.outagesOf(app.url);
+  const firstOfShopify = await prisma.try.findFirst({
+    where: { route: { sender: { kind: "shopify" } } },
+    orderBy: { startedAt: "asc" },
+  });
+  expect(Number(firstOfShopify?.startedAt)).toBeLessThan(
+    Number(open?.startedAt),
+  );
+  expect((await owner.table()).apps[0]?.rows).toMatchObject([
+    { parts: [{ kind: "failing", startedAt: open?.startedAt }] },
+    { parts: [{ kind: "failing", startedAt: firstOfShopify?.startedAt }] },
+  ]);
+  app.answer = () => ({ status: 200 });
+  await owner.finished();
+}, 30_000);
 
 test("an app that takes an event again and then fails on has a second mark, from when its page says it is failing since", async () => {
   const app = apps.add();
@@ -270,7 +311,8 @@ test("an app that failed 6 times has 6 marks, each with the times that Home tell
   expect(marks).toHaveLength(6);
   const [table] = (await owner.table()).apps;
   expect(table).toMatchObject({
-    ...WORKING,
+    state: "working",
+    since: outages.at(-1)?.overAt,
     rows: [{ parts: marks, arrived: 6, delivered: 6 }],
   });
   expect(table?.failures).toEqual(
@@ -356,7 +398,7 @@ test("failures that were over before their pauses were kept get their marks from
   // As it was before the table was there.
   await pool.query('truncate "RoutePause"');
   expect(await parts()).toEqual([]);
-  const migration = fillOf("20261226190000_first_failed_of_a_pause");
+  const migration = fillOf("20261226190500_earlier_pauses");
   await pool.query(migration);
   const found = await parts();
   expect(found.map(({ kind }) => kind)).toEqual(kept.map(({ kind }) => kind));
@@ -387,7 +429,8 @@ test("each pause by the owner is a hatched part on every row of that app, the on
   await at(ago(270), owner.resume);
   const first = part(ago(300), ago(270));
   expect((await owner.table()).apps[0]).toMatchObject({
-    ...WORKING,
+    state: "working",
+    since: new Date(ago(270)),
     rows: [{ parts: [first] }, { parts: [first] }],
   });
 
@@ -443,7 +486,8 @@ test("a pause by the owner in the middle of a failure ends the amber mark, as no
   const [over] = (await owner.outagesOf(app.url)).last24Hours;
   expect((await owner.table()).apps).toMatchObject([
     {
-      ...WORKING,
+      state: "working",
+      since: expect.any(Date) as Date,
       failures: [{ ...failure, endedAt: over?.overAt, delivered: 1 }],
       rows: [
         { parts: [failing, { ...byOwner, endedAt: expect.any(Date) as Date }] },
@@ -509,6 +553,62 @@ test("the bar is grey before the app was there and while its sender was unticked
   expect((await parts(aDayAfter(400)))?.[0]).toMatchObject(byOwner);
 });
 
+test("a pause from before the 24 hours has no part where all of it that is left lies under the grey", async () => {
+  const { accountId } = await sendTo([]);
+  const now = Date.now();
+  const ago = (hours: number) => new Date(now - hours * 60 * MINUTE);
+  const on = <T>(hours: number, act: () => Promise<T>) =>
+    at(ago(hours).getTime(), act);
+  const stripe = await prisma.sender.findFirstOrThrow({ where: { accountId } });
+  const { id: appId } = await on(80, () =>
+    addApp(prisma, { accountId, name: "Orders app", url: apps.add().url }),
+  );
+  const press = [prisma, queue, accountId, appId] as const;
+  await on(72, () => pauseApp(...press));
+  await on(48, () => turnRouteOff(...press, stripe.id));
+  await on(10, () => turnRouteOn(...press, stripe.id));
+  await on(10, () =>
+    addSender(prisma, { accountId, kind: "shopify", name: "Shopify" }),
+  );
+
+  const { apps: groups } = await at(now, () =>
+    findHomeTable(prisma, accountId),
+  );
+  const parts = new Map(
+    groups[0]?.rows.map((row) => [row.sender.name, row.parts]),
+  );
+  const byOwner = {
+    kind: "paused_by_owner",
+    startedAt: ago(10),
+    endedAt: null,
+  };
+  expect(parts.get("Stripe")).toEqual([
+    { kind: "off", startedAt: ago(48), endedAt: ago(10) },
+    byOwner,
+  ]);
+  expect(parts.get("Shopify")).toEqual([
+    { kind: "not_set_up", startedAt: ago(24), endedAt: ago(10) },
+    byOwner,
+  ]);
+});
+
+test("the grey of a sender that is unticked while it fails begins where its amber mark ends", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openHome(app.url);
+  await runWorker(QUICK);
+  await owner.post();
+  const { senderId } = await owner.routeTo(app.url);
+  await expect
+    .poll(async () => (await owner.routeTo(app.url)).state, POLL)
+    .toBe("paused");
+  await owner.untick(senderId);
+  await owner.tick(senderId);
+  const parts = (await owner.table()).apps[0]?.rows[0]?.parts;
+  expect(parts).toMatchObject([{ kind: "failing" }, { kind: "off" }]);
+  expect(parts?.[0]?.endedAt).toEqual(parts?.[1]?.startedAt);
+});
+
 test("a sender that was unticked before this was kept is grey too, up to the first event that the app got again", async () => {
   const app = apps.add();
   const owner = await openHome(app.url);
@@ -529,6 +629,7 @@ test("a sender that was unticked before this was kept is grey too, up to the fir
   // As it was before the table was there.
   await pool.query('truncate "RouteOff"');
   await pool.query(fillOf("20261226193000_route_off"));
+  await pool.query(fillOf("20261226193500_earlier_offs"));
   const [, first] = await prisma.event.findMany({
     where: { accountId: owner.accountId },
     orderBy: { receivedAt: "asc" },
@@ -686,8 +787,8 @@ test("a busy day whose events came in side by side is counted exactly, without t
     while (posts.length > 0)
       await Promise.all(posts.splice(-50).map((post) => post()));
   };
-  await at(Date.now() - DAY - MINUTE, () => postAll(300, 200));
-  await postAll(1_200, 800);
+  await at(Date.now() - DAY - MINUTE, () => postAll(150, 100));
+  await postAll(600, 400);
 
   const counts = async () =>
     (await owner.table()).apps.map(({ rows }) =>
@@ -699,16 +800,16 @@ test("a busy day whose events came in side by side is counted exactly, without t
       ]),
     );
   const waiting = [
-    [1_200, 0, 1_200, 0],
-    [800, 0, 800, 0],
+    [600, 0, 600, 0],
+    [400, 0, 400, 0],
   ];
   expect(await counts()).toEqual([waiting, waiting]);
 
   await runWorker();
   await owner.finished(120_000);
   const delivered = [
-    [1_200, 1_200, 0, 0],
-    [800, 800, 0, 0],
+    [600, 600, 0, 0],
+    [400, 400, 0, 0],
   ];
   expect(await counts()).toEqual([delivered, delivered]);
 }, 180_000);

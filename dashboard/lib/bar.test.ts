@@ -4,7 +4,8 @@ import { cutBar } from "./bar";
 const MINUTE = 60_000;
 const day = { from: new Date(0), to: new Date(24 * 60 * MINUTE) };
 const at = (minute: number) => new Date(minute * MINUTE);
-const stretch = (start: number, end: number | null) => ({
+const stretch = (start: number, end: number | null, kind = "failing") => ({
+  kind,
   startedAt: at(start),
   endedAt: end === null ? null : at(end),
 });
@@ -15,23 +16,20 @@ const cut = (...parts: ReturnType<typeof stretch>[]) =>
     part ? [ms / MINUTE] : ms / MINUTE,
   );
 
-test("a failure keeps its own piece when the owner's pause follows it at once", () => {
-  expect(cut(stretch(600, 602), stretch(602, 630))).toEqual([
+test("no green lies between a failure and the owner's pause that follows it at once", () => {
+  expect(cut(stretch(600, 602), stretch(602, 630, "paused"))).toEqual([
     600,
     [2],
-    0,
     [28],
     810,
   ]);
 });
 
 test("a failure and a pause of the last minutes are two pieces, and the pause that is on goes up to now", () => {
-  expect(cut(stretch(1434, 1439), stretch(1439, null))).toEqual([
+  expect(cut(stretch(1434, 1439), stretch(1439, null, "paused"))).toEqual([
     1434,
     [5],
-    0,
     [1],
-    0,
   ]);
 });
 
@@ -56,6 +54,6 @@ test("failures close together have a piece of green between them, however short 
 });
 
 test("a stretch that began before the 24 hours is cut at their start, and a day with none is one piece", () => {
-  expect(cut(stretch(-90, 30))).toEqual([0, [30], 1410]);
+  expect(cut(stretch(-90, 30))).toEqual([[30], 1410]);
   expect(cut()).toEqual([1440]);
 });
