@@ -180,7 +180,7 @@ export function EventList({
                     <TableCell
                       key={app.id}
                       className={cn(
-                        "py-1.5 text-xs max-md:order-1 max-md:col-start-2 max-md:flex max-md:gap-2 max-md:py-0.5",
+                        "py-1.5 text-xs max-md:order-1 max-md:col-start-2 max-md:flex max-md:items-center max-md:gap-2 max-md:py-0.5",
                         !state && "max-md:hidden",
                       )}
                     >

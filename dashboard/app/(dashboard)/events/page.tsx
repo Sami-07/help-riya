@@ -125,8 +125,9 @@ export default keepLastGood(async function EventsPage({
           scroll={false}
           className={buttonVariants({ variant: "outline" })}
         >
-          Show {Math.min(left, SHOWN_AT_A_TIME)} older of the{" "}
-          {left.toLocaleString("en-IN")} left
+          {left > SHOWN_AT_A_TIME
+            ? `Show ${String(SHOWN_AT_A_TIME)} older of the ${left.toLocaleString("en-IN")} left`
+            : `Show the ${String(left)} older`}
           <LinkSpinner />
         </Link>
       )}
