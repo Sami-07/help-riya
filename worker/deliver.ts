@@ -10,6 +10,7 @@ import { rules } from "database/rules";
 import { fromPrisma, type Job, type PgBoss } from "pg-boss";
 import {
   catchUp,
+  giveJobToOldest,
   hold,
   lockRoute,
   pause,
@@ -95,29 +96,24 @@ function start(
     async (tx) =>
       "routeId" in data
         ? startRouteStep(tx, boss, jobId, data)
-        : startNormal(tx, jobId, data.deliveryId),
+        : startNormal(tx, jobId),
     TRANSACTION,
   );
 }
 
-async function startNormal(
-  tx: Prisma.TransactionClient,
-  jobId: string,
-  deliveryId: string,
-) {
+async function startNormal(tx: Prisma.TransactionClient, jobId: string) {
   // Only the job that the delivery expects may change it.
-  const expected = { id: deliveryId, state: "waiting" as const, jobId };
-  const found = await tx.delivery.findUnique({
-    where: expected,
+  const where = { state: "waiting" as const, jobId };
+  const found = await tx.delivery.findFirst({
+    where,
     select: { routeId: true },
   });
   if (!found) return null;
   const route = await lockRoute(tx, found.routeId);
-  const delivery = await tx.delivery.findUnique({
-    where: expected,
-    include: TO_SEND,
-  });
+  await giveJobToOldest(tx, route.id, jobId);
+  const delivery = await tx.delivery.findFirst({ where, include: TO_SEND });
   if (!delivery) return null;
+  const deliveryId = delivery.id;
   const isPaused = route.state === "paused";
   const open = await tx.try.findFirst({ where: { deliveryId, outcome: null } });
   const notSent = open && unsent.has(open.id) ? open : null;

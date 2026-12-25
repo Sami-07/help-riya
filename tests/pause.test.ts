@@ -184,6 +184,99 @@ test("an accepted check brings the route back, and every held event goes out old
   expect(await openJobs()).toEqual([]);
 });
 
+test("a held event whose job is slow to be taken is not overtaken by the ones after it", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const { post, finished, routeTo } = await sendTo([app.url]);
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 1,
+    openTriesPerApp: 1,
+  });
+  await post("1");
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  for (const body of ["2", "3", "4", "5", "6"]) await post(body);
+  await until(async () => (await openJobs()).length === 1);
+
+  // The first job that pg-boss gives out after the catch-up, the one of the oldest event, does not reach the worker yet.
+  await pool.query(`
+    create sequence taken;
+    create function wait() returns trigger language plpgsql as $$
+      begin if nextval('taken') = 1 then perform pg_advisory_xact_lock_shared(1); end if; return new; end $$;
+    create trigger wait before update on pgboss.job for each row
+      when (old.state < 'active' and new.state = 'active' and new.data ? 'deliveryId') execute function wait()`);
+  const holder = await pool.connect();
+  try {
+    await holder.query("select pg_advisory_lock(1)");
+    const check = app.requests.length;
+    app.switch = "working";
+    await until(async () => (await routeTo(app.url)).state === "sending");
+    // Its signal wakes the rest of the worker.
+    await post("new");
+    await until(() => app.requests.length > check + 1);
+    await holder.query("select pg_advisory_unlock(1)");
+    await finished();
+
+    const sent = bodies(app.requests.slice(check + 1));
+    expect(sent).toHaveLength(6);
+    expect(sent).toEqual([...sent.slice(0, -1).toSorted(), "new"]);
+  } finally {
+    holder.release(true);
+    await pool.query("drop function wait cascade; drop sequence taken");
+  }
+});
+
+test("an event that arrives while the check's reply is being saved goes out after the held ones", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const { post, finished, routeTo } = await sendTo([app.url]);
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 1,
+    openTriesPerApp: 2,
+  });
+  await post("1");
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  for (const body of ["2", "3", "4", "5", "6"]) await post(body);
+  await until(async () => (await openJobs()).length === 1);
+
+  // The save of the accepted check stops here, with the route locked, until the new event's job waits for that lock.
+  await pool.query(`
+    create function wait() returns trigger language plpgsql as $$
+      begin perform pg_advisory_xact_lock_shared(1); return new; end $$;
+    create trigger wait before update on "Try" for each row when (new.outcome = 'success') execute function wait()`);
+  const holder = await pool.connect();
+  try {
+    await holder.query("select pg_advisory_lock(1)");
+    const waitingFor = async (query: string) => {
+      const { rowCount } = await pool.query(
+        "select from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query ilike $1",
+        [query],
+      );
+      return rowCount === 1;
+    };
+    const check = app.requests.length;
+    app.switch = "working";
+    await until(() => waitingFor('update%"Try"%'));
+    await post("new");
+    await until(
+      async () =>
+        (await waitingFor('update%"Try"%')) &&
+        (await waitingFor('%"Route"%for no key update')),
+    );
+    await holder.query("select pg_advisory_unlock(1)");
+    await finished();
+
+    // Two are open at a time, so the last two may reach the app in either order.
+    const sent = bodies(app.requests.slice(check + 1));
+    expect(sent).toHaveLength(6);
+    expect(sent.slice(-2)).toContain("new");
+  } finally {
+    holder.release(true);
+    await pool.query("drop function wait cascade");
+  }
+});
+
 test("a catch-up that needs longer than one save may take still gets everything out, oldest first", async () => {
   const app = apps.add();
   app.switch = "failing";

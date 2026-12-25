@@ -177,6 +177,7 @@ model Delivery {
   @@unique([eventId, routeId])
   @@index([routeId, state, number])
   @@index([outageId, state])
+  @@index([jobId])
 }
 
 /// At most one per app is open. The unique index for that is only in the migration, written by hand.

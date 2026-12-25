@@ -19,8 +19,33 @@ const AHEAD_OF_DELIVERIES = 1;
  * lets the receiver go on saving deliveries of the route.
  */
 export async function lockRoute(tx: Transaction, routeId: string) {
-  await tx.$queryRaw`select id from "Route" where id = ${routeId}::uuid for no key update`;
-  return tx.route.findUniqueOrThrow({ where: { id: routeId } });
+  const [route] = await tx.$queryRaw<
+    Route[]
+  >`select * from "Route" where id = ${routeId}::uuid for no key update`;
+  if (!route) throw new Error("There is no route");
+  return route;
+}
+
+/**
+ * pg-boss may take a newer job first: it puts jobs back for a moment, and one that it took during a pause waits here
+ * for the route's lock. So the oldest delivery that is due gets the job that came up, and gives its own for it.
+ */
+export async function giveJobToOldest(
+  tx: Transaction,
+  routeId: string,
+  jobId: string,
+) {
+  await tx.$executeRaw`
+    update "Delivery" delivery
+    set "jobId" = case delivery.id when newer.id then oldest."jobId" else newer."jobId" end
+    from "Delivery" newer, lateral (
+      select id, "jobId" from "Delivery"
+      where "routeId" = ${routeId}::uuid and state = 'waiting' and number < newer.number and "nextTryAt" <= ${new Date()}
+      order by number
+      limit 1
+    ) oldest
+    where newer."jobId" = ${jobId}::uuid and newer.state = 'waiting' and newer."nextTryAt" is not null
+      and delivery.id in (newer.id, oldest.id)`;
 }
 
 export async function queueDelivery(
