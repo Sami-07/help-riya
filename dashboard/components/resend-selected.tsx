@@ -23,7 +23,7 @@ import { countResendable, resendDeliveries } from "@/lib/actions";
 import { count } from "@/lib/count";
 import { WorkingButton } from "./working-button";
 
-type Question = Awaited<ReturnType<typeof countResendable>>;
+type Question = Exclude<Awaited<ReturnType<typeof countResendable>>, string>;
 
 const list = new Intl.ListFormat("en-GB");
 const inIndia = (number: number) => number.toLocaleString("en-IN");
@@ -80,8 +80,12 @@ export function ResendSelected({
       setProblem(undefined);
       keepNote?.(undefined);
       try {
-        setQuestion(await countResendable(selection));
-        setIsOpen(true);
+        const answer = await countResendable(selection);
+        if (typeof answer === "string") setProblem(answer);
+        else {
+          setQuestion(answer);
+          setIsOpen(true);
+        }
       } catch {
         setProblem("No answer came back. Try again.");
       }

@@ -5,6 +5,7 @@ import { KeepReading } from "@/components/keep-reading";
 import { Logo } from "@/components/logo";
 import { MenuLink } from "@/components/menu-link";
 import { SaveTimeZone } from "@/components/save-time-zone";
+import { SearchBox } from "@/components/search-box";
 import { SignOutButton } from "@/components/sign-out-button";
 import { StatusLine } from "@/components/status-line";
 import { getAccount, getSendersAndApps, prisma } from "@/lib/account";
@@ -77,8 +78,9 @@ export default keepLastGood(async function DashboardLayout({
       </aside>
       <div className="min-w-0">
         <KeepReading>
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-2 text-sm empty:hidden">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-2 text-sm">
             <StatusLine status={status} />
+            <SearchBox className="ml-auto w-full sm:w-64" />
           </div>
           <main className="p-4">{children}</main>
         </KeepReading>

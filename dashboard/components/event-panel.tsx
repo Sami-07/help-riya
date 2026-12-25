@@ -1,6 +1,7 @@
 import type { findEventPanel } from "database/event-panel";
 import { cn } from "cn";
 import Link from "next/link";
+import type { ReactNode } from "react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Collapsible,
@@ -27,17 +28,13 @@ export function EventPanel({
   event,
   timeZone,
   closeHref,
-  newerHref,
-  olderHref,
-  position,
+  beside,
 }: {
   event: Event;
   timeZone: string;
   closeHref: string;
-  newerHref: string | null;
-  olderHref: string | null;
-  /** For example "3 of 118", or null for an event that the filters leave out. */
-  position: string | null;
+  /** `NewerOlder`, which may come later than the event itself. */
+  beside: ReactNode;
 }) {
   return (
     <SidePanel closeHref={closeHref}>
@@ -57,13 +54,7 @@ export function EventPanel({
         <p className="text-xs break-all text-muted-foreground">
           {event.customer}
         </p>
-        <div className="mt-2 flex items-center justify-end gap-2">
-          {position && (
-            <span className="text-xs text-muted-foreground">{position}</span>
-          )}
-          <Beside href={newerHref}>Newer</Beside>
-          <Beside href={olderHref}>Older</Beside>
-        </div>
+        <div className="mt-2 flex items-center justify-end gap-2">{beside}</div>
       </SheetHeader>
       <Tabs defaultValue="deliveries" className="px-4 pb-28">
         <TabsList>
@@ -127,6 +118,27 @@ export function EventPanel({
         </TabsContent>
       </Tabs>
     </SidePanel>
+  );
+}
+
+export function NewerOlder({
+  newerHref = null,
+  olderHref = null,
+  position,
+}: {
+  newerHref?: string | null;
+  olderHref?: string | null;
+  /** For example "3 of 118". An event that the filters leave out has none. */
+  position?: string | null;
+}) {
+  return (
+    <>
+      {position && (
+        <span className="text-xs text-muted-foreground">{position}</span>
+      )}
+      <Beside href={newerHref}>Newer</Beside>
+      <Beside href={olderHref}>Older</Beside>
+    </>
   );
 }
 

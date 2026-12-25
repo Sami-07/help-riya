@@ -1,67 +1,137 @@
 import { findEventPanel } from "database/event-panel";
 import {
   countEventsByState,
+  endOfSearch,
   findEvents,
   findNewerAndOlder,
   findPlace,
+  prepareSearch,
+  SlowSearch,
 } from "database/events";
 import { findOutageTimes } from "database/outage";
+import { findSearchProblem, readSearch } from "database/event-text";
 import { rules } from "database/rules";
 import { findTestBatch } from "database/test-batch";
 import { cn } from "cn";
 import Link from "next/link";
-import type { ReactNode } from "react";
+import { setTimeout as sleep } from "node:timers/promises";
+import { Suspense, type ReactNode } from "react";
 import { EventList } from "@/components/event-list";
-import { EventPanel } from "@/components/event-panel";
+import { EventPanel, NewerOlder } from "@/components/event-panel";
 import { LinkSpinner } from "@/components/link-spinner";
+import { Message } from "@/components/message";
+import { PageLoading } from "@/components/page-loading";
+import { Settled } from "@/components/settled";
 import { stateWords } from "@/components/state-word";
 import { buttonVariants } from "@/components/ui/button";
-import { getAccount, getSendersAndApps, prisma } from "@/lib/account";
+import {
+  getAccount,
+  getSendersAndApps,
+  prisma,
+  prismaFor,
+} from "@/lib/account";
 import {
   eventsHref,
   filtersOf,
   readEventsAddress,
   SHOWN_AT_A_TIME,
+  type EventsAddress,
 } from "@/lib/events-address";
 import { keepLastGood } from "@/lib/keep-last-good";
 import { when } from "@/lib/when";
 
+/** So long an event waits for its neighbours, so that its buttons do not blink. */
+const WAIT_FOR_NEIGHBOURS_MS = 300;
 const STATES = ["stuck", "waiting", "delivered", "not_sent"] as const;
 
-export default keepLastGood(async function EventsPage({
-  searchParams,
-}: {
+type Props = {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+};
+type Reading = ReturnType<typeof readList>;
+
+/** The list and the panel are read each on its own, so that a slow search never keeps an event from opening. */
+export default async function EventsPage({ searchParams }: Props) {
   const address = readEventsAddress(await searchParams);
-  const { event: openId, show, ...filtered } = address;
-  const { state, app, sender, outage, batch } = filtered;
-  const { id: accountId, timeZone: savedTimeZone } = await getAccount();
-  // The browser's is saved the moment a new account first opens the dashboard.
-  const timeZone = savedTimeZone ?? "UTC";
+  const { event: openId, search } = address;
+  const problem = search && findSearchProblem(search);
+  if (problem)
+    return (
+      <Message>
+        <span className="text-foreground">{problem}</span>
+      </Message>
+    );
+  const reading = readList(address);
+  // Whoever waits for it tells about its failure.
+  reading.catch(() => undefined);
+  return (
+    <>
+      {openId && (
+        <OpenEvent address={address} openId={openId} reading={reading} />
+      )}
+      <Suspense fallback={<PageLoading />}>
+        <Settled
+          address={eventsHref({ ...address, event: undefined })}
+          coming={List({ address, reading })}
+        />
+      </Suspense>
+    </>
+  );
+}
+
+async function readList(address: EventsAddress) {
+  const searchUntil = endOfSearch();
+  const { id: accountId } = await getAccount();
   const olderThan = address.olderThan
     ? await findPlace(prisma, accountId, address.olderThan)
     : null;
   const filters = { ...filtersOf(address), ...(olderThan && { olderThan }) };
-  const [
-    { senders, apps },
-    { count, events },
-    perState,
-    sent,
-    times,
-    open,
-    beside,
-  ] = await Promise.all([
-    getSendersAndApps(),
-    findEvents(prisma, accountId, filters, show),
-    countEventsByState(prisma, accountId, filters),
-    batch ? findTestBatch(prisma, accountId, batch) : null,
-    outage ? findOutageTimes(prisma, accountId, outage, timeZone) : null,
-    openId ? findEventPanel(prisma, accountId, openId, timeZone) : null,
-    openId ? findNewerAndOlder(prisma, accountId, filters, openId) : null,
-  ]);
-  const hrefTo = (event: string | null | undefined) =>
-    event ? eventsHref({ ...address, event }) : null;
+  const reader = prismaFor(filters);
+  const inTime = { ...filters, searchUntil };
+  const prepared = await prepareSearch(reader, accountId, inTime);
+  const list = findEvents(reader, accountId, prepared, address.show);
+  list.catch(() => undefined);
+  return { olderThan, filters, reader, prepared, list };
+}
+
+const readTimeZone = async () => {
+  const { id: accountId, timeZone } = await getAccount();
+  // The browser's is saved the moment a new account first opens the dashboard.
+  return { accountId, timeZone: timeZone ?? "UTC" };
+};
+
+const listOf = (address: EventsAddress) => ({
+  ...address,
+  event: undefined,
+  show: undefined,
+});
+
+const List = keepLastGood(EventsListed, {
+  keyOf: ({ address }) => eventsHref(listOf(address)),
+});
+
+async function EventsListed({
+  address,
+  reading,
+}: {
+  address: EventsAddress;
+  reading: Reading;
+}) {
+  const { event: openId } = address;
+  const filtered = listOf(address);
+  const { state, app, sender, outage, batch } = filtered;
+  const search = address.search && readSearch(address.search);
+  const { accountId, timeZone } = await readTimeZone();
+  const { olderThan, filters, reader, prepared, list } = await reading;
+  const hasOtherFilters =
+    state || app || sender || outage || batch || olderThan;
+  const [{ senders, apps }, { count, events }, perState, sent, times] =
+    await Promise.all([
+      getSendersAndApps(),
+      list,
+      countEventsByState(reader, accountId, prepared),
+      batch ? findTestBatch(prisma, accountId, batch) : null,
+      outage ? findOutageTimes(prisma, accountId, outage, timeZone) : null,
+    ]);
   const left = count - events.length;
   const next = Math.min(
     SHOWN_AT_A_TIME,
@@ -128,6 +198,13 @@ export default keepLastGood(async function EventsPage({
             Waited {times ?? "in an outage"} ×
           </Chip>
         )}
+        {search && (
+          <Chip href={eventsHref({ ...filtered, search: undefined })} isOn>
+            <span className="flex gap-1">
+              <span className="truncate">“{search}”</span>×
+            </span>
+          </Chip>
+        )}
       </nav>
       <EventList
         // Other filters, and the next part of the list, start with nothing ticked.
@@ -148,9 +225,11 @@ export default keepLastGood(async function EventsPage({
         filters={filters}
         openId={openId}
         emptyText={
-          state || app || sender || outage || batch || olderThan
-            ? "No event matches these filters."
-            : "No events yet. Each one shows here as soon as a sender sends it."
+          search
+            ? `Nothing found for “${search}”${hasOtherFilters ? " with the other filters on" : ""}. Search looks through all of each event, and finds an event by its full ID. Try a shorter part of the text.`
+            : hasOtherFilters
+              ? "No event matches these filters."
+              : "No events yet. Each one shows here as soon as a sender sends it."
         }
       />
       {next > 0 && (
@@ -176,23 +255,95 @@ export default keepLastGood(async function EventsPage({
           <LinkSpinner />
         </Link>
       )}
-      {open && (
-        <EventPanel
-          event={open}
-          timeZone={timeZone}
-          closeHref={eventsHref({ ...address, event: undefined })}
-          newerHref={hrefTo(beside?.newer)}
-          olderHref={hrefTo(beside?.older)}
-          position={
-            beside?.place
-              ? `${beside.place.toLocaleString("en-IN")} of ${count.toLocaleString("en-IN")}`
-              : null
-          }
-        />
-      )}
     </div>
   );
+}
+
+const OpenEvent = keepLastGood(EventOpened, {
+  keyOf: ({ openId }) => openId,
+  orElse: (
+    <p role="status" className="mb-4 text-sm text-trouble">
+      The event could not be read. Trying again.
+    </p>
+  ),
 });
+
+async function EventOpened({
+  address,
+  openId,
+  reading,
+}: {
+  address: EventsAddress;
+  openId: string;
+  reading: Reading;
+}) {
+  const { accountId, timeZone } = await readTimeZone();
+  const beside = findBeside(accountId, openId, reading);
+  const [open, isBesideThere] = await Promise.all([
+    findEventPanel(prisma, accountId, openId, timeZone),
+    Promise.race([
+      beside.then(() => true),
+      sleep(WAIT_FOR_NEIGHBOURS_MS, false),
+    ]),
+  ]);
+  return (
+    open && (
+      <EventPanel
+        event={open}
+        timeZone={timeZone}
+        closeHref={eventsHref({ ...address, event: undefined })}
+        beside={
+          // With the key of another event it does not wait for the old one's neighbours to be replaced.
+          <Suspense
+            key={isBesideThere ? "there" : openId}
+            fallback={<NewerOlder />}
+          >
+            <Neighbours address={address} beside={beside} />
+          </Suspense>
+        }
+      />
+    )
+  );
+}
+
+async function Neighbours({
+  address,
+  beside,
+}: {
+  address: EventsAddress;
+  beside: ReturnType<typeof findBeside>;
+}) {
+  const found = await beside;
+  const hrefTo = (event: string | null | undefined) =>
+    event ? eventsHref({ ...address, event }) : null;
+  return (
+    <NewerOlder
+      newerHref={hrefTo(found?.newer)}
+      olderHref={hrefTo(found?.older)}
+      position={
+        found?.place
+          ? `${found.place.toLocaleString("en-IN")} of ${found.count.toLocaleString("en-IN")}`
+          : null
+      }
+    />
+  );
+}
+
+/** Null when they could not be read. The event itself opens all the same. */
+async function findBeside(accountId: string, openId: string, reading: Reading) {
+  try {
+    const { reader, prepared, list } = await reading;
+    const [beside, { count }] = await Promise.all([
+      findNewerAndOlder(reader, accountId, prepared, openId),
+      list,
+    ]);
+    return { ...beside, count };
+  } catch (error) {
+    if (!(error instanceof SlowSearch))
+      console.error("The events beside the open one could not be read:", error);
+    return null;
+  }
+}
 
 function Chip({
   href,
@@ -209,13 +360,14 @@ function Chip({
       prefetch={false}
       aria-current={isOn ? "true" : undefined}
       className={cn(
-        "max-w-full truncate rounded-full border px-2.5 py-0.5 text-xs whitespace-nowrap",
+        "flex max-w-full items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs whitespace-nowrap",
         isOn
           ? "border-foreground bg-foreground text-background"
           : "hover:bg-muted",
       )}
     >
-      {children}
+      <span className="truncate">{children}</span>
+      <LinkSpinner />
     </Link>
   );
 }

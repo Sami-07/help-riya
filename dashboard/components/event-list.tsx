@@ -101,7 +101,7 @@ export function EventList({
         )}
       </div>
       {rows.length === 0 && (
-        <p className="rounded-lg border px-4 py-10 text-center text-sm text-muted-foreground">
+        <p className="rounded-lg border px-4 py-10 text-center text-sm break-words text-muted-foreground">
           {emptyText}
         </p>
       )}

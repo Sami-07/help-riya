@@ -14,6 +14,7 @@ const address = z.object({
   batch: z.uuid().optional().catch(undefined),
   olderThan: z.uuid().optional().catch(undefined),
   outage: z.uuid().optional().catch(undefined),
+  search: z.string().min(1).optional().catch(undefined),
   event: z.uuid().optional().catch(undefined),
   show: z.coerce.number().int().positive().catch(SHOWN_AT_A_TIME),
 });
@@ -28,12 +29,14 @@ export const filtersOf = ({
   sender,
   batch,
   outage,
+  search,
 }: EventsAddress): EventFilters => ({
   state,
   appId: app,
   senderId: sender,
   testBatchId: batch,
   outageId: outage,
+  search,
 });
 
 /** The Events page with these filters, for example `{ state: "stuck", app: app.id }`. */

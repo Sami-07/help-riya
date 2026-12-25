@@ -6,7 +6,7 @@ import { findHomeTable } from "database/home-table";
 import { findBesideInOutage } from "database/outage";
 import { findOutagePanel } from "database/outage-panel";
 import Link from "next/link";
-import { EventPanel } from "@/components/event-panel";
+import { EventPanel, NewerOlder } from "@/components/event-panel";
 import { HomeRows } from "@/components/home-rows";
 import { HomeTable } from "@/components/home-table";
 import { OutagePanel } from "@/components/outage-panel";
@@ -92,12 +92,16 @@ export default keepLastGood(async function Home({
           event={event}
           timeZone={timeZone}
           closeHref={homeHref({ outage: outage?.id, show })}
-          newerHref={hrefTo(beside?.newer)}
-          olderHref={hrefTo(beside?.older)}
-          position={
-            beside?.place
-              ? `${beside.place.toLocaleString("en-IN")} of ${beside.count.toLocaleString("en-IN")}`
-              : null
+          beside={
+            <NewerOlder
+              newerHref={hrefTo(beside?.newer)}
+              olderHref={hrefTo(beside?.older)}
+              position={
+                beside?.place
+                  ? `${beside.place.toLocaleString("en-IN")} of ${beside.count.toLocaleString("en-IN")}`
+                  : null
+              }
+            />
           }
         />
       )}
