@@ -15,7 +15,7 @@ import {
 } from "database/controls";
 import { openQueue } from "database/open-queue";
 import { findOutages } from "database/outage";
-import { countResendable, resendDeliveries } from "database/resend";
+import { countResendable, resendCounted } from "database/resend";
 import { rules } from "database/rules";
 import pg from "pg";
 import { afterAll, expect, onTestFinished, test, vi } from "vitest";
@@ -1748,13 +1748,11 @@ test("the page offers to re-send exactly the stuck events of the senders that ar
   expect(countStuckToResend(page)).toBe(3);
 
   app.switch = "working";
-  const { deliveryIds, askedAt } = await countResendable(
-    prisma,
-    owner.accountId,
-    { filters: { state: "stuck", appId: owner.appId } },
-  );
-  expect(deliveryIds).toHaveLength(3);
-  await resendDeliveries(prisma, queue, owner.accountId, deliveryIds, askedAt);
+  const question = await countResendable(prisma, owner.accountId, {
+    filters: { state: "stuck", appId: owner.appId },
+  });
+  expect(question.apps).toMatchObject([{ count: 3 }]);
+  await resendCounted(prisma, queue, owner.accountId, question.id);
   await owner.finished();
   expect(await owner.page()).toMatchObject({
     stuck: 2,

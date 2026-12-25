@@ -9,7 +9,7 @@ import {
 } from "database/controls";
 import { findHome, findStatusLine } from "database/home";
 import { openQueue } from "database/open-queue";
-import { countResendable, resendDeliveries } from "database/resend";
+import { countResendable, resendCounted } from "database/resend";
 import { rules } from "database/rules";
 import { afterAll, expect, test, vi } from "vitest";
 import { apps, pool, prisma, runWorker, sendTo, until } from "./event-path.ts";
@@ -83,12 +83,8 @@ async function openHome(...urls: string[]) {
     /** Presses "Re-send all" on the row of an app, and returns the count that the question states. */
     resendAll: async (appId: string) => {
       const selection = { filters: { state: "stuck" as const, appId } };
-      const { apps, deliveryIds, askedAt } = await countResendable(
-        prisma,
-        accountId,
-        selection,
-      );
-      await resendDeliveries(prisma, queue, accountId, deliveryIds, askedAt);
+      const { apps, id } = await countResendable(prisma, accountId, selection);
+      await resendCounted(prisma, queue, accountId, id);
       return apps.map(({ app, count }) => [app.name, count]);
     },
   };

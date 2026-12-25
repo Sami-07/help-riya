@@ -1,6 +1,5 @@
 import type { findEventPanel } from "database/event-panel";
 import { cn } from "cn";
-import Link from "next/link";
 import type { ReactNode } from "react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
@@ -15,11 +14,13 @@ import {
 } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { when } from "@/lib/when";
-import { LinkSpinner } from "./link-spinner";
+import { CannotResend } from "./cannot-resend";
+import { WaitingLink } from "./waiting-link";
 import { Payload } from "./payload";
 import { ResendOne } from "./resend-one";
 import { SidePanel } from "./side-panel";
 import { StateWord } from "./state-word";
+import { TimesInMono } from "./times-in-mono";
 
 type Event = NonNullable<Awaited<ReturnType<typeof findEventPanel>>>;
 type Delivery = Event["deliveries"][number];
@@ -28,11 +29,14 @@ export function EventPanel({
   event,
   timeZone,
   closeHref,
+  failureHref,
   beside,
 }: {
   event: Event;
   timeZone: string;
   closeHref: string;
+  /** The panel of the outage it was opened from. */
+  failureHref?: string | undefined;
   /** `NewerOlder`, which may come later than the event itself. */
   beside: ReactNode;
 }) {
@@ -46,15 +50,28 @@ export function EventPanel({
           ) : (
             "this event"
           )}
-          , arrived {when(event.receivedAt, timeZone)}
+          , arrived{" "}
+          <TimesInMono>{when(event.receivedAt, timeZone)}</TimesInMono>
         </SheetDescription>
         <SheetTitle className="break-words">
           {event.title ?? "Event"}
         </SheetTitle>
         <p className="text-xs break-all text-muted-foreground">
           {event.customer}
+          {event.orderNumber && `, order ${event.orderNumber}`}
         </p>
-        <div className="mt-2 flex items-center justify-end gap-2">{beside}</div>
+        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+          {failureHref && (
+            <WaitingLink
+              href={failureHref}
+              scroll={false}
+              className="inline-flex items-center gap-1.5 underline underline-offset-2"
+            >
+              Back to the failure
+            </WaitingLink>
+          )}
+          <div className="ml-auto flex items-center gap-2">{beside}</div>
+        </div>
       </SheetHeader>
       <Tabs defaultValue="deliveries" className="px-4 pb-28">
         <TabsList>
@@ -150,16 +167,14 @@ function Beside({ href, children }: { href: string | null; children: string }) {
       </Button>
     );
   return (
-    <Link
+    <WaitingLink
       href={href}
       replace
-      prefetch={false}
       scroll={false}
       className={buttonVariants({ size: "xs", variant: "outline" })}
     >
       {children}
-      <LinkSpinner />
-    </Link>
+    </WaitingLink>
   );
 }
 
@@ -180,20 +195,15 @@ function DeliveryBlock({
             {isRouteOn ? (
               <ResendOne deliveryId={id} isStuck={state === "stuck"} />
             ) : (
-              <>
-                <span className="text-muted-foreground">
-                  You turned off {route}. Turn it on to re-send.
-                </span>
-                <Button size="xs" variant="outline" disabled>
-                  Re-send
-                </Button>
-              </>
+              <CannotResend size="xs">
+                Can&apos;t re-send. You turned off {route}.
+              </CannotResend>
             )}
           </div>
         )}
       </div>
       <ol className="space-y-1.5">
-        {history.map(({ at, words, ms, replyText, isResult }) => (
+        {history.map(({ at, words, ms, replyText, aboutReply, isResult }) => (
           <li
             key={`${String(at.getTime())} ${words}`}
             className="grid grid-cols-[4.25rem_minmax(0,1fr)] gap-x-3 text-sm"
@@ -211,7 +221,7 @@ function DeliveryBlock({
                   !isResult && "text-muted-foreground",
                 )}
               >
-                {words}
+                <TimesInMono>{words}</TimesInMono>
                 {ms !== null && (
                   <span className="text-muted-foreground">
                     {" "}
@@ -219,6 +229,9 @@ function DeliveryBlock({
                   </span>
                 )}
               </p>
+              {aboutReply && (
+                <p className="text-xs text-muted-foreground">{aboutReply}</p>
+              )}
               {replyText && (
                 <Collapsible>
                   <CollapsibleTrigger

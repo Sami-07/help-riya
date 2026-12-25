@@ -97,10 +97,14 @@ await boss.work(
   MESSAGE_QUEUE,
   { pollingIntervalSeconds: 1, notifyPollingIntervalSeconds: 5 },
   // The next look does what this one did not.
-  () =>
-    lookForMessages(prisma).catch((error: unknown) => {
+  async () => {
+    await lookForMessages(prisma).catch((error: unknown) => {
       console.error("The look for due messages failed:", error);
-    }),
+    });
+    await clearOldQuestions().catch((error: unknown) => {
+      console.error("The old re-send questions were not cleared:", error);
+    });
+  },
 );
 await boss.schedule(
   MESSAGE_QUEUE,
@@ -130,6 +134,14 @@ while (!stopping.signal.aborted) {
     console.error("The look for dead jobs failed:", error);
   }
   await sleep(LOOK_FOR_DEAD_JOBS_EVERY_MS, undefined, { ref: false });
+}
+
+/** The dashboard forgets a re-send that was cancelled. This is for the rest, such as a page that was closed. */
+async function clearOldQuestions() {
+  const age = rules.resendQuestionClearedAfterSeconds * 1000;
+  await prisma.resendQuestion.deleteMany({
+    where: { askedAt: { lt: new Date(Date.now() - age) } },
+  });
 }
 
 async function stop() {

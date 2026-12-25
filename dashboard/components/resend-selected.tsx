@@ -19,7 +19,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { countResendable, resendDeliveries } from "@/lib/actions";
+import { cancelResend, countResendable, resendCounted } from "@/lib/actions";
 import { count } from "@/lib/count";
 import { WorkingButton } from "./working-button";
 
@@ -47,15 +47,19 @@ export function KeepResendNote({ children }: { children: ReactNode }) {
   );
 }
 
-/** Asks how many events go to each app, and then sends exactly those. */
+/** Asks how many events go to each app, and then sends exactly those. One event alone goes out without the question. */
 export function ResendSelected({
   number,
+  ticked = number,
   selection,
   onSent,
   size = "sm",
   children = `Re-send ${number.toLocaleString("en-IN")}`,
 }: {
+  /** The events that go to one app or more. */
   number: number;
+  /** All that she ticked, also the ones that cannot go. */
+  ticked?: number;
   selection: Selection;
   onSent?: () => void;
 } & Pick<ComponentProps<typeof Button>, "size" | "children">) {
@@ -65,8 +69,9 @@ export function ResendSelected({
   const [isCounting, startCounting] = useTransition();
   const [isSending, startSending] = useTransition();
   const keepNote = useContext(KeepNote);
-  const { apps = [], limit } = question ?? {};
+  const { apps = [] } = question ?? {};
   const asked = apps.reduce((sum, app) => sum + app.count, 0);
+  const leavesSomeOut = asked === 0 || apps.some(({ count }) => count < ticked);
   const paused = apps.flatMap(({ app }) =>
     app.isPausedByOwner ? [app.name] : [],
   );
@@ -84,20 +89,27 @@ export function ResendSelected({
         if (typeof answer === "string") setProblem(answer);
         else {
           setQuestion(answer);
-          setIsOpen(true);
+          const [only, ...others] = answer.apps;
+          if (number === 1 && only?.count === 1 && others.length === 0)
+            send(answer.id, 1);
+          else setIsOpen(true);
         }
       } catch {
         setProblem("No answer came back. Try again.");
       }
     });
   };
-  const send = () => {
+  const close = () => {
+    setIsOpen(false);
     if (!question) return;
+    // The worker clears the ones that this does not reach.
+    cancelResend(question.id).catch(() => undefined);
+  };
+  const send = (questionId: string, asked: number) => {
     startSending(async () => {
       setProblem(undefined);
       try {
-        const { deliveryIds, askedAt } = question;
-        const resent = await resendDeliveries(deliveryIds, askedAt);
+        const resent = await resendCounted(questionId);
         onSent?.();
         const note = `${inIndia(resent)} of ${inIndia(asked)} re-sent. The other ${inIndia(asked - resent)} had been re-sent already or had changed in the meantime.${aboutPaused}`;
         if (resent === asked) setIsOpen(false);
@@ -121,8 +133,8 @@ export function ResendSelected({
       {number > 0 && (
         <WorkingButton
           size={size}
-          isWorking={isCounting}
-          workingText="Counting"
+          isWorking={isCounting || (isSending && !isOpen)}
+          workingText={number === 1 ? "Re-sending" : "Counting"}
           onClick={ask}
         >
           {children}
@@ -136,7 +148,7 @@ export function ResendSelected({
       <Dialog
         open={isOpen}
         onOpenChange={(open) => {
-          if (!isSending) setIsOpen(open);
+          if (!open && !isSending) close();
         }}
       >
         <DialogContent>
@@ -149,12 +161,12 @@ export function ResendSelected({
                   : "None of these can be re-sent"}
             </DialogTitle>
             <DialogDescription>
-              {limit &&
-                `One re-send takes at most ${inIndia(limit)}, so this takes the ones that finished longest ago. `}
               {asked > 0 &&
                 "Each one goes back into normal sending with a fresh 5 tries. It keeps the same event ID, so the app can skip any it has already handled. "}
               {!problem &&
-                `Events that are still on their way, or turned off for an app, are left out.${aboutPaused}`}
+                leavesSomeOut &&
+                "Events that are still on their way, or turned off for an app, are left out."}
+              {!problem && aboutPaused}
             </DialogDescription>
           </DialogHeader>
           {problem && (
@@ -173,7 +185,9 @@ export function ResendSelected({
               <WorkingButton
                 isWorking={isSending}
                 workingText="Re-sending"
-                onClick={send}
+                onClick={() => {
+                  if (question) send(question.id, asked);
+                }}
               >
                 {/* With more apps the sum counts an event once for each. */}
                 Re-send {apps.length === 1 && count(asked, "event")}

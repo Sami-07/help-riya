@@ -23,6 +23,8 @@ export function titleOf(
       const amount = money(body, "amount_refunded");
       return amount ? `${amount} refunded` : "Payment refunded";
     }
+    case "stripe refund.created":
+      return `Refund${of(money(body, "amount"))} created`;
     case "shopify orders/create":
       return `${order(body)} created`;
     case "shopify orders/updated":
@@ -60,6 +62,22 @@ export function customerOf(
   return "no email in this event";
 }
 
+/** The number of the order it is about, such as "#1042". Stripe has no field for it, and shops put it in the metadata. */
+export function orderNumberOf(
+  { sender, type }: { sender: { kind: SenderKind }; type: string | null },
+  bodyText: string | null,
+) {
+  if (bodyText === null) return null;
+  const isOrder = sender.kind === "shopify" && type?.startsWith("orders/");
+  if (sender.kind !== "stripe" && !isOrder) return null;
+  const number = at(
+    readJson(bodyText),
+    isOrder ? "name" : "data.object.metadata.order_id",
+  );
+  if (typeof number !== "string" || !number) return null;
+  return /^\d+$/.test(number) ? `#${number}` : number;
+}
+
 const of = (amount: string | null) => (amount ? ` of ${amount}` : "");
 
 function money(body: unknown, field: string) {
@@ -87,7 +105,9 @@ function push(body: unknown) {
   if (typeof ref !== "string" || !ref.startsWith("refs/heads/")) return null;
   const branch = ref.slice("refs/heads/".length);
   if (at(body, "deleted") === true) return `Branch ${branch} deleted`;
+  if (branch !== at(body, "repository.default_branch"))
+    return `Code pushed to another branch: ${branch}`;
   const message = at(body, "head_commit.message");
   const [firstLine] = typeof message === "string" ? message.split("\n") : [];
-  return `Code ${branch === at(body, "repository.default_branch") ? "merged into" : "pushed to"} ${branch}${firstLine ? `: '${firstLine}'` : ""}`;
+  return `Code merged into ${branch}${firstLine ? `: '${firstLine}'` : ""}`;
 }

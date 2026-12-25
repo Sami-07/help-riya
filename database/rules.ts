@@ -11,7 +11,6 @@ export const rules = {
   deliveriesPerCatchUpStep: 1_000,
   // The dashboard turns a route off in such steps. When it stops in the middle, the worker does the rest.
   secondsBeforeWorkerClears: 30,
-  deliveriesPerResend: 10_000,
   openTriesPerApp: 3,
   openTriesInTotal: 33,
   secondsPerMinuteOfWait: 60,
@@ -26,6 +25,9 @@ export const rules = {
   askResendAgainAfterSeconds: 30,
   // Resend forgets an idempotency key after 24 hours, and would then send the email a second time.
   stopAskingResendAfterSeconds: 23 * 60 * 60,
+  // All events of a very large account would take longer than one query may.
+  eventsCountedAtOnce: 10_000,
+  resendQuestionClearedAfterSeconds: 24 * 60 * 60,
   testAppSlowSeconds: 5,
   testAppTooSlowSeconds: 15,
   // An open page reads them all again every 5 seconds.

@@ -287,6 +287,7 @@ export default keepLastGood(async function AppPage({
           event={event}
           timeZone={zone}
           closeHref={homeHref({ app: app.id, outage: outage.id, show })}
+          failureHref={homeHref({ app: app.id, outage: outage.id, show })}
           beside={
             <NewerOlder
               newerHref={hrefTo(beside?.newer)}

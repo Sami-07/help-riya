@@ -296,7 +296,7 @@ test.each<{
   {
     sample: "code_pushed",
     type: "push",
-    title: "Code pushed to refund-rounding: 'fix refund rounding'",
+    title: "Code pushed to another branch: refund-rounding",
     id: UUID,
     found: {
       ref: "refs/heads/refund-rounding",
