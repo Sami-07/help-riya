@@ -6,17 +6,17 @@ import {
   type RouteJob,
 } from "database/queue";
 import { endOutageIfOver } from "database/outage";
+import { lockRoute, secondsChecked } from "database/route";
 import { rules } from "database/rules";
 import { fromPrisma, type Job, type PgBoss } from "pg-boss";
 import {
   catchUp,
   hold,
-  lockRoute,
+  markNotSent,
   pause,
   queueCheck,
   queueDelivery,
   resume,
-  secondsPaused,
 } from "./route.ts";
 import { send } from "./send.ts";
 
@@ -28,7 +28,7 @@ const TRANSACTION = { maxWait: 5_000, timeout: 5_000 };
 
 const TO_SEND = {
   event: { select: { id: true, receivedAt: true, body: true, headers: true } },
-  app: { select: { url: true } },
+  app: { select: { url: true, pausedByOwnerAt: true } },
 } satisfies Prisma.DeliveryInclude;
 
 // The tries this worker is sending, or whose reply it is still saving, by the ID of their job.
@@ -118,20 +118,25 @@ async function startNormal(
     include: TO_SEND,
   });
   if (!delivery) return null;
-  const isPaused = route.state === "paused";
+  const isPaused =
+    route.state === "paused" || delivery.app.pausedByOwnerAt !== null;
   const open = await tx.try.findFirst({ where: { deliveryId, outcome: null } });
   const notSent = open && unsent.has(open.id) ? open : null;
-  // The route was paused after the open try started, so this is as a late failure: the catch-up passed it over.
-  const isLate = open !== null && open.pauseNumber !== route.pauseNumber;
+  // The route was paused after the open try started, or the owner ended the pause that the open check belongs to. So
+  // this is as a late failure: the catch-up passed it over.
+  const isLate =
+    open !== null &&
+    (open.pauseNumber !== route.pauseNumber || open.kind === "check");
   const triesLeft = isLate
     ? rules.triesPerDelivery
     : delivery.triesLeft + (notSent ? 1 : 0);
-  if (open && (isPaused || !notSent))
-    await closeOpenTry(
-      tx,
-      open.id,
-      isPaused || triesLeft === 0 ? "" : " Sent again.",
-    );
+  const goesOut = route.isOn && !isPaused && triesLeft > 0;
+  if (open && !(notSent && goesOut))
+    await closeOpenTry(tx, open.id, goesOut ? " Sent again." : "");
+  if (!route.isOn) {
+    await markNotSent(tx, deliveryId, route);
+    return null;
+  }
   if (isPaused) {
     await hold(tx, deliveryId, route);
     return null;
@@ -178,7 +183,14 @@ async function startRouteStep(
 ) {
   const route = await lockRoute(tx, routeId);
   // Only the job that the route expects may change it.
-  if (route.jobId !== jobId) return null;
+  if (route.jobId !== jobId) {
+    // The owner changed the route while this check was out, and its worker stopped before the reply was saved.
+    const lost = await tx.delivery.findFirst({
+      where: { routeId, state: "waiting", jobId },
+      select: { id: true },
+    });
+    return lost && startNormal(tx, jobId, lost.id);
+  }
   if (route.state === "paused") return startCheck(tx, boss, route);
   await catchUp(tx, boss, route, catchUpAfter);
   return null;
@@ -201,7 +213,7 @@ async function startCheck(
           },
           include: { delivery: { include: TO_SEND } },
         });
-  const stops = secondsPaused(route) >= rules.checkingStopsAfterSeconds;
+  const stops = secondsChecked(route) >= rules.checkingStopsAfterSeconds;
   if (open) {
     if (unsent.has(open.id) && !stops)
       return openTry(tx, "check", route, open.delivery, open.id);
@@ -272,7 +284,7 @@ async function openTry(
   notSentId?: string,
 ) {
   const { pauseNumber } = route;
-  const start = { pauseNumber, startedAt: new Date() };
+  const start = { kind, pauseNumber, startedAt: new Date() };
   const select = { id: true };
   const { id: tryId } = notSentId
     ? await tx.try.update({ where: { id: notSentId }, data: start, select })
@@ -280,7 +292,7 @@ async function openTry(
         data: {
           ...start,
           deliveryId: delivery.id,
-          kind,
+          routeId: route.id,
           resend: delivery.resentAt.length,
         },
         select,
@@ -315,7 +327,8 @@ function finish(
         where,
         data: { state: "delivered", finishedAt, jobId: null },
       });
-      if (kind === "check") await resume(tx, boss, route);
+      if (!isLate && kind === "check" && route.state === "paused")
+        await resume(tx, boss, route);
       else if (!isLate && route.failuresInARow > 0)
         await tx.route.update({
           where: { id: route.id },
@@ -325,11 +338,16 @@ function finish(
       return;
     }
 
-    if (kind === "check") {
+    if (!route.isOn) {
+      await markNotSent(tx, delivery.id, route);
+      return;
+    }
+    if (kind === "check" && !isLate && route.state === "paused") {
       await queueCheck(tx, boss, route, result.startedAt);
       return;
     }
-    if (isLate) {
+    // A check that is not late belongs to a pause that the owner has ended.
+    if (isLate || kind === "check") {
       if (route.state === "paused") await hold(tx, delivery.id, route);
       else await queueDelivery(tx, boss, delivery, rules.triesPerDelivery, 0);
       return;

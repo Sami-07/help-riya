@@ -1,12 +1,14 @@
 "use server";
 
 import * as account from "database/account";
+import { findUrlProblem } from "database/app-url";
 import type { TestAppSwitch } from "database/client";
+import * as controls from "database/controls";
 import * as testApp from "database/test-app";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
-import { getAccount, prisma } from "./account";
+import { getAccount, prisma, queue } from "./account";
 import { getReceiverUrl } from "./receiver-url";
 
 const name = z
@@ -15,32 +17,28 @@ const name = z
   .min(1, "Type a name.")
   .max(80, "The name can have at most 80 characters.");
 const url = z
-  .url({
-    protocol: /^https?$/,
-    error: "Type the whole URL, starting with https://",
-    // The checks below read it as a URL.
-    abort: true,
-  })
-  .refine((text) => {
-    const { username, password } = new URL(text);
-    return !username && !password;
-  }, "The URL can't have a user name or password in it.")
-  .refine(
-    (text) => !account.isOnReceiver(getReceiverUrl(), text),
-    "This is a receiving URL of Catchup. Type the URL of your own app here.",
-  );
-const unticked = z.array(z.string());
+  .string()
+  .trim()
+  .superRefine((text, context) => {
+    const problem = findUrlProblem(text, getReceiverUrl());
+    if (problem) context.addIssue(problem);
+  });
+const senderIds = z.array(z.string());
 const newSender = z.object({
   kind: z.enum(["stripe", "shopify", "github", "other"]),
   name,
-  unticked,
+  unticked: senderIds,
 });
 const newApp = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("own_url"), name, url, unticked }),
-  z.object({ kind: z.literal("test_app"), name, unticked }),
+  z.object({ kind: z.literal("own_url"), name, url, unticked: senderIds }),
+  z.object({ kind: z.literal("test_app"), name, unticked: senderIds }),
 ]);
-// A test app has no field for its address.
-const appChange = z.object({ name, url: url.optional() });
+const appChange = z.object({
+  name,
+  // A test app has no field for its address.
+  url: url.optional(),
+  minutesBeforeFailingMessage: z.coerce.number(),
+});
 const switchPosition = z.enum(["working", "slow", "too_slow", "failing"]);
 const timeZone = z.string().refine((text) => {
   try {
@@ -103,7 +101,29 @@ export async function changeApp(appId: string, form: FormData) {
   const { id: accountId } = await getAccount();
   const { data, error } = appChange.safeParse(Object.fromEntries(form));
   if (error) return firstProblem(error);
-  await account.changeApp(prisma, accountId, appId, data);
+  await controls.updateApp(prisma, accountId, appId, data);
+  for (const senderId of senderIds.parse(form.getAll("unticked")))
+    await controls.turnRouteOff(prisma, queue, accountId, appId, senderId);
+  for (const senderId of senderIds.parse(form.getAll("ticked")))
+    await controls.turnRouteOn(prisma, accountId, appId, senderId);
+  revalidatePath("/", "layout");
+}
+
+export async function pauseApp(appId: string) {
+  const { id: accountId } = await getAccount();
+  await controls.pauseApp(prisma, queue, accountId, appId);
+  revalidatePath("/", "layout");
+}
+
+export async function resumeApp(appId: string) {
+  const { id: accountId } = await getAccount();
+  await controls.resumeApp(prisma, queue, accountId, appId);
+  revalidatePath("/", "layout");
+}
+
+export async function tryAppNow(appId: string) {
+  const { id: accountId } = await getAccount();
+  await controls.tryAppNow(prisma, queue, accountId, appId);
   revalidatePath("/", "layout");
 }
 

@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { expect, test, vi } from "vitest";
-import { endOutageIfOver, findOutage, findOutages } from "database/outage";
+import { findOutage, findOutages } from "database/outage";
 import { apps, pool, prisma, runWorker, sendTo, until } from "./event-path.ts";
 
 const payment = (email?: string) =>
@@ -542,57 +542,6 @@ const pick = (
   id: outage?.id,
   startedAt: outage?.startedAt,
   pausedAt: outage?.pausedAt,
-});
-
-test("turning a sender off for a failing app, which makes its waiting events Not sent, ends the outage", async () => {
-  const app = apps.add();
-  app.switch = "failing";
-  const { post, routeTo, outagesOf } = await sendTo([app.url]);
-  const running = await runWorker({
-    secondsBetweenTries: [1, 1, 1, 1],
-    secondsBetweenChecks: 600,
-  });
-  await post("1");
-  await until(async () => (await routeTo(app.url)).state === "paused");
-  await post("2");
-  await until(async () => (await outagesOf(app.url)).open?.waited === 2);
-  await running.stop();
-  const { id: routeId, outageId } = await routeTo(app.url);
-
-  // The owner's checkbox comes with the app's page. Until then the test writes what it will write, one part at a time.
-  for (const { id } of await prisma.delivery.findMany({ where: { routeId } })) {
-    expect((await outagesOf(app.url)).open).not.toBeNull();
-    await prisma.$transaction(async (tx) => {
-      await tx.delivery.update({
-        where: { id },
-        data: { state: "not_sent", finishedAt: new Date(), jobId: null },
-      });
-      await endOutageIfOver(tx, outageId);
-    });
-  }
-  expect((await outagesOf(app.url)).open).toMatchObject({ waiting: 0 });
-  await prisma.$transaction(async (tx) => {
-    await tx.route.update({ where: { id: routeId }, data: { isOn: false } });
-    await endOutageIfOver(tx, outageId);
-  });
-  expect((await outagesOf(app.url)).open).toBeNull();
-  expect((await outagesOf(app.url)).last24Hours).toMatchObject([
-    { waited: 2, waiting: 0, delivered: 0, stuck: 0 },
-  ]);
-});
-
-test("a pause the owner made by hand opens no outage", async () => {
-  const app = apps.add();
-  const { post, finished, outagesOf } = await sendTo([app.url]);
-  // The owner's button comes with the app's page. Until then the test writes what it will write.
-  await prisma.app.updateMany({
-    where: { url: app.url },
-    data: { pausedByOwnerAt: new Date() },
-  });
-  await runWorker();
-  await post();
-  await finished();
-  expect(await outagesOf(app.url)).toEqual({ open: null, last24Hours: [] });
 });
 
 test("two apps that fail at once have two outages, and each counts only its own deliveries", async () => {

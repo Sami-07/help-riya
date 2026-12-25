@@ -255,7 +255,7 @@ test("replies that come after the pause are saved on their tries and change noth
   const { lastReply, ...route } = await routeTo(app.url);
   expect(route).toMatchObject({ state: "paused", failuresInARow: 3, held: 4 });
   // One of the 5 that were held is Delivered by now.
-  expect(atThePause).toMatchObject({ ...route, held: 5 });
+  expect(atThePause).toMatchObject({ ...route, waiting: 5, held: 5 });
   expect(lastReply?.finishedAt).toEqual(
     [success, failure]
       .map((one) => one?.tries[0]?.finishedAt)
@@ -284,7 +284,10 @@ test("a late failure on a route that is sending again gives its event a fresh 5 
   await until(async () => (await routeTo(app.url)).state === "paused");
   app.answer = undefined;
   await until(async () => (await routeTo(app.url)).state === "sending");
-  expect(app.open).toBe(1);
+  // Not the app's open requests: the held events are going out again by now.
+  expect((await events())[0]?.deliveries[0]?.tries).toMatchObject([
+    { outcome: null },
+  ]);
   await finished();
 
   const [late] = (await events()).map(({ deliveries: [one] }) => one);

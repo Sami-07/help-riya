@@ -171,6 +171,9 @@ importers:
       pg-boss:
         specifier: 12.43.0
         version: 12.43.0(@opentelemetry/api@1.10.0)
+      request-filtering-agent:
+        specifier: 3.3.2
+        version: 3.3.2
 
 packages:
 
@@ -2558,6 +2561,10 @@ packages:
     resolution: {integrity: sha512-+8FnKCMojco38ZaIPeXH3tuGvPugGeu9qn3047/yst8m7wfd4B9H4rXTi9rD3hRTIQqYEj8EAea0MpBHR0m6Lg==}
     engines: {node: '>= 12'}
 
+  ipaddr.js@2.5.0:
+    resolution: {integrity: sha512-aq+t5NAc+cS6rZQQVWC2x98CPqGtKKTMDd4Gaodv0wShnItdKg/51djkGJ1hqH+Oy0ivDftCbSLCQob8zso01w==}
+    engines: {node: '>= 10'}
+
   is-array-buffer@3.0.5:
     resolution: {integrity: sha512-DDfANUiiG2wC1qawP66qlTugJeL5HyzMpfr8lLK+jMQirGzNod0B12cFB/9q838Ru27sBwfw78/rdoU7RERz6A==}
     engines: {node: '>= 0.4'}
@@ -3378,6 +3385,10 @@ packages:
 
   remeda@2.33.4:
     resolution: {integrity: sha512-ygHswjlc/opg2VrtiYvUOPLjxjtdKvjGz1/plDhkG66hjNjFr1xmfrs2ClNFo/E6TyUFiwYNh53bKV26oBoMGQ==}
+
+  request-filtering-agent@3.3.2:
+    resolution: {integrity: sha512-oZ3zUE1B19rqoWFL3Jff/jzemkxM7CGyus1zwtlR8ppcGgawfgboBvlI1nTDHILhinUS46lyeYMG4j/+weYziA==}
+    engines: {node: '>=20.0.0'}
 
   require-from-string@2.0.2:
     resolution: {integrity: sha512-Xf0nWe6RseziFMu+Ap9biiUbmplq6S9/p+7w7YXP/JBHhrUDDUhwa+vANyubuqfZWTveU//DYVGsDG7RKL/vEw==}
@@ -6491,6 +6502,8 @@ snapshots:
 
   ip-address@10.7.8: {}
 
+  ipaddr.js@2.5.0: {}
+
   is-array-buffer@3.0.5:
     dependencies:
       call-bind: 1.0.9
@@ -7258,6 +7271,10 @@ snapshots:
       set-function-name: 2.0.2
 
   remeda@2.33.4: {}
+
+  request-filtering-agent@3.3.2:
+    dependencies:
+      ipaddr.js: 2.5.0
 
   require-from-string@2.0.2: {}
 

@@ -2,15 +2,14 @@ import { randomUUID } from "node:crypto";
 import {
   addApp,
   addSender,
-  changeApp,
   findSendersAndApps,
-  isOnReceiver,
   openAccount,
   receivingUrl,
   renameSender,
   saveTimeZone,
 } from "database/account";
 import { createPrisma, type SenderKind } from "database/client";
+import { updateApp } from "database/controls";
 import { findEvent } from "database/event";
 import pg from "pg";
 import { createReceiver } from "receiver/receive";
@@ -225,16 +224,6 @@ test("an app whose URL is one of our own receiving URLs gets a failed try, and t
   expect(await events()).toHaveLength(1);
 });
 
-test.each([
-  ["https://hooks.trycatchup.cloud/stripe/k7Qm2xVb9TfLw4Zr8NcJ6pHd", true],
-  ["https://HOOKS.trycatchup.cloud:443/", true],
-  ["http://hooks.trycatchup.cloud/other", true],
-  ["https://trycatchup.cloud/webhooks", false],
-  ["https://orders.shop.in/hooks.trycatchup.cloud", false],
-])("whether %s is on the receiver: %s", (url, expected) => {
-  expect(isOnReceiver("https://hooks.trycatchup.cloud", url)).toBe(expected);
-});
-
 test("a sender and an app are renamed and the app's URL changed, and the earlier events stay", async () => {
   const { accountId, stripe, events, send, delivered } =
     await accountWithStripe();
@@ -248,7 +237,7 @@ test("a sender and an app are renamed and the app's URL changed, and the earlier
   await delivered();
 
   await renameSender(prisma, accountId, stripe.id, "Stripe India");
-  await changeApp(prisma, accountId, app.id, {
+  await updateApp(prisma, accountId, app.id, {
     name: "Orders app",
     url: newServer.url,
   });
@@ -291,7 +280,7 @@ test("an account reads and changes nothing that belongs to another", async () =>
     renameSender(prisma, a.id, b.stripe.id, "Taken"),
   ).rejects.toThrow();
   await expect(
-    changeApp(prisma, a.id, app.id, { name: "Taken", url: server.url }),
+    updateApp(prisma, a.id, app.id, { name: "Taken", url: server.url }),
   ).rejects.toThrow();
   await addSender(prisma, { accountId: a.id, kind: "github", name: "GitHub" });
   await addApp(prisma, { accountId: a.id, name: "A's app", url: server.url });

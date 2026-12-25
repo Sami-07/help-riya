@@ -32,6 +32,8 @@ beforeAll(async () => {
       "Account",
       "Sender",
       "App",
+      "OwnerPause",
+      "OwnerRestart",
       "Route",
       "Event",
       "Delivery",

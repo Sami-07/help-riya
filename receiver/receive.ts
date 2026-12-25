@@ -3,9 +3,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { attachDatabasePool, waitUntil } from "@vercel/functions";
 import { createPrisma, openPool, schemasOf } from "database/client";
 import { isNeverStored } from "database/host-headers";
+import { openQueue } from "database/open-queue";
 import { DELIVERY_QUEUE, type DeliveryJob } from "database/queue";
 import { rules } from "database/rules";
-import { fromPrisma, PgBoss } from "pg-boss";
+import { escapeIdentifier } from "pg";
+import { fromPrisma } from "pg-boss";
 import { readEvent } from "./read-event.ts";
 
 const REACH_POSTGRES_WITHIN_MS = 3_000;
@@ -29,17 +31,9 @@ export function createReceiver(connectionString: string) {
   attachDatabasePool(queuePool);
   const schemas = schemasOf(connectionString);
   const prisma = createPrisma(pool, schemas.tables);
-  const boss = new PgBoss({
-    db: { executeSql: (text, values) => queuePool.query(text, values) },
-    schema: schemas.queue,
-    migrate: false,
-    supervise: false,
-    schedule: false,
-    registerInstance: false,
-  });
-  boss.on("error", (error) => {
-    console.error("pg-boss failed:", error);
-  });
+  // Prisma names the schema in its own queries, and not in the ones we write.
+  const routeTable = `${escapeIdentifier(schemas.tables)}."Route"`;
+  const boss = openQueue(queuePool, schemas.queue);
 
   // A connection can go silent without closing. When one has, the other idle ones probably have too.
   async function dropDeadConnections() {
@@ -57,15 +51,7 @@ export function createReceiver(connectionString: string) {
     for (;;) {
       try {
         await dropDeadConnections();
-        const sender = await prisma.sender.findUnique({
-          where: { token },
-          include: {
-            routes: {
-              where: { isOn: true },
-              select: { id: true, appId: true },
-            },
-          },
-        });
+        const sender = await prisma.sender.findUnique({ where: { token } });
         await boss.start();
         return sender;
       } catch (error) {
@@ -99,8 +85,15 @@ export function createReceiver(connectionString: string) {
           },
           select: { id: true },
         });
+        // Turning a route off waits for this lock, or this one for it, so none of its events is left waiting.
+        const routes = await tx.$queryRawUnsafe<
+          { id: string; appId: string }[]
+        >(
+          `select id, "appId" from ${routeTable} where "senderId" = $1::uuid and "isOn" order by id for key share`,
+          sender.id,
+        );
         const deliveries = await tx.delivery.createManyAndReturn({
-          data: sender.routes.map((route) => ({
+          data: routes.map((route) => ({
             eventId: event.id,
             routeId: route.id,
             appId: route.appId,
