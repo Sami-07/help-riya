@@ -7,6 +7,7 @@ import {
   createAccount,
   findSendersAndApps,
 } from "database/account";
+import { findApp } from "database/app";
 import { createPrisma, type SenderKind } from "database/client";
 import { findEvent } from "database/event";
 import { rules } from "database/rules";
@@ -449,4 +450,36 @@ test("another account can neither turn the switch nor see what came in", async (
 
   expect(await receipts()).toMatchObject({ total: 1 });
   expect(await other.receipts(app.id)).toEqual({ total: 0, newest: [] });
+});
+
+test("on Failing the route is paused after 3 failures in a row, and back on Working a check gets through and everything held is delivered", async () => {
+  const { account, app, post, receipts, deliveries } = await setUp();
+  await setTestAppSwitch(prisma, account.id, app.id, "failing");
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 1,
+  });
+  const route = async () =>
+    (await findApp(prisma, account.id, app.id))?.routes[0];
+  await post();
+  await until(async () => (await route())?.state === "paused");
+  for (const id of ["evt_2", "evt_3", "evt_4"]) await post(`{"id":"${id}"}`);
+  await until(async () => (await route())?.held === 4);
+
+  await setTestAppSwitch(prisma, account.id, app.id, "working");
+  await until(async () =>
+    (await deliveries()).every(({ state }) => state === "delivered"),
+  );
+  await until(async () => (await route())?.state === "sending");
+
+  const tries = (await deliveries()).flatMap((delivery) => delivery.tries);
+  expect(
+    tries.filter(({ outcome }) => outcome === "failure").length,
+  ).toBeGreaterThanOrEqual(3);
+  expect(
+    tries.filter(
+      ({ kind, outcome }) => kind === "check" && outcome === "success",
+    ),
+  ).toHaveLength(1);
+  expect((await receipts()).total).toBe(4);
 });
