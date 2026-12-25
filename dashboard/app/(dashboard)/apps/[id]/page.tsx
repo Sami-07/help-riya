@@ -1,6 +1,6 @@
 import { findApp } from "database/app";
 import { MINUTES_BEFORE_FAILING_MESSAGE } from "database/controls";
-import { findCodeLine, findRepositories } from "database/merge";
+import { findAppCodeLine, findRepositories } from "database/merge";
 import { findFailingMessage } from "database/message";
 import { findOutages } from "database/outage";
 import { listReceipts } from "database/test-app";
@@ -57,12 +57,7 @@ export default keepLastGood(async function AppPage({
     app.testAppSwitch && (await listReceipts(prisma, accountId, app.id, limit));
   const failingMessage = await findFailingMessage(prisma, accountId, app.id);
   const repositories = await findRepositories(prisma, accountId);
-  const [openOutage] = app.outages;
-  // An app that is Working can still have events of its outage to send.
-  const code =
-    app.state !== "working" && openOutage
-      ? await findCodeLine(prisma, accountId, openOutage.id)
-      : null;
+  const code = await findAppCodeLine(prisma, app);
   return (
     <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_20rem]">
       <div className="min-w-0 space-y-4">
@@ -276,7 +271,7 @@ function Status({
   app: App;
   lastOutage: Outage | undefined;
   message: FailingMessage;
-  code: Awaited<ReturnType<typeof findCodeLine>>;
+  code: Awaited<ReturnType<typeof findAppCodeLine>>;
   timeZone: string | null;
 }) {
   const { state, since, waiting, lastReply } = app;

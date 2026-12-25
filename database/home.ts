@@ -360,7 +360,9 @@ async function findStates(
       const down = found.routes.filter(({ state }) => state === "paused");
       const stopped = down.filter((route) => route.checkingStoppedAt);
       const failing = down.filter((route) => !route.checkingStoppedAt);
-      const code = await findCodeLine(prisma, app.accountId, outage.id);
+      const line = await findCodeLine(prisma, app.accountId, outage.id);
+      // Here only the newest merge. The outage's panel has the others.
+      const code = line && { ...line, earlier: [] };
       const saved = countWaiting(stopped);
       const stoppedRows =
         stopped.length === 0

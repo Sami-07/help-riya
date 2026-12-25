@@ -193,9 +193,7 @@ function NeedsYouRow({ row, timeZone }: { row: NeedsYou; timeZone: string }) {
       title={title}
       facts={facts}
       note={
-        row.kind === "stopped" && (
-          <CodeNote appId={app.id} code={row.code} isShort />
-        )
+        row.kind === "stopped" && <CodeNote appId={app.id} code={row.code} />
       }
       side={
         <>
@@ -227,9 +225,7 @@ function HappeningNowRow({ row }: { row: HappeningNow }) {
       title={title}
       facts={facts}
       note={
-        row.kind === "failing" && (
-          <CodeNote appId={app.id} code={row.code} isShort />
-        )
+        row.kind === "failing" && <CodeNote appId={app.id} code={row.code} />
       }
       side={
         <>

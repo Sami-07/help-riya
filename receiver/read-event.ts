@@ -67,26 +67,47 @@ export function readRepository({
   const fullName = short(at(json, "repository.full_name"));
   const mainBranch = short(at(json, "repository.default_branch"));
   const githubId = at(json, "repository.id");
-  if (!fullName || !mainBranch || !isWhole(githubId)) return null;
+  if (!fullName || !mainBranch) return null;
+  const repository = {
+    githubId: isWhole(githubId) ? githubId : null,
+    fullName,
+    mainBranch,
+    toldAt: readToldAt(json),
+    isPush: type === "push",
+  };
 
   const author = short(at(json, "pusher.name"));
   const isMerge =
-    type === "push" &&
+    repository.isPush &&
     at(json, "ref") === `refs/heads/${mainBranch}` &&
     at(json, "deleted") !== true;
-  if (!isMerge || !author)
-    return { githubId, fullName, mainBranch, merge: null };
+  if (!isMerge || !author) return { ...repository, merge: null };
   const message = filled(at(json, "head_commit.message")) ?? "";
   return {
-    githubId,
-    fullName,
-    mainBranch,
+    ...repository,
     merge: {
       author,
       message,
       githubDeliveryId: short(senderEventId),
     },
   };
+}
+
+/** The last change of the repository when GitHub made the event. It stays when the event is sent again. */
+function readToldAt(json: unknown) {
+  const changedAt = at(json, "repository.updated_at");
+  // A number of seconds in a push, a text in the other events.
+  const pushedAt = at(json, "repository.pushed_at");
+  const times = [
+    typeof changedAt === "string" ? Date.parse(changedAt) : 0,
+    typeof pushedAt === "string"
+      ? Date.parse(pushedAt)
+      : isWhole(pushedAt)
+        ? pushedAt * 1_000
+        : 0,
+  ];
+  const last = Math.max(...times.filter((time) => time > 0));
+  return Number.isFinite(last) ? last : null;
 }
 
 const isWhole = (value: unknown): value is number =>

@@ -370,17 +370,21 @@ model Message {
 }
 
 model Repository {
-  id          String   @id @default(uuid(7)) @db.Uuid
-  accountId   String   @db.Uuid
-  account     Account  @relation(fields: [accountId], references: [id])
-  /// GitHub's own ID of the repository. It stays when the repository is renamed.
-  githubId    BigInt
-  /// Such as `riya-shop/orders`, as the last event about it had it. When another repository has taken the name since, it
-  /// says so and holds the ID.
+  id          String    @id @default(uuid(7)) @db.Uuid
+  accountId   String    @db.Uuid
+  account     Account   @relation(fields: [accountId], references: [id])
+  /// GitHub's own ID of the repository. It stays when the repository is renamed. Until an event has it, the name is the key.
+  githubId    BigInt?
+  /// Such as `riya-shop/orders`, as the newest event about it had it. When another repository has taken the name since,
+  /// it says so and holds the ID.
   fullName    String
+  /// The time in the event that gave the name. An older event that is sent again does not bring its name back.
+  namedAt     DateTime  @db.Timestamptz(3)
   /// As it was when first seen. Whether a push is a merge is told by the main branch named in that push.
   mainBranch  String
-  firstSeenAt DateTime @db.Timestamptz(3)
+  firstSeenAt DateTime  @db.Timestamptz(3)
+  /// Only a push tells about merges. A webhook can be set to send none.
+  firstPushAt DateTime? @db.Timestamptz(3)
   apps        App[]
   merges      Merge[]
 

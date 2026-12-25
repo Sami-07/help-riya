@@ -1,14 +1,13 @@
--- AlterTable
-ALTER TABLE "App" ADD COLUMN     "repositoryId" UUID;
-
 -- CreateTable
 CREATE TABLE "Repository" (
     "id" UUID NOT NULL,
     "accountId" UUID NOT NULL,
-    "githubId" BIGINT NOT NULL,
+    "githubId" BIGINT,
     "fullName" TEXT NOT NULL,
+    "namedAt" TIMESTAMPTZ(3) NOT NULL,
     "mainBranch" TEXT NOT NULL,
     "firstSeenAt" TIMESTAMPTZ(3) NOT NULL,
+    "firstPushAt" TIMESTAMPTZ(3),
 
     CONSTRAINT "Repository_pkey" PRIMARY KEY ("id")
 );
@@ -42,9 +41,6 @@ CREATE INDEX "Merge_repositoryId_receivedAt_idx" ON "Merge"("repositoryId", "rec
 CREATE UNIQUE INDEX "Merge_repositoryId_githubDeliveryId_key" ON "Merge"("repositoryId", "githubDeliveryId");
 
 -- AddForeignKey
-ALTER TABLE "App" ADD CONSTRAINT "App_repositoryId_fkey" FOREIGN KEY ("repositoryId") REFERENCES "Repository"("id") ON DELETE SET NULL ON UPDATE CASCADE;
-
--- AddForeignKey
 ALTER TABLE "Repository" ADD CONSTRAINT "Repository_accountId_fkey" FOREIGN KEY ("accountId") REFERENCES "Account"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
 -- AddForeignKey
@@ -53,3 +49,9 @@ ALTER TABLE "Merge" ADD CONSTRAINT "Merge_repositoryId_fkey" FOREIGN KEY ("repos
 -- AddForeignKey
 ALTER TABLE "Merge" ADD CONSTRAINT "Merge_eventId_fkey" FOREIGN KEY ("eventId") REFERENCES "Event"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
+-- Last, by hand: a save takes "Event" before "App", and one that runs meanwhile must not wait for us while we wait for it.
+-- AlterTable
+ALTER TABLE "App" ADD COLUMN     "repositoryId" UUID;
+
+-- AddForeignKey
+ALTER TABLE "App" ADD CONSTRAINT "App_repositoryId_fkey" FOREIGN KEY ("repositoryId") REFERENCES "Repository"("id") ON DELETE SET NULL ON UPDATE CASCADE;
