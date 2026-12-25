@@ -55,7 +55,12 @@ export function EventList({
   return (
     <div className="space-y-3">
       <div className="flex min-h-8 flex-wrap items-center gap-3 text-sm">
-        <span className="text-muted-foreground">{count(total, "event")}</span>
+        {/* Without it the rest fits on one line of a phone, so the list does not move at the first tick. */}
+        <span
+          className={cn("text-muted-foreground", number > 0 && "max-md:hidden")}
+        >
+          {count(total, "event")}
+        </span>
         {!isAll && total > ticked.length && (
           <Button
             variant="link"
