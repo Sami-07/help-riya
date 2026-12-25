@@ -252,7 +252,7 @@ async function findStillFailing(
     const open = await findOutage(prisma, app.accountId, outage.id);
     return {
       ...factsOf(app, now),
-      since: outage.failingSince,
+      since: outage.startedAt,
       waiting: (open?.events ?? [])
         .filter(({ delivery }) => delivery.state === "waiting")
         .map(({ sender }) => sender.name),
@@ -279,15 +279,27 @@ async function findStillFailing(
   const failing = await prisma.message.findUnique({ where: { id: failingId } });
   if (!failing) {
     if (failingMessageDueAt(app, outage.waitsFrom) > now) return;
-    const taken = await prisma.try.findFirst({
-      where: {
-        routeId: { in: paused.map(({ id }) => id) },
-        outcome: "success",
-        finishedAt: { gt: outage.failingSince },
-      },
-      select: { id: true },
-    });
-    const code = await findCodeLine(prisma, app.accountId, outage.id);
+    const routeId = { in: paused.map(({ id }) => id) };
+    const [taken, fromTheStart, code] = await Promise.all([
+      prisma.try.findFirst({
+        where: {
+          routeId,
+          outcome: "success",
+          finishedAt: { gt: outage.startedAt },
+        },
+        select: { id: true },
+      }),
+      prisma.routePause.findMany({
+        where: {
+          routeId,
+          outageId: outage.id,
+          firstFailedAt: { lte: outage.startedAt },
+        },
+        distinct: "routeId",
+        select: { id: true },
+      }),
+      findCodeLine(prisma, app.accountId, outage.id),
+    ]);
     return {
       id: failingId,
       kind: "failing",
@@ -301,6 +313,10 @@ async function findStillFailing(
             : [],
         tookSome: taken !== null,
         codeLine: code?.form === "may_be_related" ? code.line : "",
+        // With no success since, "every delivery" is true of a later one as well.
+        joinedLater:
+          fromTheStart.length === 0 ||
+          (taken !== null && fromTheStart.length < paused.length),
       }),
     };
   }

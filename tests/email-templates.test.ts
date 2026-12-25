@@ -141,6 +141,7 @@ const failing = {
   onlyFrom: [],
   tookSome: false,
   codeLine: "",
+  joinedLater: false,
 };
 
 test.each<{

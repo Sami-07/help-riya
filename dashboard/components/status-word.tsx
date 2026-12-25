@@ -4,7 +4,6 @@ import { Spinner } from "@/components/ui/spinner";
 const LOOKS = {
   Working: { dot: "bg-(--good-dot)", text: "" },
   "Sending again": { dot: undefined, text: "text-warn" },
-  "Trying again": { dot: undefined, text: "text-warn" },
   Stuck: { dot: "bg-trouble", text: "text-trouble" },
   Paused: { dot: "bg-trouble", text: "text-trouble" },
   Recovered: { dot: "bg-good-dot", text: "text-good" },

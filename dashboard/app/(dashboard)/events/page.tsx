@@ -5,6 +5,7 @@ import {
   findNewerAndOlder,
   findPlace,
 } from "database/events";
+import { findOutageTimes } from "database/outage";
 import { rules } from "database/rules";
 import { findTestBatch } from "database/test-batch";
 import { cn } from "cn";
@@ -34,7 +35,7 @@ export default keepLastGood(async function EventsPage({
 }) {
   const address = readEventsAddress(await searchParams);
   const { event: openId, show, ...filtered } = address;
-  const { state, app, sender, batch } = filtered;
+  const { state, app, sender, outage, batch } = filtered;
   const { id: accountId, timeZone: savedTimeZone } = await getAccount();
   // The browser's is saved the moment a new account first opens the dashboard.
   const timeZone = savedTimeZone ?? "UTC";
@@ -42,15 +43,23 @@ export default keepLastGood(async function EventsPage({
     ? await findPlace(prisma, accountId, address.olderThan)
     : null;
   const filters = { ...filtersOf(address), ...(olderThan && { olderThan }) };
-  const [{ senders, apps }, { count, events }, perState, sent, open, beside] =
-    await Promise.all([
-      getSendersAndApps(),
-      findEvents(prisma, accountId, filters, show),
-      countEventsByState(prisma, accountId, filters),
-      batch ? findTestBatch(prisma, accountId, batch) : null,
-      openId ? findEventPanel(prisma, accountId, openId, timeZone) : null,
-      openId ? findNewerAndOlder(prisma, accountId, filters, openId) : null,
-    ]);
+  const [
+    { senders, apps },
+    { count, events },
+    perState,
+    sent,
+    times,
+    open,
+    beside,
+  ] = await Promise.all([
+    getSendersAndApps(),
+    findEvents(prisma, accountId, filters, show),
+    countEventsByState(prisma, accountId, filters),
+    batch ? findTestBatch(prisma, accountId, batch) : null,
+    outage ? findOutageTimes(prisma, accountId, outage, timeZone) : null,
+    openId ? findEventPanel(prisma, accountId, openId, timeZone) : null,
+    openId ? findNewerAndOlder(prisma, accountId, filters, openId) : null,
+  ]);
   const hrefTo = (event: string | null | undefined) =>
     event ? eventsHref({ ...address, event }) : null;
   const left = count - events.length;
@@ -114,6 +123,11 @@ export default keepLastGood(async function EventsPage({
             Older than {when(olderThan.receivedAt, timeZone)} ×
           </Chip>
         )}
+        {outage && (
+          <Chip href={eventsHref({ ...filtered, outage: undefined })} isOn>
+            Waited {times ?? "in an outage"} ×
+          </Chip>
+        )}
       </nav>
       <EventList
         // Other filters, and the next part of the list, start with nothing ticked.
@@ -134,7 +148,7 @@ export default keepLastGood(async function EventsPage({
         filters={filters}
         openId={openId}
         emptyText={
-          state || app || sender || batch || olderThan
+          state || app || sender || outage || batch || olderThan
             ? "No event matches these filters."
             : "No events yet. Each one shows here as soon as a sender sends it."
         }

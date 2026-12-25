@@ -164,6 +164,9 @@ function placeOf(at: Date, { from, to }: Pick<Day, "from" | "to">) {
 /** The same word as in the rows above the table. */
 function statusOf({ id, state }: App, home: Home): Status {
   if (state === "paused_by_owner") return "Paused by you";
+  const [resumed] = home.happeningNow.flatMap((row) =>
+    row.app.id === id && row.kind !== "failing" ? [row.status] : [],
+  );
   const kinds = [...home.needsYou, ...home.happeningNow]
     .filter(({ app }) => app.id === id)
     .map(({ kind }) => kind);
@@ -171,15 +174,13 @@ function statusOf({ id, state }: App, home: Home): Status {
     return kinds.includes("stopped") && !kinds.includes("failing")
       ? "Stopped trying"
       : "Failing";
-  if (kinds.includes("trying_again")) return "Trying again";
-  return kinds.includes("sending_again") ? "Sending again" : "Working";
+  return resumed ?? "Working";
 }
 
 function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
   const pausesOver = app.ownerPauses.filter(({ endedAt }) => endedAt);
-  const hasSince = status !== "Trying again" && status !== "Sending again";
-  const hadNoFailure =
-    app.failures.length === 0 && app.rows.every(({ stuck }) => stuck === 0);
+  const hasSince = status !== "Sending again";
+  const hadNoFailure = app.failures.length === 0 && !app.hasStuck;
   return (
     <div className="border-b last:border-b-0">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 bg-muted/40 px-3 py-2">

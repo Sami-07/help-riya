@@ -154,7 +154,7 @@ async function openOrJoinOutage(
     return (await startsWaitAgain(tx, id, joined))
       ? tx.outage.update({
           where: { id: joined.id },
-          data: { waitsFrom: pausedAt, failingSince: firstFailedAt },
+          data: { waitsFrom: pausedAt },
         })
       : joined;
 
@@ -185,8 +185,8 @@ async function openOrJoinOutage(
     failures.length > 0 ? new Date(Math.min(...failures)) : lastEndedAt;
   // Two routes of an app can be paused at the same moment. The second waits here for the outage that the first opens.
   await tx.$executeRaw`
-    insert into "Outage" (id, "appId", "startedAt", "pausedAt", "waitsFrom", "failingSince")
-    values (gen_random_uuid(), ${appId}::uuid, ${startedAt}, ${pausedAt}, ${pausedAt}, ${startedAt})
+    insert into "Outage" (id, "appId", "startedAt", "pausedAt", "waitsFrom")
+    values (gen_random_uuid(), ${appId}::uuid, ${startedAt}, ${pausedAt}, ${pausedAt})
     on conflict ("appId") where "endedAt" is null do update set "appId" = excluded."appId"`;
   return tx.outage.findFirstOrThrow({ where: open });
 }

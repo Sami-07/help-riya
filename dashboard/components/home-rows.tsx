@@ -11,7 +11,7 @@ import { when } from "@/lib/when";
 import { ActionButton } from "./action-button";
 import { CodeNote } from "./code-note";
 import { LinkSpinner } from "./link-spinner";
-import { ResendSelected } from "./resend-selected";
+import { KeepResendNote, ResendSelected } from "./resend-selected";
 import { StatusWord, type Status } from "./status-word";
 import { TryNowButton } from "./try-now-button";
 
@@ -26,7 +26,7 @@ const LINE =
 /** What needs her, what goes on now and what is over: one row for each thing, and no list that is empty. */
 export function HomeRows({ home, timeZone }: { home: Home; timeZone: string }) {
   return (
-    <>
+    <KeepResendNote>
       <Group title="Needs you" rows={home.needsYou}>
         {(row) => <NeedsYouRow row={row} timeZone={timeZone} />}
       </Group>
@@ -43,7 +43,7 @@ export function HomeRows({ home, timeZone }: { home: Home; timeZone: string }) {
       >
         {(row) => <HandledRow row={row} />}
       </Group>
-    </>
+    </KeepResendNote>
   );
 }
 
@@ -125,6 +125,7 @@ function Row({
 function NeedsYouRow({ row, timeZone }: { row: NeedsYou; timeZone: string }) {
   const { app, title, facts } = row;
   if (row.kind === "stuck") {
+    const { resendable } = row;
     const isOne = row.stuck === 1;
     return (
       <Row
@@ -134,13 +135,23 @@ function NeedsYouRow({ row, timeZone }: { row: NeedsYou; timeZone: string }) {
         side={
           <>
             <ResendSelected
-              number={row.stuck}
+              number={resendable}
               selection={{ filters: { state: "stuck", appId: app.id } }}
               size="default"
             >
-              Re-send{" "}
-              {isOne ? "it" : `all ${row.stuck.toLocaleString("en-IN")}`}
+              Re-send {isOne ? "it" : resendable === row.stuck && "all "}
+              {!isOne && resendable.toLocaleString("en-IN")}
             </ResendSelected>
+            {resendable === 0 && (
+              <Link
+                href={`/apps/${app.id}`}
+                prefetch={false}
+                className={buttonVariants()}
+              >
+                Turn the {row.sendersOff === 1 ? "sender" : "senders"} on
+                <LinkSpinner />
+              </Link>
+            )}
             <Link
               href={eventsHref({ state: "stuck", app: app.id })}
               prefetch={false}
@@ -211,17 +222,11 @@ function NeedsYouRow({ row, timeZone }: { row: NeedsYou; timeZone: string }) {
   );
 }
 
-const NOW: Record<HappeningNow["kind"], Status> = {
-  failing: "Failing",
-  trying_again: "Trying again",
-  sending_again: "Sending again",
-};
-
 function HappeningNowRow({ row }: { row: HappeningNow }) {
   const { app, title, facts, outageId } = row;
   return (
     <Row
-      status={NOW[row.kind]}
+      status={row.kind === "failing" ? "Failing" : row.status}
       title={title}
       facts={facts}
       note={
@@ -230,15 +235,17 @@ function HappeningNowRow({ row }: { row: HappeningNow }) {
       side={
         <>
           {row.kind === "failing" ? (
-            <TryNowButton
-              variant="outline"
-              size="default"
-              action={tryAppNow.bind(null, app.id)}
-              isBeingTried={row.isBeingTried}
-              lastReplyAt={row.lastReplyAt}
-            />
+            row.isTried && (
+              <TryNowButton
+                variant="outline"
+                size="default"
+                action={tryAppNow.bind(null, app.id)}
+                isBeingTried={row.isBeingTried}
+                lastReplyAt={row.lastReplyAt}
+              />
+            )
           ) : (
-            <Numbers {...row} stillStuck={row.stuck} />
+            <Numbers {...row} />
           )}
           <SeeOutage id={outageId} />
         </>
@@ -308,7 +315,6 @@ function Numbers({
 }: Pick<Handled, "waited" | "delivered" | "stuck" | "stillStuck"> & {
   waiting: number;
 }) {
-  const notSent = waited - delivered - waiting - stuck;
   return (
     <p className="flex flex-wrap gap-x-4 text-sm tabular-nums sm:pt-0.5">
       <span>{waited.toLocaleString("en-IN")} waited</span>
@@ -327,7 +333,6 @@ function Numbers({
           {stuck.toLocaleString("en-IN")} stuck
         </span>
       )}
-      {notSent > 0 && <span>{notSent.toLocaleString("en-IN")} not sent</span>}
     </p>
   );
 }

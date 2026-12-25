@@ -1,15 +1,21 @@
 import { isSendingAgain } from "./event-panel.ts";
 import { withTitles } from "./events.ts";
-import type { DeliveryState, PrismaClient } from "./generated/client.ts";
+import type { DeliveryState, PrismaClient, Route } from "./generated/client.ts";
+import { tellSenders } from "./home.ts";
 import { findCodeLine } from "./merge.ts";
 import { tellMessage } from "./outage-message.ts";
 import {
   countResentSince,
+  countStillStuck,
   findOutage,
   findResendable,
+  tellPace,
+  tellSince,
+  tellTimes,
   type Step,
 } from "./outage.ts";
-import { count, fromTo, clock, howLong, replyInWords } from "./words.ts";
+import { secondsBetweenChecks } from "./route.ts";
+import { clock, count, howLong, replyInWords } from "./words.ts";
 
 /** An outage of the account as its panel shows it, with the newest of the events that waited in it. */
 export async function findOutagePanel(
@@ -22,25 +28,31 @@ export async function findOutagePanel(
   const outage = await findOutage(prisma, accountId, outageId, eventsAtMost);
   if (!outage) return null;
   const { app, startedAt, recoveredAt, overAt, lastReply } = outage;
-  const [message, resendable, resent, events, code, now] = await Promise.all([
-    tellMessage(prisma, outage, timeZone),
-    findResendable(prisma, [outageId]),
-    countResentSince(prisma, outageId),
-    withTitles(prisma, outage.events),
-    findCodeLine(prisma, accountId, outageId),
-    prisma.delivery.findMany({
-      where: { id: { in: outage.events.map(({ delivery }) => delivery.id) } },
-      select: {
-        id: true,
-        number: true,
-        state: true,
-        resentAt: true,
-        app: { select: { pausedByOwnerAt: true } },
-        route: true,
-        tries: { select: { finishedAt: true } },
-      },
-    }),
-  ]);
+  const [message, [stillStuck], resendable, resent, events, code, now, routes] =
+    await Promise.all([
+      tellMessage(prisma, outage, timeZone),
+      countStillStuck(prisma, [outageId]),
+      findResendable(prisma, outageId),
+      countResentSince(prisma, outageId),
+      withTitles(prisma, outage.events),
+      findCodeLine(prisma, accountId, outageId),
+      prisma.delivery.findMany({
+        where: { id: { in: outage.events.map(({ delivery }) => delivery.id) } },
+        select: {
+          id: true,
+          number: true,
+          state: true,
+          resentAt: true,
+          app: { select: { pausedByOwnerAt: true } },
+          route: true,
+          tries: { select: { finishedAt: true } },
+        },
+      }),
+      prisma.route.findMany({
+        where: { appId: app.id, isOn: true },
+        include: { sender: { select: { name: true } } },
+      }),
+    ]);
   const nowOf = new Map(now.map((delivery) => [delivery.id, delivery]));
   return {
     id: outage.id,
@@ -49,8 +61,8 @@ export async function findOutagePanel(
     recoveredAt,
     overAt,
     endedAt: outage.endedAt,
-    title: `${app.name}: ${overAt ? fromTo(startedAt, overAt, timeZone) : `${clock(startedAt, timeZone)} to now`}`,
-    summary: `${app.name} ${overAt ? `failed for ${howLong(outage.lastedMs)}` : outage.pausesEndedAt ? "was failing, and we are trying it again" : "is failing"}.`,
+    title: `${app.name}: ${tellTimes(outage, timeZone)}`,
+    summary: tellState(outage, routes, timeZone),
     /** Whether a message was emailed, or why not. */
     message,
     /** How many events waited, and what became of them in this outage. */
@@ -58,14 +70,18 @@ export async function findOutagePanel(
     delivered: outage.delivered,
     stuck: outage.stuck,
     waiting: outage.waiting,
+    /** How many of the Stuck ones still are. They need her until they are re-sent. */
+    stillStuck: stillStuck?.events ?? 0,
     /** The IDs of the Stuck ones that a re-send would send. */
-    resendable: resendable.map(({ eventId }) => eventId),
+    resendable,
     /** What became since of those that were re-sent. The numbers above stay as they were. */
     resentSince: tellResent(resent),
     customers: outage.customers,
     lastReply: lastReply && replyInWords(lastReply),
     code,
     steps: foldSteps(outage.steps, timeZone),
+    /** The link to all of them. */
+    openAll: `Open ${outage.waited === 1 ? "it" : `all ${outage.waited.toLocaleString("en-IN")}`} in Events`,
     events: events.map((event) => {
       const delivery = nowOf.get(event.delivery.id);
       return {
@@ -76,6 +92,33 @@ export async function findOutagePanel(
       };
     }),
   };
+}
+
+function tellState(
+  outage: NonNullable<Awaited<ReturnType<typeof findOutage>>>,
+  routes: (Route & { sender: { name: string } })[],
+  timeZone: string | null,
+) {
+  const { app, overAt, lastedMs, pausesEndedAt, isPausedByOwner } = outage;
+  if (overAt) return `${app.name} failed for ${howLong(lastedMs)}.`;
+  if (pausesEndedAt)
+    return isPausedByOwner
+      ? `${app.name} was failing. You paused it, so we send it nothing until you press Resume.`
+      : `${app.name} was failing, and we are trying it again.`;
+  const since = tellSince(outage, timeZone);
+  if (isPausedByOwner)
+    return `${since} You paused it, so we don't try it until you press Resume.`;
+  const held = routes.filter(({ state }) => state === "paused");
+  const stopped = held.filter(({ checkingStoppedAt }) => checkingStoppedAt);
+  const tried = held.filter(({ checkingStoppedAt }) => !checkingStoppedAt);
+  return [
+    since,
+    stopped.length > 0 &&
+      `We have stopped trying${stopped.length < routes.length ? ` ${tellSenders(stopped)}` : ""}.`,
+    tried.length > 0 && tellPace(tried.map(secondsBetweenChecks)),
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 const STATES: Record<DeliveryState, string> = {

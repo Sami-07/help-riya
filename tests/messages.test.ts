@@ -11,6 +11,8 @@ import {
   updateApp,
 } from "database/controls";
 import { findEvents } from "database/events";
+import { findHome } from "database/home";
+import { findHomeTable } from "database/home-table";
 import { findFailingMessage, findMessages } from "database/message";
 import { openQueue } from "database/open-queue";
 import { resendDeliveries } from "database/resend";
@@ -185,7 +187,7 @@ function inIndia(time: number, now: number) {
 const beginEarlier = (appId: string, ms: number) =>
   pool.query(
     `with outage as (
-       update "Outage" set "startedAt" = "startedAt" - $2 * interval '1 ms', "failingSince" = "failingSince" - $2 * interval '1 ms',
+       update "Outage" set "startedAt" = "startedAt" - $2 * interval '1 ms',
          "pausedAt" = "pausedAt" - $2 * interval '1 ms', "waitsFrom" = "waitsFrom" - $2 * interval '1 ms'
        where "appId" = $1 and "endedAt" is null)
      update "Route" set "pausedAt" = "pausedAt" - $2 * interval '1 ms' where "appId" = $1`,
@@ -846,6 +848,27 @@ Open Orders app in Catchup`,
       expect((await owner.outagesOf(app.url)).last24Hours).toHaveLength(1);
     }, 30_000);
 
+    test("Home counts the customers again when a failure that was over went on", async () => {
+      const { app, owner } = await getAllStuck();
+      const customers = async () => {
+        const home = await findHome(prisma, owner.accountId, "Asia/Kolkata");
+        return home.handled[0]?.facts.join();
+      };
+      expect(await customers()).not.toContain("customer");
+      await owner.post(
+        JSON.stringify({
+          type: "payment_intent.succeeded",
+          data: { object: { receipt_email: "asha@example.com" } },
+        }),
+      );
+      await owner.failing();
+      app.switch = "working";
+      await owner.tryNow();
+      await owner.isOver();
+      expect((await owner.outagesOf(app.url)).last24Hours).toHaveLength(1);
+      expect(await customers()).toContain("at least 1 customer");
+    }, 30_000);
+
     test("the working again message of an outage in which nothing got through comes when the app takes its next event", async () => {
       const { app, owner, first } = await getAllStuck();
       app.switch = "working";
@@ -1188,6 +1211,48 @@ Open Orders app in Catchup`,
       expect(body).toContain("1 event is waiting: 1 from Stripe.");
     });
 
+    test("a message does not say of a sender that failed later that it failed since the app did", async () => {
+      const app = apps.add();
+      app.switch = "failing";
+      const owner = await openAccount(app.url);
+      const postFromShopify = await owner.addPoster("shopify");
+      for (const body of ["1", "2"]) await owner.post(body);
+      await owner.failing(2);
+      // Stripe gets through again, and its second event keeps the outage open.
+      let release = () => {};
+      const isTold = new Promise<void>((done) => (release = done));
+      app.answer = ({ body }) => {
+        if (body.toString() === "1") return { status: 200 };
+        return body.toString() === "2"
+          ? { status: 200, after: isTold }
+          : { status: 500 };
+      };
+      await owner.tryNow();
+      await until(async () => (await owner.outage()).delivered === 1);
+      await postFromShopify("3");
+      await until(async () =>
+        (await owner.page()).routes.some(
+          ({ sender, state }) =>
+            sender.name === "Shopify" && state === "paused",
+        ),
+      );
+      const dueAt = Number((await owner.failingMessage())?.dueAt);
+      await owner.lookAt(dueAt);
+      const { body } = await owner.lastMessage();
+      release();
+      const { startedAt } = await owner.outage();
+      expect(body).toContain(
+        `Orders app has been failing since ${inIndia(Number(startedAt), dueAt)}, for `,
+      );
+      expect(body).toContain(
+        " now. Right now it fails deliveries from Shopify.",
+      );
+      app.answer = undefined;
+      app.switch = "working";
+      await owner.tryNow();
+      await owner.isOver();
+    });
+
     test("a message does not say that every delivery failed when the app took one after the failing began", async () => {
       const app = apps.add();
       app.answer = ({ body }) => ({
@@ -1277,15 +1342,25 @@ Open Orders app in Catchup`,
       const dueAt = Number((await owner.failingMessage())?.dueAt);
       expect(await owner.lookAt(dueAt - 1)).toEqual([]);
       expect(await owner.lookAt(dueAt)).toEqual([FAILING]);
-      const { startedAt } = await prisma.try.findFirstOrThrow({
-        where: { kind: "normal" },
-        orderBy: { startedAt: "desc" },
-      });
+      // It is still the same failure, so every message and every page tells it from its start.
+      const { startedAt } = await owner.outage();
+      const since = Number(startedAt);
+      expect(Date.now() - since).toBeGreaterThan(20 * HOUR);
       expect((await owner.lastMessage()).body).toContain(
-        `Orders app has failed every delivery since ${inIndia(Number(startedAt), dueAt)}, for 1 minute now.`,
+        `Orders app has failed every delivery since ${inIndia(since, dueAt)}, for 20 hours`,
       );
-      // The app's page says the same.
       expect((await owner.page()).since).toEqual(startedAt);
+      const { apps: rows } = await findHomeTable(prisma, owner.accountId);
+      expect(rows[0]?.since).toEqual(startedAt);
+      const home = await findHome(prisma, owner.accountId, "Asia/Kolkata");
+      const clock = inIndia(since, since);
+      expect(home.happeningNow[0]?.facts[0]).toMatch(
+        new RegExp(`^Failing since (yesterday )?${clock}\\. `),
+      );
+      expect(await owner.lookAt(dueAt + DAY)).toEqual([STILL_FAILING]);
+      expect((await owner.lastMessage()).body).toContain(
+        `Orders app is still failing, since ${inIndia(since, dueAt + DAY)}.`,
+      );
     });
 
     test("an app that still fails after a pause that its owner made while it was failing gets a new failing message", async () => {
@@ -1328,8 +1403,12 @@ Open Orders app in Catchup`,
       expect(dueAt).toBeGreaterThan(now + 50 * SECOND);
       expect(await owner.lookAt(dueAt - 1)).toEqual([]);
       expect(await owner.lookAt(dueAt)).toEqual([FAILING]);
+      expect((await owner.page()).since).toEqual(
+        (await owner.outage()).startedAt,
+      );
+      // It took one of them in between.
       expect((await owner.lastMessage()).body).toContain(
-        `has failed every delivery since ${inIndia(Number((await owner.page()).since), dueAt)}, for 1 minute now.`,
+        `has failed deliveries since ${inIndia(Number((await owner.outage()).startedAt), dueAt)}, for 1 minute now.`,
       );
     });
 

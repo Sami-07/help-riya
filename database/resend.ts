@@ -1,6 +1,6 @@
 import { fromPrisma, type PgBoss } from "pg-boss";
 import { inShortSave } from "./controls.ts";
-import { matching, type EventFilters } from "./events.ts";
+import { groupsThatWaited, matching, type EventFilters } from "./events.ts";
 import { Prisma, type PrismaClient } from "./generated/client.ts";
 import { DELIVERY_QUEUE, type DeliveryJob } from "./queue.ts";
 import { rules } from "./rules.ts";
@@ -19,13 +19,25 @@ export async function countResendable(
 ) {
   const askedAt = new Date();
   const limit = rules.deliveriesPerResend;
-  const matches = await prisma.delivery.findMany({
-    where: resendable(accountId, selection),
-    orderBy: [{ finishedAt: "asc" }, { number: "asc" }],
-    take: limit + 1,
-    select: { id: true, number: true, appId: true },
-  });
+  const found = await Promise.all(
+    groupsThatWaited(selection.filters.outageId).map((waited) =>
+      prisma.delivery.findMany({
+        where: resendable(accountId, selection, waited),
+        orderBy: [{ finishedAt: "asc" }, { number: "asc" }],
+        take: limit + 1,
+        select: { id: true, number: true, appId: true, finishedAt: true },
+      }),
+    ),
+  );
+  const matches = found.flat();
   const deliveries = matches
+    .sort(
+      (one, other) =>
+        // As in the database, one that never finished comes last.
+        (one.finishedAt?.getTime() ?? Infinity) -
+          (other.finishedAt?.getTime() ?? Infinity) ||
+        one.number - other.number,
+    )
     .slice(0, limit)
     .sort((one, other) => one.number - other.number);
   const apps = await prisma.app.findMany({
@@ -46,13 +58,18 @@ export async function countResendable(
 }
 
 /** Of each event only the deliveries that match, so "Stuck" never re-sends a Delivered one beside it. */
-function resendable(accountId: string, { filters, eventIds }: Selection) {
+function resendable(
+  accountId: string,
+  { filters, eventIds }: Selection,
+  waited: Prisma.DeliveryWhereInput,
+) {
   return {
-    event: { ...matching(accountId, filters), id: { in: eventIds } },
+    event: { ...matching(accountId, filters, waited), id: { in: eventIds } },
     appId: filters.appId,
     state: filters.state,
     NOT: { state: "waiting" },
     route: { isOn: true },
+    AND: waited,
   } satisfies Prisma.DeliveryWhereInput;
 }
 

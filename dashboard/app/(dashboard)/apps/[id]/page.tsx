@@ -377,10 +377,9 @@ function Working({
   lastOutage: Outage | undefined;
   timeZone: string | null;
 }) {
-  // She pressed Resume, and the app has not answered since.
-  if (lastOutage && !lastOutage.overAt)
-    return <StatusWord status="Trying again" />;
-  if (routes.some(({ isSendingAgain }) => isSendingAgain))
+  // After a Resume that is so until the app answers.
+  const hasNotAnswered = lastOutage && !lastOutage.overAt;
+  if (hasNotAnswered || routes.some(({ isSendingAgain }) => isSendingAgain))
     return <StatusWord status="Sending again" />;
   if (lastOutage?.overAt)
     return `Working since ${when(lastOutage.overAt, timeZone)}.`;

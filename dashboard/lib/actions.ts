@@ -56,6 +56,7 @@ const selection = z.object({
     senderId: z.uuid().optional(),
     testBatchId: z.uuid().optional(),
     olderThan: z.object({ id: z.uuid(), receivedAt: z.date() }).optional(),
+    outageId: z.uuid().optional(),
   }),
   eventIds: z.array(z.uuid()).optional(),
 });
