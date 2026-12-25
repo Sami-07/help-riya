@@ -158,8 +158,11 @@ async function startNormal(tx: Prisma.TransactionClient, jobId: string) {
   }
 
   // Its own job came up before the catch-up reached it. It was held until then, so it waited in the outage as well.
+  // One that was re-sent after the pause ended was not held, however old it is.
   const isHeldUntilNow =
-    route.outageId !== null && delivery.number <= (route.heldUpTo ?? 0);
+    route.outageId !== null &&
+    delivery.number <= (route.heldUpTo ?? 0) &&
+    Number(delivery.resentAt.at(-1) ?? 0) <= Number(route.pauseEndedAt);
   await tx.delivery.update({
     where: { id: deliveryId },
     data: {

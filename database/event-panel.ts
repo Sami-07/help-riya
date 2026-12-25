@@ -26,20 +26,18 @@ export async function findEventPanel(
     title: titleOf(sender, type, bodyText),
     senderEventId: event.senderEventId,
     customerEmail: event.customerEmail,
-    deliveries: await Promise.all(
-      event.deliveries.map(async (delivery) => {
-        const route = `${sender.name} → ${delivery.app.name}`;
-        return {
-          id: delivery.id,
-          app: delivery.app,
-          route,
-          isRouteOn: delivery.route.isOn,
-          state: delivery.state,
-          isSendingAgain: await isSendingAgain(prisma, delivery, receivedAt),
-          history: historyOf(delivery, route, timeZone),
-        };
-      }),
-    ),
+    deliveries: event.deliveries.map((delivery) => {
+      const route = `${sender.name} → ${delivery.app.name}`;
+      return {
+        id: delivery.id,
+        app: delivery.app,
+        route,
+        isRouteOn: delivery.route.isOn,
+        state: delivery.state,
+        isSendingAgain: isSendingAgain(delivery, receivedAt),
+        history: historyOf(delivery, route, timeZone),
+      };
+    }),
     /** Null when the body is not text. */
     payload:
       bodyText !== null && readJson(bodyText) !== undefined
@@ -49,27 +47,17 @@ export async function findEventPanel(
   };
 }
 
-/** Whether it was held, its route is back because a check got through, and its app has not answered it since. */
-async function isSendingAgain(
-  prisma: PrismaClient,
-  { state, route, routeId, resentAt, tries }: Delivery,
+/** Whether it was held, the pause of its route is over, and its app has not answered it since. */
+function isSendingAgain(
+  { state, route, resentAt, tries }: Delivery,
   receivedAt: Date,
 ) {
-  if (state !== "waiting" || route.state === "paused") return false;
-  const accepted = await prisma.try.findFirst({
-    where: {
-      kind: "check",
-      outcome: "success",
-      delivery: { routeId },
-      finishedAt: { gt: resentAt.at(-1) ?? receivedAt },
-    },
-    orderBy: { finishedAt: "desc" },
-    select: { finishedAt: true },
-  });
-  const backAt = accepted?.finishedAt;
+  const { pauseEndedAt } = route;
+  if (state !== "waiting" || route.state === "paused" || !pauseEndedAt)
+    return false;
   return (
-    !!backAt &&
-    !tries.some(({ finishedAt }) => finishedAt && finishedAt > backAt)
+    pauseEndedAt > (resentAt.at(-1) ?? receivedAt) &&
+    !tries.some(({ finishedAt }) => finishedAt && finishedAt > pauseEndedAt)
   );
 }
 

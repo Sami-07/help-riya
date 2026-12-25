@@ -446,3 +446,70 @@ test("a Stuck event that is re-sent and held again in the same open outage count
     { id: open?.id, waited: 3, delivered: 3, stuck: 0 },
   ]);
 }, 30_000);
+
+test("an old event joins the outage when it is re-sent during the pause, and not when it is re-sent during the catch-up", async () => {
+  const app = apps.add();
+  app.answer = ({ body }) => ({
+    status: body.toString() === "bad" ? 500 : 200,
+  });
+  const { accountId, post, events, finished, routeTo, outagesOf } =
+    await sendTo([app.url]);
+  const changedRules = {
+    secondsBetweenTries: [4, 1, 1, 1],
+    secondsBetweenChecks: 3,
+    deliveriesPerCatchUpStep: 1,
+  };
+  const firstWorker = await runWorker(changedRules);
+  const idOf = async (index: number) =>
+    (await events())[index]?.deliveries[0]?.id ?? "";
+  for (const body of ["bad", "bad"]) await post(body);
+  await until(() => app.requests.length === 2);
+  for (const body of ["old", "old", "old"]) await post(body);
+  await until(async () =>
+    (await events())
+      .slice(2)
+      .every(({ deliveries: [one] }) => one?.state === "delivered"),
+  );
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  for (const body of ["held", "held"]) await post(body);
+  expect(await resend(accountId, [await idOf(2)])).toBe(1);
+  await until(async () => (await outagesOf(app.url)).open?.waited === 5);
+
+  // The steps after the first come an hour later, so the catch-up goes on until the test lets it end.
+  await pool.query(`
+    create function come_later() returns trigger language plpgsql as $$ begin new.start_after = now() + interval '1 hour'; return new; end $$;
+    create trigger come_later before insert on pgboss.job for each row
+      when (new.data ? 'catchUpAfter') execute function come_later()`);
+  try {
+    app.answer = undefined;
+    await until(async () => (await routeTo(app.url)).state === "sending");
+    // This one goes out by its own job before the next step.
+    expect(await resend(accountId, [await idOf(3)])).toBe(1);
+    await until(
+      async () => (await events())[3]?.deliveries[0]?.state === "delivered",
+    );
+    expect((await outagesOf(app.url)).open).toMatchObject({ waited: 5 });
+    // And this one still waits when the next steps come, because its own job comes an hour later.
+    await firstWorker.stop();
+    expect(await resend(accountId, [await idOf(4)])).toBe(1);
+    await pool.query(
+      "update pgboss.job set start_after = now() + interval '1 hour' where data ->> 'deliveryId' = $1",
+      [await idOf(4)],
+    );
+  } finally {
+    await pool.query("drop function come_later cascade");
+  }
+  await pool.query(
+    "update pgboss.job set start_after = now() where data ? 'catchUpAfter' and state = 'created'",
+  );
+  await runWorker(changedRules);
+  await until(async () => (await outagesOf(app.url)).open === null);
+  expect((await events())[4]?.deliveries[0]?.state).toBe("waiting");
+  await pool.query(
+    "update pgboss.job set start_after = now() where state = 'created'",
+  );
+  await finished();
+  expect((await outagesOf(app.url)).last24Hours).toMatchObject([
+    { waited: 5, delivered: 5 },
+  ]);
+}, 40_000);

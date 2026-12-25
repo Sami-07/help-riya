@@ -1,3 +1,6 @@
+-- AlterTable
+ALTER TABLE "Route" ADD COLUMN     "pauseEndedAt" TIMESTAMPTZ(3);
+
 -- CreateTable
 CREATE TABLE "WaitedRun" (
     "deliveryId" UUID NOT NULL,

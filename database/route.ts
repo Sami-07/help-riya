@@ -67,7 +67,7 @@ export async function endPause(tx: Transaction, routeId: string) {
   });
   return tx.route.update({
     where,
-    data: { heldUpTo: newest?.number ?? null },
+    data: { heldUpTo: newest?.number ?? null, pauseEndedAt: new Date() },
   });
 }
 
@@ -101,7 +101,10 @@ export async function catchUp(
     )
     update "Delivery" delivery
     set "jobId" = coalesce("keptJobId", gen_random_uuid()), "triesLeft" = ${rules.triesPerDelivery},
-      "nextTryAt" = ${new Date()}, "outageId" = coalesce(${route.outageId}::uuid, "outageId")
+      "nextTryAt" = ${new Date()},
+      -- One that was re-sent after the pause ended was not held, however old it is.
+      "outageId" = case when "resentAt"[cardinality("resentAt")] > ${route.pauseEndedAt} then "outageId"
+        else coalesce(${route.outageId}::uuid, "outageId") end
     from held where delivery.id = held.id
     returning delivery.id, delivery.number, delivery."jobId", "oldJobId"`;
 

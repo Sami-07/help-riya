@@ -14,7 +14,7 @@ export function findEvent(
         orderBy: { number: "asc" },
         include: {
           app: { select: { id: true, name: true } },
-          route: { select: { isOn: true, state: true } },
+          route: { select: { isOn: true, state: true, pauseEndedAt: true } },
           tries: { orderBy: { startedAt: "asc" } },
         },
       },
