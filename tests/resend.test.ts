@@ -432,6 +432,14 @@ test("a re-send of ticked events takes only what the filters show, and names eac
     countResendablePerApp(prisma, accountId, filters);
   expect(await perApp()).toEqual({ [ordersId]: 3, [inventoryId]: 3 });
   expect(await perApp({ state: "stuck" })).toEqual({ [ordersId]: 2 });
+  // The app of the menu decides, not the one that the list is filtered by.
+  const toOrders = { appId: ordersId };
+  expect(await perApp(toOrders)).toEqual({ [ordersId]: 3, [inventoryId]: 3 });
+  const { apps: other } = await countResendable(prisma, accountId, {
+    filters: toOrders,
+    toAppId: inventoryId,
+  });
+  expect(other).toMatchObject([{ app: { name: "Inventory app" }, count: 3 }]);
   const { apps: chosen } = await countResendable(prisma, accountId, {
     filters: {},
     exceptIds: ticked,
