@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   addApp,
+  addSender,
   addTestApp,
   createAccount,
   findSendersAndApps,
@@ -159,6 +160,21 @@ test('"Set up a test" ticks every sender for each app that was there', async () 
   for (const { id } of [own, old])
     expect((await findApp(prisma, accountId, id))?.routes).toMatchObject(
       FULL_SET.senders.map((sender) => ({ isOn: true, sender })),
+    );
+});
+
+test('"Set up a test" ticks a sender of the kind Other for both new test apps', async () => {
+  const accountId = await openAccount();
+  await addSender(prisma, { accountId, kind: "other", name: "Loyalty points" });
+  await setUpTest(prisma, accountId, hosted.url);
+
+  const added = await findSendersAndApps(prisma, accountId);
+  expect(added.apps).toHaveLength(2);
+  for (const { id } of added.apps)
+    expect((await findApp(prisma, accountId, id))?.routes).toMatchObject(
+      [{ kind: "other", name: "Loyalty points" }, ...FULL_SET.senders].map(
+        (sender) => ({ isOn: true, sender }),
+      ),
     );
 });
 
@@ -521,7 +537,7 @@ test("the apps named beside Send are exactly the ones that the samples reach", a
   expect(apps.byUrl(theirs.url)?.requests).toHaveLength(0);
 });
 
-test("nothing is sent when the events go to other apps than the page named", async () => {
+test("nothing is sent when the events go to an own app that the page did not name", async () => {
   const { accountId, senders, find } = await setUp();
   const senderId = senders[0]?.id ?? "";
   const pressWith = (appIds: string[]) =>
@@ -543,11 +559,21 @@ test("nothing is sent when the events go to other apps than the page named", asy
   expect(await pressWith(named)).toBeNull();
   const [first = "", second = ""] = named;
   expect(await pressWith([first, second, randomUUID()])).toBeNull();
-  expect(await pressWith([...named, orders.id, randomUUID()])).toBeNull();
   expect((await find()).count).toBe(0);
   expect(await findTestBatch(prisma, accountId)).toBeNull();
 
   expect(await pressWith(await findIds())).toMatchObject({ accepted: 1 });
+
+  // The question before Send is about her own apps, so no other difference stops the press.
+  const withOrders = await findIds();
+  await addTestApp(prisma, { accountId, name: "Mine" }, hosted.url);
+  expect(await pressWith(withOrders)).toMatchObject({ accepted: 1 });
+  const queue = openQueue(pool, "pgboss");
+  await turnRouteOff(prisma, queue, accountId, orders.id, senderId);
+  await queue.stop();
+  expect(await pressWith(withOrders)).toMatchObject({ accepted: 1 });
+  const { events } = await find();
+  expect(events.map(({ deliveries }) => deliveries.length)).toEqual([3, 4, 3]);
 });
 
 test("nobody can send to a sender of another account", async () => {

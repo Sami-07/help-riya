@@ -14,32 +14,22 @@ export type EventFilters = {
   /** Only on the way of senders that are on for the app, the ones that can be re-sent. */
   isRouteOn?: true;
   testBatchId?: string;
+  /** Only what comes after this event in the list, which has the newest first. */
+  olderThan?: { id: string; receivedAt: Date };
 };
 
-/**
- * The newest events of the account that match, up to the limit, and how many match in all. With the ID of an event the
- * list starts after that one. `left` is how many older ones follow.
- */
+/** The newest events of the account that match, up to the limit, and how many match in all. */
 export async function findEvents(
   prisma: PrismaClient,
   accountId: string,
   filters: EventFilters,
   limit: number,
-  olderThanId?: string,
 ) {
   const where = matching(accountId, filters);
-  const start = olderThanId
-    ? await prisma.event.findUnique({
-        where: { id: olderThanId, accountId },
-        select: { id: true, receivedAt: true },
-      })
-    : null;
-  const listed = start ? { ...where, ...olderThan(start) } : where;
-  const [count, inList, events] = await Promise.all([
+  const [count, events] = await Promise.all([
     prisma.event.count({ where }),
-    start ? prisma.event.count({ where: listed }) : null,
     prisma.event.findMany({
-      where: listed,
+      where,
       orderBy: [{ receivedAt: "desc" }, { id: "desc" }],
       take: Math.min(limit, rules.eventsListedAtMost),
       select: {
@@ -55,12 +45,7 @@ export async function findEvents(
       },
     }),
   ]);
-  return {
-    count,
-    left: (inList ?? count) - events.length,
-    olderThan: start?.receivedAt ?? null,
-    events: await withTitles(prisma, events),
-  };
+  return { count, events: await withTitles(prisma, events) };
 }
 
 /** The events, each with its title in plain words and whose it is. */
@@ -113,19 +98,20 @@ export async function findNewerAndOlder(
   filters: EventFilters,
   eventId: string,
 ) {
-  const event = await prisma.event.findUnique({
-    where: { id: eventId, accountId },
-    select: { receivedAt: true },
-  });
+  const event = await findPlace(prisma, accountId, eventId);
   if (!event) return { place: null, newer: null, older: null };
   const { receivedAt } = event;
   const where = matching(accountId, filters);
   const isNewer = {
-    ...where,
-    receivedAt: { gte: receivedAt },
-    OR: [
-      { receivedAt: { gt: receivedAt } },
-      { receivedAt, id: { gt: eventId } },
+    AND: [
+      where,
+      {
+        receivedAt: { gte: receivedAt },
+        OR: [
+          { receivedAt: { gt: receivedAt } },
+          { receivedAt, id: { gt: eventId } },
+        ],
+      },
     ],
   };
   const [matches, countNewer, newer, older] = await Promise.all([
@@ -137,7 +123,7 @@ export async function findNewerAndOlder(
       select: { id: true },
     }),
     prisma.event.findFirst({
-      where: { ...where, ...olderThan({ id: eventId, receivedAt }) },
+      where: { AND: [where, isOlderThan(event)] },
       orderBy: [{ receivedAt: "desc" }, { id: "desc" }],
       select: { id: true },
     }),
@@ -149,8 +135,16 @@ export async function findNewerAndOlder(
   };
 }
 
+/** Where an event of the account stands in the list. */
+export function findPlace(prisma: PrismaClient, accountId: string, id: string) {
+  return prisma.event.findUnique({
+    where: { id, accountId },
+    select: { id: true, receivedAt: true },
+  });
+}
+
 // The time on its own makes Postgres start at this event. With the "or" alone it reads from the end of the list.
-const olderThan = ({ id, receivedAt }: { id: string; receivedAt: Date }) => ({
+const isOlderThan = ({ id, receivedAt }: { id: string; receivedAt: Date }) => ({
   receivedAt: { lte: receivedAt },
   OR: [{ receivedAt: { lt: receivedAt } }, { receivedAt, id: { lt: id } }],
 });
@@ -158,12 +152,14 @@ const olderThan = ({ id, receivedAt }: { id: string; receivedAt: Date }) => ({
 /** With a state and an app, one delivery has to match both: "Stuck, Orders app" is stuck on the way to Orders app. */
 export function matching(
   accountId: string,
-  { state, appId, senderId, isRouteOn, testBatchId }: EventFilters,
+  { state, appId, senderId, isRouteOn, testBatchId, olderThan }: EventFilters,
 ) {
   return {
     accountId,
     senderId,
     testBatchId,
+    // Inside AND, because a caller may add an ID, a time or an OR of its own.
+    AND: olderThan && isOlderThan(olderThan),
     // An event only goes to apps of its own account. Naming the account keeps Postgres from reading everyone's deliveries.
     deliveries:
       state || appId

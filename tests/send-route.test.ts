@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { addSender, createAccount } from "database/account";
+import { addApp, addSender, createAccount } from "database/account";
+import { findEvents } from "database/events";
+import { findTestBatch } from "database/test-batch";
 import { expect, test, vi } from "vitest";
 import { POST } from "../dashboard/app/(dashboard)/test/send/route.ts";
-import { prisma, served } from "./event-path.ts";
+import { apps, prisma, served } from "./event-path.ts";
 
 const login = vi.hoisted(() => ({ accountId: "" }));
 
@@ -14,7 +16,7 @@ vi.mock("../dashboard/lib/account.ts", async () => {
 
 const OWN = "https://catchup.example";
 
-async function press(headers: Record<string, string>, appIds: string[] = []) {
+async function press(headers: Record<string, string>, hasOwnApp = false) {
   vi.stubEnv("RECEIVER_URL", served.url);
   const account = await createAccount(prisma, {
     clerkUserId: `user_${randomUUID()}`,
@@ -27,6 +29,12 @@ async function press(headers: Record<string, string>, appIds: string[] = []) {
     kind: "stripe",
     name: "Stripe",
   });
+  if (hasOwnApp)
+    await addApp(prisma, {
+      accountId: account.id,
+      name: "Orders app",
+      url: apps.add().url,
+    });
   const batchId = randomUUID();
   const { status } = await POST(
     new Request(`${OWN}/test/send`, {
@@ -37,17 +45,14 @@ async function press(headers: Record<string, string>, appIds: string[] = []) {
         senderId,
         sample: "payment_succeeded",
         count: 1,
-        appIds,
+        appIds: [],
       }),
     }),
   );
   return {
     status,
-    batches: await prisma.testBatch.findMany({
-      where: { id: batchId },
-      select: { askedFor: true, accepted: true, refused: true },
-    }),
-    events: await prisma.event.count({ where: { senderId } }),
+    batch: await findTestBatch(prisma, account.id),
+    events: (await findEvents(prisma, account.id, {}, 10)).count,
   };
 }
 
@@ -61,9 +66,9 @@ test.each([
     { Host: "inside", "X-Forwarded-Host": "catchup.example", Origin: OWN },
   ],
 ])("a press of Send in %s sends the samples", async (_in, headers) => {
-  expect(await press(headers)).toEqual({
+  expect(await press(headers)).toMatchObject({
     status: 204,
-    batches: [{ askedFor: 1, accepted: 1, refused: 0 }],
+    batch: { askedFor: 1, accepted: 1, refused: 0, saved: 1 },
     events: 1,
   });
 });
@@ -93,11 +98,13 @@ test.each([
   ["a sender that names no origin", HOST],
   ["a sender that names nothing", {}],
 ])("a POST from %s is refused and sends nothing", async (_from, headers) => {
-  expect(await press(headers)).toEqual({ status: 403, batches: [], events: 0 });
+  expect(await press(headers)).toEqual({ status: 403, batch: null, events: 0 });
 });
 
-test("a press with other apps than the page named sends nothing", async () => {
-  expect(
-    await press({ "Sec-Fetch-Site": "same-origin" }, [randomUUID()]),
-  ).toEqual({ status: 409, batches: [], events: 0 });
+test("a press that would reach an own app that the page did not name sends nothing", async () => {
+  expect(await press({ "Sec-Fetch-Site": "same-origin" }, true)).toEqual({
+    status: 409,
+    batch: null,
+    events: 0,
+  });
 });

@@ -61,8 +61,8 @@ export async function findAppsReached(prisma: PrismaClient, accountId: string) {
 }
 
 /**
- * One press of Send: posts the sample events to the sender's receiving URL and counts the answers. When the sender's
- * events go to other apps than the owner was told, it sends nothing and returns null.
+ * One press of Send: posts the sample events to the sender's receiving URL and counts the answers. When the events
+ * would reach one of the owner's own apps that the page did not name, it sends nothing and returns null.
  */
 export async function sendSamples(
   prisma: PrismaClient,
@@ -87,17 +87,18 @@ export async function sendSamples(
     where: { id: senderId, accountId, kind },
   });
   const firstTurn = await prisma.$transaction(async (tx) => {
-    // Two presses at once would take the same orders, and no app is ticked in between.
+    // Two presses at once would take the same orders.
     await lockAccount(tx, accountId);
-    const reached = await tx.route.findMany({
-      where: { senderId, isOn: true },
-      select: { appId: true },
+    const unnamed = await tx.route.findFirst({
+      where: {
+        senderId,
+        isOn: true,
+        appId: { notIn: appIds },
+        app: { kind: "own_url" },
+      },
+      select: { id: true },
     });
-    if (
-      reached.length !== appIds.length ||
-      reached.some(({ appId }) => !appIds.includes(appId))
-    )
-      return null;
+    if (unnamed) return null;
     // The next press goes on with the next customer.
     const before = await tx.testBatch.aggregate({
       where: { senderId, sample },

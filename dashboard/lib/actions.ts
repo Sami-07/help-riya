@@ -54,6 +54,7 @@ const selection = z.object({
     appId: z.uuid().optional(),
     senderId: z.uuid().optional(),
     testBatchId: z.uuid().optional(),
+    olderThan: z.object({ id: z.uuid(), receivedAt: z.date() }).optional(),
   }),
   eventIds: z.array(z.uuid()).optional(),
 });

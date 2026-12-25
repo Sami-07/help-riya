@@ -143,8 +143,8 @@ export function addTestApp(
 }
 
 /**
- * Adds Stripe, Shopify and GitHub as senders and two test apps. The senders go to every app of the account. An account
- * that already has one of the three senders is left as it is.
+ * Adds Stripe, Shopify and GitHub as senders and two test apps. Every sender of the account goes to the new apps, and the
+ * new senders to every app. An account that already has one of the three senders is left as it is.
  */
 export function setUpTest(
   prisma: PrismaClient,
@@ -153,14 +153,17 @@ export function setUpTest(
 ) {
   return prisma.$transaction(async (tx) => {
     await lockAccount(tx, accountId);
-    const isSetUp = await tx.sender.findFirst({
-      where: { accountId, kind: { not: "other" } },
-      select: { id: true },
+    const others = await tx.sender.findMany({
+      where: { accountId },
+      select: { id: true, kind: true },
     });
-    if (isSetUp) return;
+    if (others.some(({ kind }) => kind !== "other")) return;
     for (const name of ["Test app 1", "Test app 2"])
       await tx.app.create({
-        data: newTestApp({ accountId, name }, testAppsUrl),
+        data: {
+          ...newTestApp({ accountId, name }, testAppsUrl),
+          routes: { create: others.map(({ id }) => ({ senderId: id })) },
+        },
       });
     const apps = await tx.app.findMany({
       where: { accountId },

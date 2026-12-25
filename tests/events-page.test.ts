@@ -5,6 +5,7 @@ import {
   findEvents,
   findNewerAndOlder,
 } from "database/events";
+import { countResendable } from "database/resend";
 import { rules } from "database/rules";
 import { expect, test } from "vitest";
 import { apps, prisma, runWorker, sendTo } from "./event-path.ts";
@@ -145,30 +146,37 @@ test("however many events are asked for, the list holds no more than its most, a
 });
 
 test("the list goes on with the events older than the last one shown, to the very first", async () => {
-  const { accountId, post } = await setUp();
+  const { accountId, post, finished } = await setUp();
   const other = await setUp();
   for (const type of ["1", "2", "3", "4", "5"]) await post(ofType(type));
   await other.post(ofType("not hers"));
-  const after = async (page: Awaited<ReturnType<typeof findEvents>>) =>
-    findEvents(prisma, accountId, {}, 2, page.events.at(-1)?.id);
+  await runWorker();
+  await finished();
+  const after = ({ events }: Awaited<ReturnType<typeof findEvents>>) =>
+    findEvents(prisma, accountId, { olderThan: events.at(-1) }, 2);
 
   const first = await findEvents(prisma, accountId, {}, 2);
-  expect(first).toMatchObject({ count: 5, left: 3, olderThan: null });
+  expect(first.count).toBe(5);
   const second = await after(first);
   expect(typesOf(second)).toEqual(["3", "2"]);
-  expect(second).toMatchObject({
-    count: 5,
-    left: 1,
-    olderThan: first.events[1]?.receivedAt,
-  });
+  expect(second.count).toBe(3);
   const third = await after(second);
   expect(typesOf(third)).toEqual(["1"]);
-  expect(third).toMatchObject({ count: 5, left: 0 });
+  expect(third.count).toBe(1);
 
-  const [theirs] = (await findEvents(prisma, other.accountId, {}, 1)).events;
-  const page = await findEvents(prisma, accountId, {}, 2, theirs?.id);
-  expect(typesOf(page)).toEqual(["5", "4"]);
-  expect(page.olderThan).toBeNull();
+  // The states above the list, "Re-send all that match" and an event's place are about the same events.
+  const filters = { olderThan: first.events.at(-1) };
+  expect(await countEventsByState(prisma, accountId, filters)).toMatchObject({
+    delivered: 3,
+  });
+  const { apps: resendable } = await countResendable(prisma, accountId, {
+    filters,
+  });
+  expect(resendable.map((app) => app.count)).toEqual([3, 3]);
+  const [newest] = second.events;
+  expect(
+    await findNewerAndOlder(prisma, accountId, filters, newest?.id ?? ""),
+  ).toEqual({ place: 1, newer: null, older: second.events[1]?.id });
 });
 
 test("Newer and Older move through the filtered list, and stay inside the account", async () => {
