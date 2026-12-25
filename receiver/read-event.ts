@@ -56,6 +56,35 @@ export function readEvent(
   }
 }
 
+/** The repository a GitHub event is about, and the merge, if the event is one. */
+export function readRepository({
+  bodyText,
+  type,
+  senderEventId,
+}: ReturnType<typeof readEvent>) {
+  const json = readJson(bodyText);
+  const fullName = short(at(json, "repository.full_name"));
+  const mainBranch = short(at(json, "repository.default_branch"));
+  if (!fullName || !mainBranch) return null;
+
+  const author = short(at(json, "pusher.name"));
+  const isMerge =
+    type === "push" &&
+    at(json, "ref") === `refs/heads/${mainBranch}` &&
+    at(json, "deleted") !== true;
+  if (!isMerge || !author) return { fullName, mainBranch, merge: null };
+  const message = filled(at(json, "head_commit.message")) ?? "";
+  return {
+    fullName,
+    mainBranch,
+    merge: {
+      author,
+      message: message.slice(0, 2_000),
+      githubDeliveryId: short(senderEventId),
+    },
+  };
+}
+
 function readText(body: Uint8Array) {
   try {
     return storable(new TextDecoder("utf-8", { fatal: true }).decode(body));
@@ -66,6 +95,12 @@ function readText(body: Uint8Array) {
 
 function filled(value: unknown) {
   return typeof value === "string" && value !== "" ? storable(value) : null;
+}
+
+// GitHub's names and IDs are far shorter, and an index of Postgres refuses a text of a few thousand characters.
+function short(value: unknown) {
+  const text = filled(value);
+  return text !== null && text.length <= 255 ? text : null;
 }
 
 // A Postgres text column cannot hold a zero byte, and a save must never fail on a field we read.

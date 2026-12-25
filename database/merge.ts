@@ -1,0 +1,156 @@
+import type { Merge, Prisma, PrismaClient } from "./generated/client.ts";
+
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const MAY_BE_RELATED_FOR_MS = 30 * MINUTE_MS;
+const LOOK_BACK_MS = 24 * HOUR_MS;
+const MOST_MERGES_SHOWN = 3;
+
+type SeenRepository = {
+  fullName: string;
+  mainBranch: string;
+  merge: Pick<Merge, "author" | "message" | "githubDeliveryId"> | null;
+};
+
+/** Saves the repository a GitHub event is about, if it is new, and the merge, if the event is one. */
+export async function saveRepository(
+  tx: Prisma.TransactionClient,
+  event: { id: string; accountId: string; receivedAt: Date },
+  { fullName, mainBranch, merge }: SeenRepository,
+) {
+  const { accountId, receivedAt } = event;
+  const where = { accountId_fullName: { accountId, fullName } };
+  // Not an upsert: its lock would make all events of a repository wait for each other.
+  let repository = await tx.repository.findUnique({ where });
+  if (!repository) {
+    await tx.repository.createMany({
+      data: { accountId, fullName, mainBranch, firstSeenAt: receivedAt },
+      skipDuplicates: true,
+    });
+    repository = await tx.repository.findUniqueOrThrow({ where });
+  }
+  if (merge)
+    await tx.merge.createMany({
+      data: {
+        ...merge,
+        repositoryId: repository.id,
+        eventId: event.id,
+        receivedAt,
+      },
+      skipDuplicates: true,
+    });
+}
+
+/** The repositories the account can link an app to: every one it has received a GitHub event about. */
+export function findRepositories(prisma: PrismaClient, accountId: string) {
+  return prisma.repository.findMany({
+    where: { accountId },
+    orderBy: { fullName: "asc" },
+    select: { id: true, fullName: true },
+  });
+}
+
+export async function linkRepository(
+  prisma: PrismaClient,
+  accountId: string,
+  appId: string,
+  repositoryId: string,
+) {
+  await prisma.app.update({
+    where: { id: appId, accountId },
+    data: { repository: { connect: { id: repositoryId, accountId } } },
+  });
+}
+
+export async function unlinkRepository(
+  prisma: PrismaClient,
+  accountId: string,
+  appId: string,
+) {
+  await prisma.app.update({
+    where: { id: appId, accountId },
+    data: { repositoryId: null },
+  });
+}
+
+/** What to show about the code merged before an outage of the account. */
+export async function findCodeLine(
+  prisma: PrismaClient,
+  accountId: string,
+  outageId: string,
+) {
+  const outage = await prisma.outage.findUnique({
+    where: { id: outageId, app: { accountId } },
+    select: { startedAt: true, app: { select: { repositoryId: true } } },
+  });
+  if (!outage) return null;
+  const { startedAt, app } = outage;
+  if (app.repositoryId === null) return tellCode(startedAt, null);
+  const merges = await prisma.merge.findMany({
+    where: {
+      repositoryId: app.repositoryId,
+      receivedAt: {
+        gte: new Date(startedAt.getTime() - LOOK_BACK_MS),
+        lte: startedAt,
+      },
+    },
+    orderBy: { receivedAt: "desc" },
+    take: MOST_MERGES_SHOWN,
+  });
+  return tellCode(startedAt, merges);
+}
+
+/** The words for the merges of the 24 hours before an outage, the newest first, or for an app that is not linked. */
+export function tellCode(
+  outageStartedAt: Date,
+  merges: Pick<Merge, "author" | "message" | "receivedAt">[] | null,
+) {
+  if (merges === null)
+    return {
+      form: "not_linked" as const,
+      line: "Link this app to its code to see what shipped before this",
+      earlier: [],
+    };
+  const [newest, ...others] = merges.map(({ author, message, receivedAt }) => {
+    const [firstLine = ""] = message.trim().split(/[\r\n]/);
+    const title = firstLine.replace(/^(.{100}).+$/su, "$1…");
+    return {
+      msBefore: outageStartedAt.getTime() - receivedAt.getTime(),
+      title,
+      titleAndAuthor: title ? `'${title}' by ${author}` : `by ${author}`,
+    };
+  });
+  if (!newest)
+    return {
+      form: "none" as const,
+      line: "No code merged in the 24 hours before this.",
+      earlier: [],
+    };
+  if (newest.msBefore > MAY_BE_RELATED_FOR_MS)
+    return {
+      form: "last" as const,
+      line: `Last code merged: ${span(newest.msBefore)} before this started.`,
+      earlier: [],
+    };
+  return {
+    form: "may_be_related" as const,
+    line: `Code merged ${span(newest.msBefore)} before this started${newest.title ? ":" : ""} ${newest.titleAndAuthor}. It may be related.`,
+    earlier: others
+      .filter(({ msBefore }) => msBefore <= MAY_BE_RELATED_FOR_MS)
+      .map(
+        ({ titleAndAuthor, msBefore }) =>
+          `Earlier: ${titleAndAuthor}, ${span(msBefore)} before.`,
+      ),
+  };
+}
+
+function span(ms: number) {
+  const minutes = Math.floor(ms / MINUTE_MS);
+  if (minutes < 1) return "less than a minute";
+  if (minutes < 60) return many(minutes, "minute");
+  return many(Math.floor(minutes / 60), "hour");
+}
+
+function many(count: number, thing: string) {
+  return `${String(count)} ${thing}${count === 1 ? "" : "s"}`;
+}
