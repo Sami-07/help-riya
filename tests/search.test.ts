@@ -12,7 +12,7 @@ import {
   readSearch,
 } from "database/events";
 import { openQueue } from "database/open-queue";
-import { countResendable, resendDeliveries } from "database/resend";
+import { countResendable, resendCounted } from "database/resend";
 import { afterAll, expect, test } from "vitest";
 import {
   apps,
@@ -160,10 +160,10 @@ test("a pasted ID finds only the events with exactly that ID, and only those are
   expect(await countEventsByState(prisma, accountId, filters)).toMatchObject({
     delivered: 2,
   });
-  const { deliveryIds, askedAt } = await countResendable(prisma, accountId, {
+  const { id } = await countResendable(prisma, accountId, {
     filters,
   });
-  await resendDeliveries(prisma, boss, accountId, deliveryIds, askedAt);
+  await resendCounted(prisma, boss, accountId, id);
   await finished();
   const sentNow = app.requests.slice(4).map(({ body }) => body.toString());
   expect(sentNow.toSorted()).toEqual([again, first]);
@@ -426,16 +426,17 @@ test("re-sending everything that was found leaves the other events alone, and a 
   await post("asha 3");
   const ask = (search: string) =>
     countResendable(prisma, accountId, { filters: { search } });
-  expect(await ask("as")).toMatchObject({ apps: [], deliveryIds: [] });
-  const { apps: perApp, deliveryIds, askedAt } = await ask("asha");
+  expect(await ask("as")).toMatchObject({ apps: [] });
+  const { apps: perApp, id } = await ask("asha");
   expect(perApp).toMatchObject([{ count: 2 }]);
   const [first, , third] = await events();
+  const { deliveryIds } = await prisma.resendQuestion.findUniqueOrThrow({
+    where: { id },
+  });
   expect(deliveryIds).toEqual(
     [first, third].map((event) => event?.deliveries[0]?.id),
   );
-  expect(
-    await resendDeliveries(prisma, boss, accountId, deliveryIds, askedAt),
-  ).toBe(2);
+  expect(await resendCounted(prisma, boss, accountId, id)).toBe(2);
   await runWorker();
   await finished();
   const sentNow = app.requests.slice(3).map(({ body }) => body.toString());

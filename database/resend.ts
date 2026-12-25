@@ -9,8 +9,8 @@ import { rules } from "./rules.ts";
 export type Selection = { filters: EventFilters; eventIds?: string[] };
 
 /**
- * What a re-send of these events would send: how many to each app, and exactly which deliveries. The press sends these
- * and nothing else, whatever has changed by then.
+ * What a re-send of these events would send: how many to each app. Exactly which deliveries these are is saved, so that
+ * the press sends these and nothing else, whatever has changed by then. The list is too long to go through the browser.
  */
 export async function countResendable(
   prisma: PrismaClient,
@@ -18,33 +18,46 @@ export async function countResendable(
   selection: Selection,
 ) {
   const askedAt = new Date();
-  const limit = rules.deliveriesPerResend;
-  const matches = await inTime(prisma, selection.filters, (tx) =>
+  const deliveries = await inTime(prisma, selection.filters, (tx) =>
     tx.delivery.findMany({
       where: resendable(accountId, selection),
-      orderBy: [{ finishedAt: "asc" }, { number: "asc" }],
-      take: limit + 1,
-      select: { id: true, number: true, appId: true },
+      orderBy: { number: "asc" },
+      select: { id: true, appId: true },
     }),
   );
-  const deliveries = matches
-    .slice(0, limit)
-    .sort((one, other) => one.number - other.number);
+  const perApp = new Map<string, number>();
+  for (const { appId } of deliveries)
+    perApp.set(appId, (perApp.get(appId) ?? 0) + 1);
   const apps = await prisma.app.findMany({
-    where: { id: { in: deliveries.map(({ appId }) => appId) } },
+    where: { id: { in: [...perApp.keys()] } },
     orderBy: { id: "asc" },
     select: { id: true, name: true, pausedByOwnerAt: true },
   });
+  const { id } = await prisma.resendQuestion.create({
+    data: { accountId, askedAt, deliveryIds: deliveries.map(({ id }) => id) },
+    select: { id: true },
+  });
   return {
+    id,
     apps: apps.map(({ id, name, pausedByOwnerAt }) => ({
       app: { id, name, isPausedByOwner: pausedByOwnerAt !== null },
-      count: deliveries.filter(({ appId }) => appId === id).length,
+      count: perApp.get(id) ?? 0,
     })),
-    deliveryIds: deliveries.map(({ id }) => id),
-    askedAt,
-    /** The most that one re-send takes, when more than that match. The ones that finished longest ago are taken. */
-    limit: matches.length > limit ? limit : null,
   };
+}
+
+/** Sends what the question counted, and returns how many. What was re-sent since the question is left out. */
+export async function resendCounted(
+  prisma: PrismaClient,
+  boss: PgBoss,
+  accountId: string,
+  questionId: string,
+) {
+  const { deliveryIds, askedAt } =
+    await prisma.resendQuestion.findUniqueOrThrow({
+      where: { id: questionId, accountId },
+    });
+  return resendDeliveries(prisma, boss, accountId, deliveryIds, askedAt);
 }
 
 /** Of each event only the deliveries that match, so "Stuck" never re-sends a Delivered one beside it. */

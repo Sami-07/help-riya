@@ -12,7 +12,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { countResendable, resendDeliveries } from "@/lib/actions";
+import { countResendable, resendCounted } from "@/lib/actions";
 import { count } from "@/lib/count";
 import { WorkingButton } from "./working-button";
 
@@ -38,7 +38,7 @@ export function ResendSelected({
   const [problem, setProblem] = useState<string>();
   const [isCounting, startCounting] = useTransition();
   const [isSending, startSending] = useTransition();
-  const { apps = [], limit } = question ?? {};
+  const { apps = [] } = question ?? {};
   const asked = apps.reduce((sum, app) => sum + app.count, 0);
   const paused = apps.flatMap(({ app }) =>
     app.isPausedByOwner ? [app.name] : [],
@@ -68,8 +68,7 @@ export function ResendSelected({
     startSending(async () => {
       setProblem(undefined);
       try {
-        const { deliveryIds, askedAt } = question;
-        const resent = await resendDeliveries(deliveryIds, askedAt);
+        const resent = await resendCounted(question.id);
         onSent?.();
         if (resent === asked) setIsOpen(false);
         else {
@@ -119,8 +118,6 @@ export function ResendSelected({
                   : "None of these can be re-sent"}
             </DialogTitle>
             <DialogDescription>
-              {limit &&
-                `One re-send takes at most ${inIndia(limit)}, so this takes the ones that finished longest ago. `}
               {asked > 0 &&
                 "Each one goes back into normal sending with a fresh 5 tries. It keeps the same event ID, so the app can skip any it has already handled. "}
               {!problem &&

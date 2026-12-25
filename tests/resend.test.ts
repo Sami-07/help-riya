@@ -9,7 +9,11 @@ import {
 import { findEvents, type EventFilters } from "database/events";
 import { openQueue } from "database/open-queue";
 import { findOutage } from "database/outage";
-import { countResendable, resendDeliveries } from "database/resend";
+import {
+  countResendable,
+  resendCounted,
+  resendDeliveries,
+} from "database/resend";
 import { rules } from "database/rules";
 import { afterAll, expect, test, vi } from "vitest";
 import {
@@ -49,12 +53,12 @@ const askAndResend = async (
   eventIds?: string[],
   beforeThePress?: () => Promise<unknown>,
 ) => {
-  const { deliveryIds, askedAt } = await countResendable(prisma, accountId, {
+  const { id } = await countResendable(prisma, accountId, {
     filters,
     eventIds,
   });
   await beforeThePress?.();
-  return resendDeliveries(prisma, boss, accountId, deliveryIds, askedAt);
+  return resendCounted(prisma, boss, accountId, id);
 };
 
 // Fails one event alone without pausing its route, and quickly.
@@ -176,34 +180,44 @@ test("60 events to 5 apps, 300 deliveries, are re-sent in one step, and each app
   }
 }, 60_000);
 
-test("one re-send takes at most its limit, and the question says so", async () => {
-  const app = apps.add();
-  const { accountId, post, finished } = await sendTo([app.url]);
-  const limitOf = async (eventIds?: string[]) =>
-    (await countResendable(prisma, accountId, { filters: {}, eventIds })).limit;
+test("one press re-sends everything that matches, however many that is", async () => {
+  const many = Array.from({ length: 101 }, () => apps.add());
+  const { accountId, post } = await sendTo(many.map(({ url }) => url));
+  for (let batch = 0; batch < 10; batch += 1)
+    await Promise.all(Array.from({ length: 10 }, () => post()));
+  // Unticked and ticked again, they are all Not sent, and none of them has to go out first.
+  const routes = await prisma.route.findMany({ where: { app: { accountId } } });
+  for (const { appId, senderId } of routes) {
+    await turnRouteOff(prisma, boss, accountId, appId, senderId);
+    await turnRouteOn(prisma, boss, accountId, appId, senderId);
+  }
+  const waiting = () =>
+    prisma.delivery.count({
+      where: { state: "waiting", event: { accountId } },
+    });
+  expect(await waiting()).toBe(0);
+
+  expect(await counts(accountId)).toEqual(Array(101).fill(["Orders app", 100]));
+  const started = Date.now();
+  expect(await askAndResend(accountId)).toBe(10_100);
+  console.log(`Re-sending 10,100 took ${String(Date.now() - started)} ms`);
+  expect(await waiting()).toBe(10_100);
+}, 120_000);
+
+test("another account cannot press Re-send on a question", async () => {
+  const [app, theirs] = [apps.add(), apps.add()];
+  const riya = await sendTo([app.url]);
+  const other = await sendTo([theirs.url]);
   await runWorker();
-  for (const body of ["1", "2", "3"]) {
-    await post(body);
-    await finished();
-  }
-  expect(await limitOf()).toBeNull();
-  const { deliveriesPerResend } = rules;
-  rules.deliveriesPerResend = 2;
-  try {
-    expect(await limitOf()).toBe(2);
-    expect(await counts(accountId)).toEqual([["Orders app", 2]]);
-    expect(await askAndResend(accountId)).toBe(2);
-  } finally {
-    rules.deliveriesPerResend = deliveriesPerResend;
-  }
-  await finished();
-  expect(app.requests.map(({ body }) => body.toString()).toSorted()).toEqual([
-    "1",
-    "1",
-    "2",
-    "2",
-    "3",
-  ]);
+  await other.post();
+  await other.finished();
+  const { id } = await countResendable(prisma, other.accountId, {
+    filters: {},
+  });
+  await expect(
+    resendCounted(prisma, boss, riya.accountId, id),
+  ).rejects.toThrow();
+  expect((await other.onlyDelivery()).delivery.state).toBe("delivered");
 });
 
 test("a re-send that needs longer than one save may take still gets everything out", async () => {

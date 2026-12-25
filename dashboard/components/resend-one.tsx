@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useTransition } from "react";
-import { resendDeliveries } from "@/lib/actions";
+import { resendDelivery } from "@/lib/actions";
 import { WorkingButton } from "./working-button";
 
 export function ResendOne({
@@ -24,7 +24,7 @@ export function ResendOne({
           startWorking(async () => {
             setProblem(undefined);
             try {
-              if ((await resendDeliveries([deliveryId])) === 0)
+              if (!(await resendDelivery(deliveryId)))
                 setProblem(
                   "Not re-sent. It is on its way already, or was just turned off.",
                 );
