@@ -5,6 +5,7 @@ import {
   type DeliveryJob,
   type RouteJob,
 } from "database/queue";
+import { endOutageIfOver } from "database/outage";
 import { rules } from "database/rules";
 import { fromPrisma, type Job, type PgBoss } from "pg-boss";
 import {
@@ -132,7 +133,7 @@ async function startNormal(
       isPaused || triesLeft === 0 ? "" : " Sent again.",
     );
   if (isPaused) {
-    await hold(tx, deliveryId);
+    await hold(tx, deliveryId, route);
     return null;
   }
   if (triesLeft === 0) {
@@ -145,12 +146,20 @@ async function startNormal(
         jobId: null,
       },
     });
+    await endOutageIfOver(tx, delivery.outageId);
     return null;
   }
 
+  // Its own job came up before the catch-up reached it. It was held until then, so it waited in the outage as well.
+  const isHeldUntilNow =
+    route.outageId !== null && delivery.number <= (route.heldUpTo ?? 0);
   await tx.delivery.update({
     where: { id: deliveryId },
-    data: { triesLeft: triesLeft - 1, nextTryAt: null },
+    data: {
+      triesLeft: triesLeft - 1,
+      nextTryAt: null,
+      ...(isHeldUntilNow && { outageId: route.outageId }),
+    },
   });
   return openTry(
     tx,
@@ -232,7 +241,7 @@ async function startCheck(
     await boss.deleteJob(DELIVERY_QUEUE, delivery.jobId, {
       db: fromPrisma(tx),
     });
-    await hold(tx, delivery.id);
+    await hold(tx, delivery.id, route);
   }
   return openTry(tx, "check", route, delivery);
 }
@@ -302,7 +311,7 @@ function finish(
     // The route was paused after this try started, so its reply says nothing about the route any more.
     const isLate = pauseNumber !== route.pauseNumber;
     if (result.outcome === "success") {
-      await tx.delivery.update({
+      const { outageId } = await tx.delivery.update({
         where,
         data: { state: "delivered", finishedAt, jobId: null },
       });
@@ -310,8 +319,9 @@ function finish(
       else if (!isLate && route.failuresInARow > 0)
         await tx.route.update({
           where: { id: route.id },
-          data: { failuresInARow: 0 },
+          data: { failuresInARow: 0, firstFailedAt: null },
         });
+      await endOutageIfOver(tx, outageId);
       return;
     }
 
@@ -320,30 +330,42 @@ function finish(
       return;
     }
     if (isLate) {
-      if (route.state === "paused") await hold(tx, delivery.id);
+      if (route.state === "paused") await hold(tx, delivery.id, route);
       else await queueDelivery(tx, boss, delivery, rules.triesPerDelivery, 0);
       return;
     }
 
     const failuresInARow = route.failuresInARow + 1;
+    const firstFailedAt = route.firstFailedAt ?? result.startedAt;
     if (failuresInARow >= rules.failuresInARowBeforePause) {
-      await hold(tx, delivery.id);
-      await pause(tx, boss, route, failuresInARow);
+      const paused = await pause(
+        tx,
+        boss,
+        route,
+        failuresInARow,
+        firstFailedAt,
+      );
+      await hold(tx, delivery.id, paused);
+      await tx.try.update({
+        where: { id: tryId },
+        data: { pausedRoute: true },
+      });
       return;
     }
     await tx.route.update({
       where: { id: route.id },
-      data: { failuresInARow },
+      data: { failuresInARow, firstFailedAt },
     });
 
     const { triesLeft } = delivery;
     const wait =
       rules.secondsBetweenTries[rules.secondsBetweenTries.length - triesLeft];
-    if (wait === undefined)
-      await tx.delivery.update({
+    if (wait === undefined) {
+      const { outageId } = await tx.delivery.update({
         where,
         data: { state: "stuck", finishedAt, jobId: null },
       });
-    else await queueDelivery(tx, boss, delivery, triesLeft, wait);
+      await endOutageIfOver(tx, outageId);
+    } else await queueDelivery(tx, boss, delivery, triesLeft, wait);
   }, TRANSACTION);
 }

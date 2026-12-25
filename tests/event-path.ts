@@ -3,6 +3,7 @@ import { addApp, addSender, createAccount } from "database/account";
 import { createPrisma, type SenderKind } from "database/client";
 import { findApp } from "database/app";
 import { findEvent } from "database/event";
+import { findOutages } from "database/outage";
 import type { rules } from "database/rules";
 import pg from "pg";
 import { createReceiver } from "receiver/receive";
@@ -27,7 +28,16 @@ beforeAll(async () => {
   // Nothing is ever deleted from our tables. A delete fails here, in every test.
   await pool.query(`
     create function refuse_delete() returns trigger language plpgsql as $$ begin raise 'a row was deleted'; end $$;
-    ${["Account", "Sender", "App", "Route", "Event", "Delivery", "Try"]
+    ${[
+      "Account",
+      "Sender",
+      "App",
+      "Route",
+      "Event",
+      "Delivery",
+      "Try",
+      "Outage",
+    ]
       .map(
         (table) =>
           `create trigger refuse_delete before delete on "${table}" for each row execute function refuse_delete();`,
@@ -67,6 +77,13 @@ export const CLOCK_SLACK_MS = 1_000;
 export const secondShortest = (waits: number[]) =>
   waits.toSorted((one, other) => one - other)[1];
 
+const NAMES = {
+  stripe: "Stripe",
+  shopify: "Shopify",
+  github: "GitHub",
+  other: "Loyalty points",
+};
+
 /** An account with one sender whose events go to each of the given URLs. */
 export async function sendTo(urls: string[], kind: SenderKind = "stripe") {
   const account = await createAccount(prisma, {
@@ -78,7 +95,7 @@ export async function sendTo(urls: string[], kind: SenderKind = "stripe") {
     const { token } = await addSender(prisma, {
       accountId: account.id,
       kind,
-      name: "A sender",
+      name: NAMES[kind],
     });
     return async (
       body: string | Uint8Array<ArrayBuffer> = "{}",
@@ -94,7 +111,7 @@ export async function sendTo(urls: string[], kind: SenderKind = "stripe") {
   };
   const post = await addPoster(kind);
   for (const url of urls)
-    await addApp(prisma, { accountId: account.id, name: "An app", url });
+    await addApp(prisma, { accountId: account.id, name: "Orders app", url });
 
   const events = async () => {
     const saved = await prisma.event.findMany({
@@ -110,16 +127,18 @@ export async function sendTo(urls: string[], kind: SenderKind = "stripe") {
       }),
     );
   };
+  const appAt = (url: string) =>
+    prisma.app.findFirstOrThrow({ where: { accountId: account.id, url } });
   /** The routes to the app with this URL, as the app's page will show them. */
-  const routesTo = async (url: string) => {
-    const { id } = await prisma.app.findFirstOrThrow({
-      where: { accountId: account.id, url },
-    });
-    return (await findApp(prisma, account.id, id))?.routes ?? [];
-  };
+  const routesTo = async (url: string) =>
+    (await findApp(prisma, account.id, (await appAt(url)).id))?.routes ?? [];
   return {
+    accountId: account.id,
     post,
     events,
+    /** The outages of the app with this URL, as Home will show them. */
+    outagesOf: async (url: string) =>
+      findOutages(prisma, account.id, (await appAt(url)).id),
     /** Adds a second sender, which goes to the same apps, and returns what posts its events. */
     addPoster,
     routesTo,

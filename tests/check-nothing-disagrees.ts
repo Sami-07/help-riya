@@ -44,9 +44,26 @@ export async function checkNothingDisagrees(
       (route.jobId === null) !== (route.checkingStoppedAt !== null)
     )
       disagreements.push(`Route ${route.id} is Paused and never checked again`);
+    if (route.state === "paused" && route.outageId === null)
+      disagreements.push(`Route ${route.id} is Paused and in no outage`);
   }
 
-  for (const { id, state, jobId, app, route, eventId, tries } of deliveries) {
+  for (const outage of await prisma.outage.findMany({
+    include: { routes: { where: { isOn: true } } },
+  })) {
+    const isOver =
+      outage.routes.length === 0 &&
+      !deliveries.some(
+        ({ outageId, state }) => outageId === outage.id && state === "waiting",
+      );
+    if (isOver !== (outage.endedAt !== null))
+      disagreements.push(
+        `Outage ${outage.id} is ${isOver ? "over and still open" : "not over and has an end"}`,
+      );
+  }
+
+  for (const delivery of deliveries) {
+    const { id, state, jobId, app, route, eventId, tries } = delivery;
     const requests = apps
       .byUrl(app.url)
       ?.requests.filter((request) => request.eventId === eventId);
@@ -68,6 +85,8 @@ export async function checkNothingDisagrees(
     // A held delivery waits for its route: for the next check, the rest of the catch-up or the owner.
     const isHeld =
       jobId === null && (route.state === "paused" || route.jobId !== null);
+    if (state === "waiting" && isHeld && delivery.outageId !== route.outageId)
+      disagreements.push(`${id} is held and not in the outage of its route`);
     if (
       state === "waiting" &&
       !isHeld &&
