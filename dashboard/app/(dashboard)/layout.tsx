@@ -19,7 +19,11 @@ export default keepLastGood(async function DashboardLayout({
   const { id: accountId, email } = await getAccount();
   const [{ senders, apps }, status] = await Promise.all([
     getSendersAndApps(),
-    findStatusLine(prisma, accountId),
+    // No page goes away because this one line could not be read.
+    findStatusLine(prisma, accountId).catch((error: unknown) => {
+      console.error("The status line could not be read:", error);
+      return null;
+    }),
   ]);
   return (
     <div className="min-h-screen md:grid md:grid-cols-[13rem_minmax(0,1fr)]">
@@ -73,12 +77,12 @@ export default keepLastGood(async function DashboardLayout({
         </div>
       </aside>
       <div className="min-w-0">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-2 text-sm empty:hidden">
-          <StatusLine {...status} />
-        </div>
-        <main className="p-4">
-          <KeepReading>{children}</KeepReading>
-        </main>
+        <KeepReading>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-2 text-sm empty:hidden">
+            {status && <StatusLine {...status} />}
+          </div>
+          <main className="p-4">{children}</main>
+        </KeepReading>
       </div>
     </div>
   );

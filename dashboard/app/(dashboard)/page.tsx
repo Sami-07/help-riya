@@ -1,6 +1,8 @@
 import { findEventPanel } from "database/event-panel";
-import { findEvents, findNewerAndOlder } from "database/events";
+import { cn } from "cn";
+import { findNewerAndOlder, matching } from "database/events";
 import { findHome } from "database/home";
+import { findBesideInOutage } from "database/outage";
 import { findOutagePanel } from "database/outage-panel";
 import Link from "next/link";
 import { EventPanel } from "@/components/event-panel";
@@ -45,6 +47,14 @@ export default keepLastGood(async function Home({
       <p className="mt-4 text-lg break-words text-muted-foreground">
         {home.under}
       </p>
+      {apps.length === 0 && (
+        <Link
+          href="/apps/new"
+          className={cn(buttonVariants({ size: "lg" }), "mt-8")}
+        >
+          Add your own app
+        </Link>
+      )}
       <div className="mt-10 space-y-8">
         <HomeRows home={home} timeZone={timeZone} />
       </div>
@@ -65,7 +75,11 @@ export default keepLastGood(async function Home({
           closeHref={homeHref({ outage: outage?.id, show })}
           newerHref={hrefTo(beside?.newer)}
           olderHref={hrefTo(beside?.older)}
-          position={beside?.position ?? null}
+          position={
+            beside?.place
+              ? `${beside.place.toLocaleString("en-IN")} of ${beside.count.toLocaleString("en-IN")}`
+              : null
+          }
         />
       )}
     </div>
@@ -78,28 +92,14 @@ async function findBeside(
   eventId: string,
   outage: Awaited<ReturnType<typeof findOutagePanel>>,
 ) {
-  if (!outage) {
-    const stuck = { state: "stuck" } as const;
-    const [{ place, newer, older }, { count }] = await Promise.all([
-      findNewerAndOlder(prisma, accountId, stuck, eventId),
-      findEvents(prisma, accountId, stuck, 1),
-    ]);
-    return { newer, older, position: tellPosition(place, count) };
-  }
-  const ids = outage.events.map(({ id }) => id);
-  const index = ids.indexOf(eventId);
-  if (index === -1) return null;
-  return {
-    newer: ids[index - 1],
-    older: ids[index + 1],
-    position: tellPosition(index + 1, outage.waited),
-  };
+  if (outage) return findBesideInOutage(prisma, outage.id, eventId);
+  const stuck = { state: "stuck", isRouteOn: true } as const;
+  const [beside, count] = await Promise.all([
+    findNewerAndOlder(prisma, accountId, stuck, eventId),
+    prisma.event.count({ where: matching(accountId, stuck) }),
+  ]);
+  return { ...beside, count };
 }
-
-const tellPosition = (place: number | null, count: number) =>
-  place === null
-    ? null
-    : `${place.toLocaleString("en-IN")} of ${count.toLocaleString("en-IN")}`;
 
 /** "Thursday 24 December, 08:52" */
 function now(timeZone: string) {

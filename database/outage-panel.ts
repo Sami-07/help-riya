@@ -1,7 +1,13 @@
+import { isSendingAgain } from "./event-panel.ts";
 import { withTitles } from "./events.ts";
-import type { PrismaClient } from "./generated/client.ts";
+import type { DeliveryState, PrismaClient } from "./generated/client.ts";
 import { tellMessage } from "./outage-message.ts";
-import { findOutage, findStillStuck, type Step } from "./outage.ts";
+import {
+  countResentSince,
+  findOutage,
+  findResendable,
+  type Step,
+} from "./outage.ts";
 import { count, fromTo, clock, howLong, replyInWords } from "./words.ts";
 
 /** An outage of the account as its panel shows it, with the newest of the events that waited in it. */
@@ -14,20 +20,35 @@ export async function findOutagePanel(
 ) {
   const outage = await findOutage(prisma, accountId, outageId, eventsAtMost);
   if (!outage) return null;
-  const { app, startedAt, recoveredAt, lastReply } = outage;
-  const [message, stillStuck, events] = await Promise.all([
+  const { app, startedAt, recoveredAt, overAt, lastReply } = outage;
+  const [message, resendable, resent, events, now] = await Promise.all([
     tellMessage(prisma, outage, timeZone),
-    findStillStuck(prisma, outageId),
+    findResendable(prisma, [outageId]),
+    countResentSince(prisma, outageId),
     withTitles(prisma, outage.events),
+    prisma.delivery.findMany({
+      where: { id: { in: outage.events.map(({ delivery }) => delivery.id) } },
+      select: {
+        id: true,
+        number: true,
+        state: true,
+        resentAt: true,
+        app: { select: { pausedByOwnerAt: true } },
+        route: true,
+        tries: { select: { finishedAt: true } },
+      },
+    }),
   ]);
+  const nowOf = new Map(now.map((delivery) => [delivery.id, delivery]));
   return {
     id: outage.id,
     app,
     startedAt,
     recoveredAt,
+    overAt,
     endedAt: outage.endedAt,
-    title: `${app.name}: ${recoveredAt ? fromTo(startedAt, recoveredAt, timeZone) : `${clock(startedAt, timeZone)} to now`}`,
-    summary: `${app.name} ${recoveredAt ? `failed for ${howLong(outage.lastedMs)}` : "is failing"}.`,
+    title: `${app.name}: ${overAt ? fromTo(startedAt, overAt, timeZone) : `${clock(startedAt, timeZone)} to now`}`,
+    summary: `${app.name} ${overAt ? `failed for ${howLong(outage.lastedMs)}` : outage.pausesEndedAt ? "was failing, and we are trying it again" : "is failing"}.`,
     /** Whether a message was emailed, or why not. */
     message,
     /** How many events waited, and what became of them in this outage. */
@@ -35,17 +56,40 @@ export async function findOutagePanel(
     delivered: outage.delivered,
     stuck: outage.stuck,
     waiting: outage.waiting,
-    /** How many of the Stuck ones still are. */
-    stillStuck: stillStuck.length,
-    /** The IDs of those that a re-send would send. */
-    resendable: stillStuck.flatMap(({ eventId, canBeResent }) =>
-      canBeResent ? eventId : [],
-    ),
+    /** The IDs of the Stuck ones that a re-send would send. */
+    resendable: resendable.map(({ eventId }) => eventId),
+    /** What became since of those that were re-sent. The numbers above stay as they were. */
+    resentSince: tellResent(resent),
     customers: outage.customers,
     lastReply: lastReply && replyInWords(lastReply),
     steps: foldSteps(outage.steps, timeZone),
-    events,
+    events: events.map((event) => {
+      const delivery = nowOf.get(event.delivery.id);
+      return {
+        ...event,
+        /** As it is now, also when it was re-sent after the outage. */
+        state: delivery?.state ?? event.delivery.state,
+        isSendingAgain: delivery !== undefined && isSendingAgain(delivery),
+      };
+    }),
   };
+}
+
+const STATES: Record<DeliveryState, string> = {
+  waiting: "waiting",
+  delivered: "delivered",
+  stuck: "stuck",
+  not_sent: "not sent",
+};
+
+/** "2 of them were re-sent since: 1 delivered, 1 stuck." */
+function tellResent(resent: { state: DeliveryState; events: number }[]) {
+  const all = resent.reduce((sum, { events }) => sum + events, 0);
+  if (all === 0) return "";
+  const states = resent.map(
+    ({ state, events }) => `${events.toLocaleString("en-IN")} ${STATES[state]}`,
+  );
+  return `${all.toLocaleString("en-IN")} of them ${all === 1 ? "was" : "were"} re-sent since: ${states.join(", ")}.`;
 }
 
 /** Tries that failed in the same way, with nothing else in between, are told once with their number. */

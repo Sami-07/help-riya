@@ -10,6 +10,8 @@ export type EventFilters = {
   state?: DeliveryState;
   appId?: string;
   senderId?: string;
+  /** Only on the way of senders that are on for the app, the ones that can be re-sent. */
+  isRouteOn?: true;
 };
 
 /** The newest events of the account that match, up to the limit, and how many match in all. */
@@ -139,7 +141,7 @@ export async function findNewerAndOlder(
 /** With a state and an app, one delivery has to match both: "Stuck, Orders app" is stuck on the way to Orders app. */
 export function matching(
   accountId: string,
-  { state, appId, senderId }: EventFilters,
+  { state, appId, senderId, isRouteOn }: EventFilters,
 ) {
   return {
     accountId,
@@ -147,7 +149,14 @@ export function matching(
     // An event only goes to apps of its own account. Naming the account keeps Postgres from reading everyone's deliveries.
     deliveries:
       state || appId
-        ? { some: { state, appId, app: { accountId } } }
+        ? {
+            some: {
+              state,
+              appId,
+              app: { accountId },
+              route: isRouteOn && { isOn: true },
+            },
+          }
         : undefined,
   } satisfies Prisma.EventWhereInput;
 }

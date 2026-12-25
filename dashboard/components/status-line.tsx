@@ -4,7 +4,10 @@ import type { findStatusLine } from "database/home";
 import { cn } from "cn";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { useContext } from "react";
 import { count } from "@/lib/count";
+import { IsReachable } from "./keep-reading";
+import { IsCurrent } from "./last-good";
 
 const DOTS = {
   trouble: "bg-trouble",
@@ -12,13 +15,16 @@ const DOTS = {
   good: "bg-good-dot",
 };
 
-/** What Home's big sentence says, on every page but Home. */
+/** What Home's big sentence says, on every page but Home. Without a new read it goes away, because it may not be true any more. */
 export function StatusLine({
   tone,
   text,
   events,
 }: Awaited<ReturnType<typeof findStatusLine>>) {
-  if (usePathname() === "/") return null;
+  const isHome = usePathname() === "/";
+  const isCurrent = useContext(IsCurrent);
+  const isReachable = useContext(IsReachable);
+  if (isHome || !isCurrent || isReachable === false) return null;
   return (
     <Link
       href="/"

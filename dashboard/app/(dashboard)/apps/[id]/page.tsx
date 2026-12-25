@@ -123,7 +123,7 @@ export default keepLastGood(async function AppPage({
                   {outages.map((outage) => (
                     <TableRow key={outage.id}>
                       <TableCell className="px-3 py-1.5 font-mono text-xs whitespace-normal">
-                        {fromTo(outage.startedAt, outage.recoveredAt, timeZone)}
+                        {fromTo(outage.startedAt, outage.overAt, timeZone)}
                       </TableCell>
                       <TableCell className="px-3 py-1.5 whitespace-normal">
                         {howLong(outage.lastedMs)}

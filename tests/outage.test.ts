@@ -102,6 +102,7 @@ test("three failures in a row open one outage, and it is over once everything th
   expect(over?.endedAt?.getTime()).toBeGreaterThanOrEqual(
     delivery.finishedAt?.getTime() ?? Infinity,
   );
+  expect(over?.recoveredAt).toEqual(delivery.tries.at(-1)?.finishedAt);
   expect(over?.lastedMs).toBe(
     Number(over?.recoveredAt) - Number(firstTry?.startedAt),
   );

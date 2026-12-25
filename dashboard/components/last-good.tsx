@@ -1,8 +1,11 @@
 "use client";
 
-import { useContext, useState, type ReactNode } from "react";
+import { createContext, useContext, useState, type ReactNode } from "react";
 import { when } from "@/lib/time";
 import { IsReachable } from "./keep-reading";
+
+/** Whether the last try to read what is around here worked. */
+export const IsCurrent = createContext(true);
 
 type Good = { children: ReactNode; readAt: Date; timeZone: string | null };
 
@@ -20,7 +23,7 @@ export function LastGood({ good }: { good?: Good }) {
           Not updated since {when(last.readAt, last.timeZone)}.
         </p>
       )}
-      {last.children}
+      <IsCurrent value={good !== undefined}>{last.children}</IsCurrent>
     </>
   );
 }

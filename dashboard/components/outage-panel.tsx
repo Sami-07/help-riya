@@ -34,7 +34,7 @@ export function OutagePanel({
     | Pick<ComponentProps<typeof TryNowButton>, "isBeingTried" | "lastReplyAt">
     | undefined;
 }) {
-  const { id, app, recoveredAt, events, customers, stuck, resendable } = outage;
+  const { id, app, overAt, events, customers, stuck, resendable } = outage;
   const left = outage.waited - events.length;
   return (
     <SidePanel closeHref={homeHref()}>
@@ -46,7 +46,7 @@ export function OutagePanel({
       </SheetHeader>
       <div className="space-y-5 px-4 pb-28">
         <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          {recoveredAt ? (
+          {overAt ? (
             <Stat label="Waited" value={outage.waited} />
           ) : (
             <Stat
@@ -59,7 +59,7 @@ export function OutagePanel({
           <Stat
             label="Stuck"
             value={stuck}
-            className={outage.stillStuck > 0 ? "text-trouble" : undefined}
+            className={resendable.length > 0 ? "text-trouble" : undefined}
           />
           <Stat
             label="Customers"
@@ -74,6 +74,7 @@ export function OutagePanel({
         </dl>
         <div className="space-y-1 break-words">
           <p>{customers.sentence}</p>
+          {outage.resentSince && <p>{outage.resentSince}</p>}
           {outage.lastReply && (
             <p>Last reply from the app: {outage.lastReply}.</p>
           )}
@@ -139,11 +140,8 @@ export function OutagePanel({
                   </span>
                   <span className="text-right">
                     <StateWord
-                      state={event.delivery.state}
-                      isSendingAgain={
-                        event.delivery.state === "waiting" &&
-                        recoveredAt !== null
-                      }
+                      state={event.state}
+                      isSendingAgain={event.isSendingAgain}
                     />
                   </span>
                 </Link>

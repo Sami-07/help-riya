@@ -9,6 +9,7 @@ import {
 } from "database/controls";
 import { findEventPanel } from "database/event-panel";
 import { openQueue } from "database/open-queue";
+import { findBesideInOutage } from "database/outage";
 import { findOutagePanel } from "database/outage-panel";
 import { countResendable, resendDeliveries } from "database/resend";
 import { rules } from "database/rules";
@@ -135,7 +136,7 @@ test("the panel of an outage that is over shows its four numbers, the last reply
     waited: 3,
     delivered: 3,
     stuck: 0,
-    stillStuck: 0,
+    resentSince: "",
     customers: {
       known: 1,
       eventsWithNoEmail: 1,
@@ -163,7 +164,8 @@ test("the panel of an outage that is over shows its four numbers, the last reply
     {
       title: "Payment of ₹1,200 succeeded",
       customer: "asha@shop.in",
-      delivery: { state: "delivered" },
+      state: "delivered",
+      isSendingAgain: false,
     },
   ]);
   const [first] = panel.events;
@@ -175,6 +177,18 @@ test("the panel of an outage that is over shows its four numbers, the last reply
   const short = await owner.panel(2);
   expect(short).toMatchObject({ waited: 3, customers: panel.customers });
   expect(short.events).toEqual(panel.events.slice(0, 2));
+  // From the last one that was read it goes on to the older ones.
+  const [newest, second, oldest] = panel.events.map(({ id }) => id);
+  const beside = (eventId = "") =>
+    findBesideInOutage(prisma, panel.id, eventId);
+  expect(await beside(second)).toEqual({
+    place: 2,
+    count: 3,
+    newer: newest,
+    older: oldest,
+  });
+  expect(await beside(oldest)).toMatchObject({ newer: second, older: null });
+  expect(await beside(panel.id)).toBeNull();
 
   const stranger = await sendTo([]);
   expect(
@@ -235,13 +249,13 @@ test("the panel knows which of the stuck events can still be re-sent", async () 
   );
   expect(await owner.panel()).toMatchObject({
     stuck: 1,
-    stillStuck: 1,
     resendable: [bad?.id],
+    resentSince: "",
   });
   // While its sender is off for the app, a re-send would leave it out.
   const { senderId } = await owner.routeTo(owner.app.url);
   await turnRouteOff(prisma, queue, owner.accountId, owner.appId, senderId);
-  expect(await owner.panel()).toMatchObject({ stillStuck: 1, resendable: [] });
+  expect(await owner.panel()).toMatchObject({ stuck: 1, resendable: [] });
   await turnRouteOn(prisma, queue, owner.accountId, owner.appId, senderId);
   owner.app.answer = undefined;
   owner.app.switch = "working";
@@ -255,16 +269,47 @@ test("the panel knows which of the stuck events can still be re-sent", async () 
   );
   await resendDeliveries(prisma, queue, owner.accountId, deliveryIds, askedAt);
   await owner.finished();
-  expect(await owner.panel()).toMatchObject({
+  const panel = await owner.panel();
+  // The numbers stay those of the outage, and each event says how it is now.
+  expect(panel).toMatchObject({
     stuck: 1,
-    stillStuck: 0,
     resendable: [],
+    resentSince: "1 of them was re-sent since: 1 delivered.",
   });
+  expect(panel.events.find(({ id }) => id === bad?.id)).toMatchObject({
+    state: "delivered",
+    isSendingAgain: false,
+  });
+}, 30_000);
+
+test("while the owner has paused the app the events that still wait are not being sent again", async () => {
+  const owner = await openPanel();
+  await runWorker({ ...QUICK, secondsBetweenTries: [1, 1, 60, 60] });
+  await owner.post(payment("good@shop.in"));
+  await owner.isFailing();
+  await owner.post(payment("bad@shop.in"));
+  owner.app.answer = ({ body }) =>
+    body.includes("bad") ? { status: 500, afterMs: 2_000 } : { status: 200 };
+  const newest = async () => (await owner.panel()).events[0];
+  await until(async () => (await newest())?.isSendingAgain === true);
+  await owner.pause();
+  expect(await newest()).toMatchObject({
+    customer: "bad@shop.in",
+    state: "waiting",
+    isSendingAgain: false,
+  });
+  owner.app.answer = undefined;
+  owner.app.switch = "working";
+  await owner.resume();
+  await owner.finished();
 }, 30_000);
 
 test("what the owner pressed during an outage is among its steps, in time order", async () => {
   const owner = await openPanel();
-  await runWorker({ ...QUICK, secondsBetweenChecks: 600 });
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 600,
+  });
   await owner.post();
   await owner.isFailing();
   await owner.tryNow();
@@ -272,12 +317,22 @@ test("what the owner pressed during an outage is among its steps, in time order"
   await owner.pause();
   expect((await owner.panel()).message).toBe("");
   await owner.resume();
+  expect(await owner.panel()).toMatchObject({
+    title: expect.stringMatching(/ to now$/) as string,
+    summary: "Orders app was failing, and we are trying it again.",
+  });
   // It is still broken, so we pause it again.
   await until(async () => (await owner.steps()).length === 6);
   owner.app.switch = "working";
   await owner.resume();
   await owner.finished();
   await owner.isOver();
+  const { waitsFrom } = await prisma.outage.findFirstOrThrow({
+    where: { appId: owner.appId },
+  });
+  expect((await owner.panel()).message).toBe(
+    `No email was sent about it, because it ended before your 30 minutes were up. We counted them again from ${inIndia(waitsFrom)}.`,
+  );
   // This press is after the outage.
   await owner.pause();
   await owner.resume();
@@ -348,11 +403,18 @@ test.each([
     answer: refused,
     says: "The email could not be sent. The message from FAILING is in Messages.",
   },
+  {
+    why: "only the later one was emailed",
+    emailsPerAccount: 0,
+    emailsPerAccountLater: rules.emailsPerAccount,
+    says: "We emailed you at WORKING when it was working.",
+  },
 ])(
   "the panel says whether the owner was emailed: $why",
   async ({
     hasRealInbox = true,
     emailsPerAccount = rules.emailsPerAccount,
+    emailsPerAccountLater = emailsPerAccount,
     answer,
     says,
   }) => {
@@ -371,6 +433,7 @@ test.each([
     resend.answer = answer;
     try {
       await lookForMessagesAt(failingAt);
+      rules.emailsPerAccount = emailsPerAccountLater;
       owner.app.switch = "working";
       await owner.isOver();
       await lookForMessagesAt(workingAt);

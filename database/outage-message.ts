@@ -5,7 +5,7 @@ import {
   outageMessageId,
 } from "./message.ts";
 import { rules } from "./rules.ts";
-import { atClock, count, time } from "./words.ts";
+import { atClock, clock, count, time } from "./words.ts";
 
 type App = Prisma.AppGetPayload<{ include: { account: true } }>;
 
@@ -45,7 +45,7 @@ export async function findNextMessage(
 /** Whether the owner was emailed about an outage, or why not. Empty while there is nothing to say yet. */
 export async function tellMessage(
   prisma: PrismaClient,
-  outage: Outage & { recoveredAt: Date | null },
+  outage: Outage & { recoveredAt: Date | null; overAt: Date | null },
   timeZone: string | null,
 ) {
   const [messages, app] = await Promise.all([
@@ -60,12 +60,19 @@ export async function tellMessage(
   ]);
   const [first] = messages;
   if (first) {
+    const [emailed, ...later] = messages.filter(
+      ({ outcome }) => outcome === "emailed",
+    );
+    if (emailed) {
+      const at = atClock(emailed.createdAt, timeZone);
+      if (emailed.kind === "working_again")
+        return `We emailed you ${at} when it was working.`;
+      const again = later.find(({ kind }) => kind === "working_again");
+      return `We emailed you ${at}${again ? `, and again ${atClock(again.createdAt, timeZone)} when it was working` : ""}.`;
+    }
     const at = atClock(first.createdAt, timeZone);
-    const again = messages.findLast(({ kind }) => kind === "working_again");
     const inMessages = `The message from ${at.replace(/^(at|on) /, "")} is in Messages.`;
     switch (first.outcome) {
-      case "emailed":
-        return `We emailed you ${at}${again?.outcome === "emailed" ? `, and again ${atClock(again.createdAt, timeZone)} when it was working` : ""}.`;
       case "no_real_inbox":
         return `No email was sent, because this login has no real inbox. ${inMessages}`;
       case "limit_reached":
@@ -76,14 +83,19 @@ export async function tellMessage(
         return "We are sending you an email.";
     }
   }
-  if (!outage.recoveredAt)
+  if (!outage.overAt)
     return (await findNextMessage(prisma, outage, app, timeZone)).words;
   if (!outage.endedAt) return "";
   const dueAt = failingMessageDueAt(app, outage.waitsFrom ?? outage.pausedAt);
   const none = "No email was sent about it";
-  if (outage.recoveredAt < dueAt) {
+  if (outage.overAt < dueAt) {
     const { minutesBeforeFailingMessage: minutes } = app;
-    return `${none}, because it ended before your ${count(minutes, "minute")} ${minutes === 1 ? "was" : "were"} up.`;
+    const isOne = minutes === 1;
+    const again =
+      outage.waitsFrom && outage.waitsFrom > outage.pausedAt
+        ? ` We counted ${isOne ? "it" : "them"} again from ${clock(outage.waitsFrom, timeZone)}.`
+        : "";
+    return `${none}, because it ended before your ${count(minutes, "minute")} ${isOne ? "was" : "were"} up.${again}`;
   }
   const pause = await prisma.ownerPause.findFirst({
     where: {

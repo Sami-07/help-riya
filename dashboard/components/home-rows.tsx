@@ -32,7 +32,14 @@ export function HomeRows({ home, timeZone }: { home: Home; timeZone: string }) {
       <Group title="Happening now" rows={home.happeningNow}>
         {(row) => <HappeningNowRow row={row} />}
       </Group>
-      <Group title="Handled without you" rows={home.handled}>
+      <Group
+        title={
+          home.handled.every(({ isWithoutYou }) => isWithoutYou)
+            ? "Handled without you"
+            : "Over in the last 24 hours"
+        }
+        rows={home.handled}
+      >
         {(row) => <HandledRow row={row} />}
       </Group>
     </>
@@ -197,11 +204,17 @@ function NeedsYouRow({ row, timeZone }: { row: NeedsYou; timeZone: string }) {
   );
 }
 
+const NOW: Record<HappeningNow["kind"], Status> = {
+  failing: "Failing",
+  trying_again: "Trying again",
+  sending_again: "Sending again",
+};
+
 function HappeningNowRow({ row }: { row: HappeningNow }) {
   const { app, title, facts, outageId } = row;
   return (
     <Row
-      status={row.kind === "failing" ? "Failing" : "Sending again"}
+      status={NOW[row.kind]}
       title={title}
       facts={facts}
       side={

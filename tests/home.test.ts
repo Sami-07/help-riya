@@ -230,6 +230,111 @@ test("a stuck event of a sender she turned off cannot be re-sent, so it does not
   expect((await owner.line()).text).toBe("Nothing needs you");
 });
 
+test("the Stuck row lists only the events that need her, not newer ones of a sender she turned off", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openHome(app.url);
+  const postFromShopify = await owner.addPoster("shopify");
+  await runWorker(QUICK_STUCK);
+  await owner.post(payment("asha@shop.in"));
+  await owner.finished();
+  await postFromShopify("{}", { "x-shopify-topic": "orders/paid" });
+  await owner.says("2 events need you.");
+  const off = (await owner.routesTo(app.url)).at(-1)?.senderId ?? "";
+  await turnRouteOff(prisma, queue, owner.accountId, owner.appId, off);
+  expect(await owner.home()).toMatchObject({
+    sentence: "1 event needs you.",
+    needsYou: [
+      {
+        title: "1 event to Orders app",
+        facts: [
+          "Failed 5 times. Last reply: 500 Internal Server Error.",
+          "1 more is from a sender you turned off, so it can't be re-sent.",
+        ],
+        stuck: 1,
+        events: [{ customer: "asha@shop.in" }],
+      },
+    ],
+  });
+});
+
+test("one event that is stuck on its way to two apps is one event that needs her", async () => {
+  const urls = [apps.add(), apps.add()].map((app) => {
+    app.switch = "failing";
+    return app.url;
+  });
+  const owner = await openHome(...urls);
+  await runWorker(QUICK_STUCK);
+  await owner.post();
+  await owner.finished();
+  const { sentence, needsYou } = await owner.home();
+  expect(sentence).toBe("1 event needs you.");
+  expect(needsYou).toMatchObject([{ stuck: 1 }, { stuck: 1 }]);
+  expect((await owner.line()).text).toBe("1 stuck event");
+});
+
+test("without an app Home says that events only go out from when she adds one", async () => {
+  const owner = await openHome();
+  await owner.post();
+  expect(await owner.home()).toEqual({
+    ...QUIET,
+    sentence: "No apps yet.",
+    under: "Events are saved, and sent on from when you add an app.",
+  });
+  expect(await owner.line()).toEqual({
+    tone: "warn",
+    text: "No apps yet",
+    events: 1,
+  });
+});
+
+test("after Resume Home does not say that the app answers before it has", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openHome(app.url);
+  await runWorker({
+    secondsBetweenTries: [1, 2, 3, 3],
+    secondsBetweenChecks: 600,
+  });
+  await owner.post();
+  await owner.says("Orders app is failing.");
+  await owner.resume();
+  const resumedAt = Date.now();
+  const { open } = await owner.outagesOf(app.url);
+  expect(open?.recoveredAt).toBeNull();
+  expect(await owner.home()).toEqual({
+    ...QUIET,
+    sentence: "Nothing needs you.",
+    under: "Orders app was failing, and we are trying it again.",
+    happeningNow: [
+      {
+        kind: "trying_again",
+        app: { id: owner.appId, name: "Orders app" },
+        title: "Orders app",
+        facts: [
+          `We are sending what waited again since ${inIndia(resumedAt)}. We don't know yet if the app works.`,
+        ],
+        outageId: open?.id,
+        waited: 1,
+        delivered: 0,
+        stuck: 0,
+        waiting: 1,
+      },
+    ],
+  });
+  app.switch = "working";
+  await owner.finished();
+  const { delivery } = await owner.onlyDelivery();
+  const [over] = (await owner.outagesOf(app.url)).last24Hours;
+  expect(over?.recoveredAt).toEqual(delivery.tries.at(-1)?.finishedAt);
+  // She pressed Resume, so it was not handled without her.
+  expect(await owner.home()).toMatchObject({
+    under: "One failure in the last 24 hours is over.",
+    happeningNow: [],
+    handled: [{ status: "Recovered", isWithoutYou: false }],
+  });
+}, 30_000);
+
 test("an app she paused herself needs her as well, and stuck events beside it are a second thing", async () => {
   const app = apps.add();
   app.answer = ({ body }) => ({
@@ -314,6 +419,46 @@ test("an app that we stopped checking needs her until she resumes it", async () 
   app.switch = "working";
   await owner.resume();
   await owner.says("Nothing needs you.");
+  await owner.finished();
+}, 30_000);
+
+test("a sender we stopped trying needs her, also while we still try another one of the same app", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openHome(app.url);
+  const postFromGitHub = await owner.addPoster("github");
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    secondsBetweenChecks: 1,
+    checkingStopsAfterSeconds: 7,
+  });
+  await owner.post();
+  await owner.says("Orders app is failing.");
+  await sleep(4_000);
+  await postFromGitHub("{}", { "x-github-event": "push" });
+  await owner.says("1 thing needs you.");
+  const [home, line] = await Promise.all([owner.home(), owner.line()]);
+  expect(home).toMatchObject({
+    // It does not promise to send Stripe's events when the app answers.
+    under: "Orders app is failing.",
+    needsYou: [
+      {
+        kind: "stopped",
+        facts: [
+          "We have stopped trying Stripe. 1 event is saved. Press Resume when the app is fixed.",
+          "Last reply: 500 Internal Server Error.",
+        ],
+        waiting: 1,
+      },
+    ],
+    happeningNow: [{ kind: "failing", waiting: 1 }],
+  });
+  expect(line).toMatchObject({
+    tone: "trouble",
+    text: "Orders app is failing and we stopped trying Stripe",
+  });
+  app.switch = "working";
+  await owner.resume();
   await owner.finished();
 }, 30_000);
 
@@ -509,6 +654,7 @@ test("an outage that is over is one row with how long the app failed, whose even
       delivered: 3,
       stuck: 1,
       stillStuck: 1,
+      isWithoutYou: true,
       outages: [expect.objectContaining({ id: open?.id, waited: 4 })],
     },
   ]);
@@ -557,6 +703,7 @@ test("an app that failed 6 times is one sentence with the six times", async () =
     waited: 6,
     delivered: 6,
     stuck: 0,
+    isWithoutYou: true,
   });
   const outages = (await owner.outagesOf(app.url)).last24Hours.toReversed();
   const lastedMs = outages.reduce((sum, one) => sum + one.lastedMs, 0);
@@ -576,6 +723,13 @@ test("an app that failed 6 times is one sentence with the six times", async () =
       stillStuck: 0,
     })),
   );
+  // The first of them began more than 24 hours ago and ended less than 24 hours ago.
+  const [first] = outages;
+  const between = (Number(first?.startedAt) + Number(first?.endedAt)) / 2;
+  const nextDay = await later(between + DAY_MS - Date.now(), owner.home);
+  expect(nextDay.handled[0]?.title).toMatch(
+    /^Orders app failed 6 times, for \d+ seconds in total\.$/,
+  );
 }, 60_000);
 
 test("an outage that ended because she turned the sender off is not called recovered", async () => {
@@ -589,7 +743,16 @@ test("an outage that ended because she turned the sender off is not called recov
   await turnRouteOff(prisma, queue, owner.accountId, owner.appId, senderId);
   expect(await owner.home()).toMatchObject({
     sentence: "Nothing needs you.",
+    under: "One failure in the last 24 hours is over.",
     happeningNow: [],
-    handled: [{ status: "Ended", waited: 1, delivered: 0, stuck: 0 }],
+    handled: [
+      {
+        status: "Ended",
+        waited: 1,
+        delivered: 0,
+        stuck: 0,
+        isWithoutYou: false,
+      },
+    ],
   });
 });
