@@ -1,5 +1,6 @@
 import type { SenderKind } from "database/client";
-import { at, readJson } from "database/json";
+import { readText } from "database/event-text";
+import { at, readJson, storable } from "database/json";
 
 const emailFields = {
   stripe: [
@@ -18,8 +19,7 @@ export function readEvent(
   headers: Headers,
   body: Uint8Array,
 ) {
-  const bodyText =
-    kind === "github" && isForm(headers) ? readForm(body) : readText(body);
+  const bodyText = readText(kind, headers.get("Content-Type"), body);
   const json = readJson(bodyText);
   if (json === undefined)
     return { bodyText, type: null, senderEventId: null, customerEmail: null };
@@ -92,24 +92,6 @@ export function readRepository({
 const isWhole = (value: unknown): value is number =>
   Number.isSafeInteger(value);
 
-function readText(body: Uint8Array) {
-  try {
-    return storable(new TextDecoder("utf-8", { fatal: true }).decode(body));
-  } catch {
-    return null;
-  }
-}
-
-const isForm = (headers: Headers) =>
-  headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() ===
-  "application/x-www-form-urlencoded";
-
-// https://docs.github.com/en/webhooks/using-webhooks/creating-webhooks: such a form has the JSON in its field `payload`.
-function readForm(body: Uint8Array) {
-  const form = readText(body);
-  return form && storable(new URLSearchParams(form).get("payload") ?? form);
-}
-
 function filled(value: unknown) {
   return typeof value === "string" && value !== "" ? storable(value) : null;
 }
@@ -118,9 +100,4 @@ function filled(value: unknown) {
 function short(value: unknown) {
   const text = filled(value);
   return text !== null && text.length <= 255 ? text : null;
-}
-
-// A Postgres text column cannot hold a zero byte, and a save must never fail on a field we read.
-function storable(text: string) {
-  return text.includes("\0") ? null : text;
 }

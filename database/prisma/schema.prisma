@@ -231,7 +231,11 @@ model Event {
   body          Bytes
   /// A list of [name, value] pairs.
   headers       Json
+  /// What search looks through: the text of the body as `searchable` makes it, or empty when the body is not text.
   bodyText      String?
+  /// Until the worker has set this, bodyText has only the start of a long text, or is from before there was a search. The
+  /// index that finds these is only in the migration, written by hand.
+  isTextFiled   Boolean    @default(false)
   type          String?
   senderEventId String?
   customerEmail String?
@@ -243,6 +247,8 @@ model Event {
 
   @@index([senderId, receivedAt(sort: Desc)])
   @@index([accountId, receivedAt, id, senderId])
+  @@index([bodyText(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([senderEventId], type: Hash)
   @@index([testBatchId])
 }
 

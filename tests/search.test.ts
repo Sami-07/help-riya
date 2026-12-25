@@ -1,0 +1,530 @@
+import { randomBytes } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import { createPrisma, openPool } from "database/client";
+import { findEventPanel } from "database/event-panel";
+import {
+  countEventsByState,
+  endOfSearch,
+  findEvents,
+  findNewerAndOlder,
+  readSearch,
+} from "database/events";
+import { openQueue } from "database/open-queue";
+import { countResendable, resendDeliveries } from "database/resend";
+import { afterAll, expect, test } from "vitest";
+import {
+  apps,
+  databaseUrl,
+  pool,
+  prisma,
+  runWorker,
+  sendTo,
+  until,
+  worker,
+} from "./event-path.ts";
+
+const boss = openQueue(pool, "pgboss");
+afterAll(() => boss.stop());
+
+/** An account with what posts an event of each kind and what searches its events, as the search box does. */
+async function setUp() {
+  const { accountId, post, addPoster, events } = await sendTo([], "stripe");
+  return {
+    accountId,
+    events,
+    postFromStripe: (body: object) => post(JSON.stringify(body)),
+    postFromShopify: await addPoster("shopify"),
+    postFromOther: await addPoster("other"),
+    search: (text: string) =>
+      findEvents(prisma, accountId, { search: text }, 50),
+    /** The types of the events found, newest first. */
+    find: async (text: string) =>
+      (await findEvents(prisma, accountId, { search: text }, 50)).events.map(
+        ({ type }) => type,
+      ),
+  };
+}
+
+test("a customer's email finds every event that holds it, from Stripe and from Shopify, in any case", async () => {
+  const { postFromStripe, postFromShopify, search, find } = await setUp();
+  await postFromStripe({
+    type: "charge.succeeded",
+    data: { object: { billing_details: { email: "Asha.Rao@example.com" } } },
+  });
+  await postFromStripe({
+    type: "charge.failed",
+    data: { object: { billing_details: { email: "vikram@example.com" } } },
+  });
+  await postFromShopify(
+    JSON.stringify({ name: "#1042", email: "asha.rao@example.com" }),
+    { "X-Shopify-Topic": "orders/create" },
+  );
+
+  expect(await search("asha.rao@example.com")).toMatchObject({
+    count: 2,
+    events: [
+      {
+        title: "Order #1042 created",
+        customerEmail: "asha.rao@example.com",
+        sender: { kind: "shopify" },
+        deliveries: [],
+      },
+      { title: "charge.succeeded", sender: { kind: "stripe" } },
+    ],
+  });
+  expect(await find("ASHA.RAO@Example.com")).toEqual([
+    "orders/create",
+    "charge.succeeded",
+  ]);
+});
+
+test("an order number finds the events that hold it", async () => {
+  const { postFromStripe, postFromShopify, find } = await setUp();
+  const orders = { "X-Shopify-Topic": "orders/create" };
+  await postFromShopify('{"name":"#1042","order_number":1042}', orders);
+  await postFromShopify('{"name":"#1043","order_number":1043}', orders);
+  await postFromStripe({
+    type: "charge.succeeded",
+    data: { object: { metadata: { order: "#1042" } } },
+  });
+  const both = ["charge.succeeded", "orders/create"];
+  expect(await find("#1042")).toEqual(both);
+  expect(await find("1042")).toEqual(both);
+});
+
+test("text inside an event from a sender of the kind Other finds it, JSON or not", async () => {
+  const { postFromOther, search } = await setUp();
+  await postFromOther('{"payer":{"email_address":"meera@example.com"}}');
+  await postFromOther("name=Meera&reference=PAYID-7781");
+  expect(await search("meera@example.com")).toMatchObject({
+    count: 1,
+    events: [{ sender: { kind: "other" }, title: null }],
+  });
+  expect((await search("payid-7781")).count).toBe(1);
+  expect((await search("meera")).count).toBe(2);
+});
+
+test("our event ID, or the sender's own ID, finds exactly that event", async () => {
+  const { postFromStripe, postFromShopify, events, search } = await setUp();
+  const webhookId = "b54557e4-bdd9-4b37-8a5f-bf7d70bcd043";
+  await postFromStripe({ id: "evt_1Q", type: "charge.succeeded" });
+  await postFromShopify("{}", { "X-Shopify-Webhook-Id": webhookId });
+  await postFromShopify("{}", { "X-Shopify-Webhook-Id": "another" });
+  const [first, second, third] = (await events()).map(({ id }) => id);
+  const idsFor = async (text = "") =>
+    (await search(text)).events.map(({ id }) => id);
+
+  expect(await idsFor(first)).toEqual([first]);
+  expect(await idsFor(third?.toUpperCase())).toEqual([third]);
+  expect(await idsFor("evt_1Q")).toEqual([first]);
+  expect(await idsFor(webhookId)).toEqual([second]);
+  // Only the whole ID counts: neither of these is in a body.
+  expect(await idsFor(webhookId.slice(0, -1))).toEqual([]);
+  expect(await idsFor(third?.slice(0, -1))).toEqual([]);
+});
+
+test("a pasted ID finds only the events with exactly that ID, and only those are re-sent", async () => {
+  const app = apps.add();
+  const { accountId, post, finished } = await sendTo([app.url], "stripe");
+  const first = '{"id":"evt_1"}';
+  const longer = '{"id":"evt_10"}';
+  const mention = '{"id":"evt_2","previous":"evt_1","order":"evt_9"}';
+  const again = '{"id":"evt_1","again":true}';
+  for (const body of [first, longer, mention, again]) await post(body);
+  await runWorker();
+  await finished();
+
+  const find = async (search: string) => {
+    const { count, events } = await findEvents(
+      prisma,
+      accountId,
+      { search },
+      50,
+    );
+    expect(count).toBe(events.length);
+    const saved = await prisma.event.findMany({
+      where: { id: { in: events.map(({ id }) => id) } },
+      orderBy: { id: "asc" },
+    });
+    return saved.map(({ body }) => Buffer.from(body).toString());
+  };
+  expect(await find(" evt_1 ")).toEqual([first, again]);
+  expect(await find("evt_10")).toEqual([longer]);
+  // Nobody's ID, so they are looked for in the bodies.
+  expect(await find("evt_9")).toEqual([mention]);
+  expect(await find("previous")).toEqual([mention]);
+
+  const filters = { search: "evt_1" };
+  expect(await countEventsByState(prisma, accountId, filters)).toMatchObject({
+    delivered: 2,
+  });
+  const { deliveryIds, askedAt } = await countResendable(prisma, accountId, {
+    filters,
+  });
+  await resendDeliveries(prisma, boss, accountId, deliveryIds, askedAt);
+  await finished();
+  const sentNow = app.requests.slice(4).map(({ body }) => body.toString());
+  expect(sentNow.toSorted()).toEqual([again, first]);
+});
+
+test("an ID of another account's event is searched for as text", async () => {
+  const mine = await setUp();
+  const theirs = await setUp();
+  await theirs.postFromStripe({ id: "evt_1" });
+  await mine.postFromStripe({ id: "evt_2", previous: "evt_1" });
+  expect((await mine.search("evt_1")).count).toBe(1);
+});
+
+test("Newer and Older in the panel stay inside what was found", async () => {
+  const { accountId, postFromOther, events } = await setUp();
+  for (const text of ["asha 1", "vikram", "asha 2", "vikram", "asha 3"])
+    await postFromOther(text);
+  const ids = (await events()).map(({ id }) => id);
+  expect(
+    await findNewerAndOlder(
+      prisma,
+      accountId,
+      { search: "asha" },
+      ids[2] ?? "",
+    ),
+  ).toEqual({ place: 2, newer: ids[4], older: ids[0] });
+});
+
+test.each([
+  { typed: "50%", found: ["50% off"] },
+  { typed: "a_b", found: ["a_b"] },
+  { typed: "C:\\shop", found: ["C:\\shop"] },
+  { typed: "%%%", found: [] },
+  { typed: "___", found: [] },
+  { typed: "\\\\\\", found: [] },
+])("$typed is searched as it is typed", async ({ typed, found }) => {
+  const { postFromOther, events, search } = await setUp();
+  for (const text of ["50% off", "50 off", "a_b", "axb", "C:\\shop", "C:shop"])
+    await postFromOther(text);
+  const saved = await events();
+  const list = await search(typed);
+  expect(
+    list.events.map(({ id }) =>
+      Buffer.from(saved.find((one) => one.id === id)?.body ?? []).toString(),
+    ),
+  ).toEqual(found);
+});
+
+test.each([
+  { typed: "Smith & Sons", body: '{"name":"Smith \\u0026 Sons"}' },
+  { typed: "José", body: '{"name":"Jos\\u00e9"}' },
+  { typed: "élodie", body: '{"name":"\\u00C9lodie"}' },
+  { typed: "élodie béranger", body: '"\\u00c9lodie B\\u00e9ranger"' },
+  { typed: "🎉🎉🎉", body: '"\\ud83c\\udf89\\ud83c\\udf89\\ud83c\\udf89"' },
+  { typed: "https://shop.in/é", body: '"https:\\/\\/shop.in\\/\\u00e9"' },
+  { typed: "Asha's & co", body: '"Asha\\u0027s \\u0026 co"' },
+  { typed: 'the "big" box', body: '"the \\"big\\" box"' },
+  { typed: "asha@example.com", body: "email=asha%40example.com&name=Asha" },
+  { typed: "José Rao", body: "name=Jos%C3%A9+Rao" },
+  { typed: "Asha Rao", body: "name=Asha%20Rao" },
+  { typed: "école élan", body: '"\\u00c9cole \\u00e9lan"' },
+  { typed: "shop.in/é&b", body: '"https:\\/\\/shop.in\\/é\\u0026b"' },
+  { typed: "asha@example.com", body: '"asha\\u0040example.com"' },
+  { typed: "asha+rao@example.com", body: "email=asha%2Brao%40example.com" },
+  { typed: "page=a+b", body: '{"url":"/orders?page=a+b"}' },
+  { typed: "Smith \\u0026 Sons", body: '"Smith & Sons"' },
+  { typed: "100%", body: '"100% cotton, \\u0000 returns"' },
+])("$typed is found in $body", async ({ typed, body }) => {
+  const { postFromOther, search } = await setUp();
+  await postFromOther(body);
+  await postFromOther("something else");
+  expect((await search(typed)).count).toBe(1);
+});
+
+test.each(["", "as", "  as  ", "é1", "🎉🎉", "a\0s", "%00%00%00", "%40"])(
+  "%j is too short, so nothing is found",
+  async (typed) => {
+    const { postFromOther, search } = await setUp();
+    await postFromOther("asha é1 🎉🎉");
+    expect(readSearch(typed)).toBeNull();
+    expect(await search(typed)).toEqual({
+      count: 0,
+      left: 0,
+      olderThan: null,
+      events: [],
+    });
+  },
+);
+
+test("a search that finds nothing gives an empty list, and the text that was searched can be told", async () => {
+  const { postFromOther, search } = await setUp();
+  await postFromOther("asha@example.com");
+  expect(await search(" vikram@example.com\n")).toEqual({
+    count: 0,
+    left: 0,
+    olderThan: null,
+    events: [],
+  });
+  expect(readSearch(" vikram@example.com\n")).toBe("vikram@example.com");
+});
+
+test("a search combines with the other filters", async () => {
+  const { accountId, postFromStripe, postFromOther, search } = await setUp();
+  await postFromStripe({ type: "one", note: "asha" });
+  await postFromOther("asha");
+  await postFromOther("vikram");
+  const all = await search("asha");
+  const senderId = all.events[0]?.sender.id;
+  const found = await findEvents(
+    prisma,
+    accountId,
+    { search: "asha", senderId },
+    50,
+  );
+  expect([all.count, found.count]).toEqual([2, 1]);
+});
+
+test("the spaces around a pasted text do not matter", async () => {
+  const { postFromOther, search } = await setUp();
+  await postFromOther("asha@example.com");
+  expect((await search("\tasha@example.com \n")).count).toBe(1);
+});
+
+test("a body that is not text is never found by text, causes no error and is found by our ID", async () => {
+  const { postFromOther, events, search } = await setUp();
+  const text = new TextEncoder().encode("asha@example.com");
+  await postFromOther(new Uint8Array([...text, 0xff]));
+  await postFromOther(new Uint8Array([...text, 0x00]));
+  expect((await search("asha@example.com")).count).toBe(0);
+  expect((await search("asha\0")).count).toBe(0);
+  const [first] = await events();
+  expect((await search(first?.id ?? "")).count).toBe(1);
+});
+
+test("text in the last bytes of the largest event is found once the worker has filed it, and the start and the ID at once", async () => {
+  const { accountId, postFromStripe, search } = await setUp();
+  await postFromStripe({
+    id: "evt_large",
+    first: "asha@example.com",
+    middle: randomBytes(3_300_000).toString("base64"),
+    last: "Vikram@example.com",
+  });
+  expect((await search("asha@example.com")).count).toBe(1);
+  expect((await search("vikram@example.com")).count).toBe(0);
+  const { count, events } = await search("evt_large");
+  expect(count).toBe(1);
+
+  await runWorker();
+  await until(async () => (await search("vikram@example.com")).count === 1);
+  expect((await search("asha@example.com")).count).toBe(1);
+  const id = events[0]?.id ?? "";
+  const panel = await findEventPanel(prisma, accountId, id, "UTC");
+  expect(panel?.payload).toContain('"last": "Vikram@example.com"\n}');
+});
+
+test("a worker that dies while it files a large event leaves the work to the next one", async () => {
+  const { postFromOther, events, search } = await setUp();
+  await postFromOther(`${"x".repeat(300_000)} vikram@example.com`);
+  const [event] = await events();
+  const holder = await pool.connect();
+  await holder.query("begin");
+  await holder.query('select from "Event" where id = $1 for update', [
+    event?.id,
+  ]);
+  const first = await runWorker();
+  const filing = async () => {
+    const { rows } = await pool.query<{ pid: number }>(
+      `select pid from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+    );
+    return rows;
+  };
+  await until(async () => (await filing()).length === 1);
+  await first.kill();
+  // Postgres does not notice by itself that the program is gone, and would finish its update.
+  for (const { pid } of await filing())
+    await pool.query("select pg_terminate_backend($1)", [pid]);
+  await holder.query("rollback");
+  holder.release();
+  expect((await search("vikram@example.com")).count).toBe(0);
+
+  await runWorker();
+  await until(async () => (await search("vikram@example.com")).count === 1);
+}, 40_000);
+
+test("an event from before there was a search is found in any case and spelling once a worker runs", async () => {
+  const { postFromOther, events, search } = await setUp();
+  await postFromOther('{"name":"Asha \\u0026 Sons"}');
+  const [event] = await events();
+  // As the version before left it.
+  await pool.query(
+    `update "Event" set "bodyText" = convert_from(body, 'UTF8'), "isTextFiled" = default where id = $1`,
+    [event?.id],
+  );
+  expect((await search("ASHA & SONS")).count).toBe(0);
+
+  await runWorker();
+  await until(async () => (await search("ASHA & SONS")).count === 1);
+});
+
+test("an event that GitHub sends as a form is found by a word inside its JSON, and shows that JSON and its title", async () => {
+  const { accountId, addPoster } = await sendTo([], "stripe");
+  const post = await addPoster("github");
+  const json = JSON.stringify({
+    ref: "refs/heads/main",
+    repository: { full_name: "riya-shop/orders" },
+    commits: [{ message: "Fix Béla's refund + rounding & tax" }],
+    padding: "x".repeat(300_000),
+    head_commit: { message: "Later & more" },
+  });
+  await post(new URLSearchParams({ payload: json }).toString(), {
+    "Content-Type": "application/x-www-form-urlencoded",
+    "X-GitHub-Event": "push",
+  });
+  const search = (text: string) =>
+    findEvents(prisma, accountId, { search: text }, 50);
+  const { count, events } = await search("béla's refund + rounding & TAX");
+  expect(count).toBe(1);
+  expect((await search("payload=")).count).toBe(0);
+  const id = events[0]?.id ?? "";
+  const panel = await findEventPanel(prisma, accountId, id, "UTC");
+  expect(panel?.payload).toContain('"full_name": "riya-shop/orders"');
+
+  await runWorker();
+  await until(async () => (await search("later & more")).count === 1);
+});
+
+test("an event whose text is cut in the middle of an emoji is saved whole and found", async () => {
+  const { postFromOther, events, search } = await setUp();
+  const body = `asha ${"x".repeat(256 * 1024 - 6)}🎉 the end`;
+  await postFromOther(body);
+  const [event] = await events();
+  expect(event && Buffer.from(event.body).toString()).toBe(body);
+  expect(event?.bodyText).toMatch(/x\uFFFD$/);
+  expect((await search("asha")).count).toBe(1);
+});
+
+test("the same text in two accounts is found only in the account that searches", async () => {
+  const [riya, other] = [await setUp(), await setUp()];
+  for (const { postFromStripe } of [riya, other])
+    await postFromStripe({ id: "evt_same", note: "asha@example.com" });
+  const [[hers], [theirs]] = [await riya.events(), await other.events()];
+  for (const text of ["asha@example.com", "evt_same", hers?.id ?? ""])
+    expect((await riya.search(text)).events.map(({ id }) => id)).toEqual([
+      hers?.id,
+    ]);
+  expect((await riya.search(theirs?.id ?? "")).count).toBe(0);
+});
+
+test("re-sending everything that was found leaves the other events alone, and a search too short re-sends nothing", async () => {
+  const app = apps.add();
+  const { accountId, post, events, finished } = await sendTo(
+    [app.url],
+    "other",
+  );
+  for (const text of ["asha 1", "vikram", "asha 2"]) await post(text);
+  await runWorker();
+  await finished();
+  await worker?.stop();
+  // Found too, and still on its way.
+  await post("asha 3");
+  const ask = (search: string) =>
+    countResendable(prisma, accountId, { filters: { search } });
+  expect(await ask("as")).toMatchObject({ apps: [], deliveryIds: [] });
+  const { apps: perApp, deliveryIds, askedAt } = await ask("asha");
+  expect(perApp).toMatchObject([{ count: 2 }]);
+  const [first, , third] = await events();
+  expect(deliveryIds).toEqual(
+    [first, third].map((event) => event?.deliveries[0]?.id),
+  );
+  expect(
+    await resendDeliveries(prisma, boss, accountId, deliveryIds, askedAt),
+  ).toBe(2);
+  await runWorker();
+  await finished();
+  const sentNow = app.requests.slice(3).map(({ body }) => body.toString());
+  expect(sentNow.toSorted()).toEqual(["asha 1", "asha 2", "asha 3"]);
+});
+
+test("the count of each state is what the list holds for that state, whatever is searched", async () => {
+  const [orders, inventory] = [apps.add(), apps.add()];
+  orders.answer = ({ body }) => ({
+    status: body.toString().includes("bad") ? 500 : 200,
+  });
+  const urls = [orders.url, inventory.url];
+  const { accountId, post, addPoster, events, finished } = await sendTo(urls);
+  const other = await sendTo(urls, "other");
+  const postFromOther = await addPoster("other");
+  await post('{"id":"evt_1","note":"Asha 50%"}');
+  await post('{"id":"evt_2","note":"asha 500 bad"}');
+  await postFromOther("asha bad");
+  await postFromOther("vikram");
+  await other.post("asha 50%");
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    failuresInARowBeforePause: 100,
+  });
+  await finished();
+  await other.finished();
+  const [first] = await events();
+  const { id: appId } = await prisma.app.findFirstOrThrow({
+    where: { accountId, url: orders.url },
+  });
+
+  const count = (filters: Parameters<typeof findEvents>[2]) =>
+    countEventsByState(prisma, accountId, filters);
+  const none = { waiting: 0, delivered: 0, stuck: 0, not_sent: 0 };
+  expect(await count({})).toEqual({ ...none, delivered: 4, stuck: 2 });
+  expect(await count({ search: " ASHA " })).toEqual({
+    ...none,
+    delivered: 3,
+    stuck: 2,
+  });
+  expect(await count({ search: "asha", appId })).toEqual({
+    ...none,
+    delivered: 1,
+    stuck: 2,
+  });
+  expect(
+    await count({ search: "asha", appId, senderId: first?.senderId }),
+  ).toEqual({ ...none, delivered: 1, stuck: 1 });
+  for (const search of ["50%", "evt_1", first?.id])
+    expect(await count({ search }), search).toEqual({ ...none, delivered: 1 });
+  for (const search of ["as", "nobody"])
+    expect(await count({ search }), search).toEqual(none);
+});
+
+test("Postgres itself stops a search after 8 seconds, all that a page reads together, and she reads what to do", async () => {
+  const { accountId } = await setUp();
+  // As many connections as the dashboard has for searches, fewer than one page reads at once.
+  const few = openPool(databaseUrl, { max: 4 });
+  const reader = createPrisma(few);
+  const slow = await pool.connect();
+  // Whoever reads events has to wait for this one.
+  await slow.query('begin; lock table "Event" in access exclusive mode');
+  const filters = { search: "asha", searchUntil: endOfSearch() };
+  const startedAt = performance.now();
+  const seconds = async (search: Promise<unknown>) => {
+    await expect(search).rejects.toThrow(
+      "This search took too long. Type more of the text.",
+    );
+    return (performance.now() - startedAt) / 1000;
+  };
+  const searches = Promise.allSettled([
+    seconds(findEvents(reader, accountId, filters, 50)),
+    seconds(countEventsByState(reader, accountId, filters)),
+    seconds(countEventsByState(reader, accountId, filters)),
+    seconds(countResendable(reader, accountId, { filters })),
+  ]);
+  await Promise.race([searches, sleep(12_000)]);
+  await sleep(500);
+  const { rows: stillRunning } = await slow.query(
+    `select query from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+  );
+  await slow.query("rollback");
+  slow.release();
+  const ended = await searches;
+  await few.end();
+
+  expect(stillRunning).toEqual([]);
+  for (const result of ended) {
+    expect(result).toMatchObject({ status: "fulfilled" });
+    if (result.status !== "fulfilled") continue;
+    expect(result.value).toBeGreaterThan(7.5);
+    expect(result.value).toBeLessThan(10);
+  }
+}, 30_000);

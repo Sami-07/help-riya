@@ -1,8 +1,11 @@
 import { findEventPanel } from "database/event-panel";
 import {
   countEventsByState,
+  endOfSearch,
   findEvents,
   findNewerAndOlder,
+  readSearch,
+  SHORTEST_SEARCH,
 } from "database/events";
 import { rules } from "database/rules";
 import { findTestBatch } from "database/test-batch";
@@ -12,9 +15,15 @@ import type { ReactNode } from "react";
 import { EventList } from "@/components/event-list";
 import { EventPanel } from "@/components/event-panel";
 import { LinkSpinner } from "@/components/link-spinner";
+import { Message } from "@/components/message";
 import { stateWords } from "@/components/state-word";
 import { buttonVariants } from "@/components/ui/button";
-import { getAccount, getSendersAndApps, prisma } from "@/lib/account";
+import {
+  getAccount,
+  getSendersAndApps,
+  prisma,
+  prismaFor,
+} from "@/lib/account";
 import {
   eventsHref,
   filtersOf,
@@ -26,25 +35,49 @@ import { when } from "@/lib/when";
 
 const STATES = ["stuck", "waiting", "delivered", "not_sent"] as const;
 
-export default keepLastGood(async function EventsPage({
-  searchParams,
-}: {
+type Props = {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+};
+
+export default keepLastGood(EventsPage, async ({ searchParams }: Props) => {
   const address = readEventsAddress(await searchParams);
-  const { state, app, sender, batch, olderThan, event: openId, show } = address;
+  return eventsHref({ ...address, event: undefined, show: undefined });
+});
+
+async function EventsPage({ searchParams }: Props) {
+  const address = readEventsAddress(await searchParams);
+  const {
+    state,
+    app,
+    sender,
+    batch,
+    olderThan,
+    search: typed,
+    event: openId,
+    show,
+  } = address;
+  const search = typed && readSearch(typed);
+  if (search === null)
+    return (
+      <Message>
+        “{typed}” is too short to search for. Type at least {SHORTEST_SEARCH}{" "}
+        characters.
+      </Message>
+    );
   const filters = filtersOf(address);
+  const reader = prismaFor(filters);
+  const inTime = { ...filters, searchUntil: endOfSearch() };
   const { id: accountId, timeZone: savedTimeZone } = await getAccount();
   // The browser's is saved the moment a new account first opens the dashboard.
   const timeZone = savedTimeZone ?? "UTC";
   const [{ senders, apps }, list, perState, sent, open, beside] =
     await Promise.all([
       getSendersAndApps(),
-      findEvents(prisma, accountId, filters, show, olderThan),
-      countEventsByState(prisma, accountId, filters),
+      findEvents(reader, accountId, inTime, show, olderThan),
+      countEventsByState(reader, accountId, inTime),
       batch ? findTestBatch(prisma, accountId, batch) : null,
       openId ? findEventPanel(prisma, accountId, openId, timeZone) : null,
-      openId ? findNewerAndOlder(prisma, accountId, filters, openId) : null,
+      openId ? findNewerAndOlder(reader, accountId, inTime, openId) : null,
     ]);
   const hrefTo = (event: string | null | undefined) =>
     event ? eventsHref({ ...address, event }) : null;
@@ -58,16 +91,13 @@ export default keepLastGood(async function EventsPage({
     <div className="space-y-3">
       <h1 className="sr-only">Events</h1>
       <nav aria-label="Filters" className="flex flex-wrap items-center gap-2">
-        <Chip
-          href={eventsHref({ app, sender, batch, state: undefined })}
-          isOn={!state}
-        >
+        <Chip href={eventsHref({ app, sender, search, batch })} isOn={!state}>
           Any state
         </Chip>
         {STATES.map((one) => (
           <Chip
             key={one}
-            href={eventsHref({ app, sender, batch, state: one })}
+            href={eventsHref({ app, sender, search, batch, state: one })}
             isOn={state === one}
           >
             {stateWords[one]} {perState[one].toLocaleString("en-IN")}
@@ -81,6 +111,7 @@ export default keepLastGood(async function EventsPage({
               state,
               sender,
               batch,
+              search,
               app: app === id ? undefined : id,
             })}
             isOn={app === id}
@@ -96,6 +127,7 @@ export default keepLastGood(async function EventsPage({
               state,
               app,
               batch,
+              search,
               sender: sender === id ? undefined : id,
             })}
             isOn={sender === id}
@@ -104,19 +136,26 @@ export default keepLastGood(async function EventsPage({
           </Chip>
         ))}
         {batch && (
-          <Chip href={eventsHref({ state, app, sender })} isOn>
+          <Chip href={eventsHref({ state, app, sender, search })} isOn>
             Sent from Test{sent && `, ${when(sent.sentAt, timeZone)}`} ×
           </Chip>
         )}
         {list.olderThan && (
-          <Chip href={eventsHref({ state, app, sender, batch })} isOn>
+          <Chip href={eventsHref({ state, app, sender, search, batch })} isOn>
             Older than {when(list.olderThan, timeZone)} ×
+          </Chip>
+        )}
+        {search && (
+          <Chip href={eventsHref({ state, app, sender, batch })} isOn>
+            <span className="flex gap-1">
+              <span className="truncate">“{search}”</span>×
+            </span>
           </Chip>
         )}
       </nav>
       <EventList
         // Other filters, and the next part of the list, start with nothing ticked.
-        key={eventsHref({ state, app, sender, batch, olderThan })}
+        key={eventsHref({ state, app, sender, search, batch, olderThan })}
         rows={events.map((event) => ({
           id: event.id,
           href: eventsHref({ ...address, event: event.id }),
@@ -133,9 +172,11 @@ export default keepLastGood(async function EventsPage({
         filters={filters}
         openId={openId}
         emptyText={
-          state || app || sender || batch || olderThan
-            ? "No event matches these filters."
-            : "No events yet. Each one shows here as soon as a sender sends it."
+          search
+            ? `Nothing found for “${search}”${state || app || sender || batch || olderThan ? " with the other filters on" : ""}. Search looks through all of each event, and finds an event by its full ID. Try a shorter part of the text.`
+            : state || app || sender || batch || olderThan
+              ? "No event matches these filters."
+              : "No events yet. Each one shows here as soon as a sender sends it."
         }
       />
       {next > 0 && (
@@ -158,6 +199,7 @@ export default keepLastGood(async function EventsPage({
             app,
             sender,
             batch,
+            search,
             olderThan: events.at(-1)?.id,
           })}
           prefetch={false}
@@ -183,7 +225,7 @@ export default keepLastGood(async function EventsPage({
       )}
     </div>
   );
-});
+}
 
 function Chip({
   href,
@@ -200,13 +242,14 @@ function Chip({
       prefetch={false}
       aria-current={isOn ? "true" : undefined}
       className={cn(
-        "max-w-full truncate rounded-full border px-2.5 py-0.5 text-xs whitespace-nowrap",
+        "flex max-w-full items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs whitespace-nowrap",
         isOn
           ? "border-foreground bg-foreground text-background"
           : "hover:bg-muted",
       )}
     >
-      {children}
+      <span className="truncate">{children}</span>
+      <LinkSpinner />
     </Link>
   );
 }
