@@ -148,7 +148,7 @@ function tell(
 }
 
 /** The latest of these times, or null when there is none or one of them is still to come. */
-const latest = (times: (Date | null)[]) =>
+export const latest = (times: (Date | null)[]) =>
   times.length === 0 || times.includes(null)
     ? null
     : new Date(Math.max(...times.map(Number)));

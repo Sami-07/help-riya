@@ -198,7 +198,8 @@ export async function turnRouteOff(
         where: { id: route.id },
         data: {
           isOn: false,
-          turnedOffAt: new Date(),
+          // The bar on Home shows one right after the other.
+          turnedOffAt: pauseEndedAt,
           jobId: null,
           heldUpTo: isPaused ? heldUpTo : route.heldUpTo,
           pauseEndedAt: isPaused ? pauseEndedAt : route.pauseEndedAt,
@@ -237,6 +238,14 @@ export async function turnRouteOn(
         const route = await lockRoute(tx, found.id);
         // Its events from before must not go out, also when turning it off broke off half way.
         if (!route.isOn && !(await clearStep(tx, boss, route))) return false;
+        if (!route.isOn && route.turnedOffAt)
+          await tx.routeOff.create({
+            data: {
+              routeId: route.id,
+              startedAt: route.turnedOffAt,
+              endedAt: new Date(),
+            },
+          });
       }
       await tx.route.upsert({
         where,

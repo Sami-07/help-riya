@@ -2,11 +2,13 @@ import { findEventPanel } from "database/event-panel";
 import { cn } from "cn";
 import { findNewerAndOlder, matching } from "database/events";
 import { findHome } from "database/home";
+import { findHomeTable } from "database/home-table";
 import { findBesideInOutage } from "database/outage";
 import { findOutagePanel } from "database/outage-panel";
 import Link from "next/link";
 import { EventPanel } from "@/components/event-panel";
 import { HomeRows } from "@/components/home-rows";
+import { HomeTable } from "@/components/home-table";
 import { OutagePanel } from "@/components/outage-panel";
 import { buttonVariants } from "@/components/ui/button";
 import { getAccount, getSendersAndApps, prisma } from "@/lib/account";
@@ -28,8 +30,13 @@ export default keepLastGood(async function Home({
   const { id: accountId, timeZone: savedTimeZone } = await getAccount();
   // The browser's is saved the moment a new account first opens the dashboard.
   const timeZone = savedTimeZone ?? "UTC";
-  const [home, outage, event] = await Promise.all([
+  const [home, table, outage, event] = await Promise.all([
     findHome(prisma, accountId, timeZone),
+    // Home does not go away because the table could not be read.
+    findHomeTable(prisma, accountId).catch((error: unknown) => {
+      console.error("The table on Home could not be read:", error);
+      return null;
+    }),
     outageId
       ? findOutagePanel(prisma, accountId, outageId, timeZone, show)
       : null,
@@ -57,6 +64,13 @@ export default keepLastGood(async function Home({
       )}
       <div className="mt-10 space-y-8">
         <HomeRows home={home} timeZone={timeZone} />
+        {table ? (
+          <HomeTable table={table} home={home} timeZone={timeZone} />
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            The last 24 hours of your apps could not be read just now.
+          </p>
+        )}
       </div>
       {outage && !event && (
         <OutagePanel

@@ -50,6 +50,7 @@ beforeAll(async () => {
       "EarlierRun",
       "Message",
       "RoutePause",
+      "RouteOff",
     ]
       .map(
         (table) =>
