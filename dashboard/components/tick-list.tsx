@@ -30,18 +30,15 @@ export function TickList({
             }}
           />
           <span className="min-w-0 leading-snug break-words">{name}</span>
+          {changed.includes(id) && (
+            <input
+              type="hidden"
+              name={isTicked ? "unticked" : "ticked"}
+              value={id}
+            />
+          )}
         </Label>
       ))}
-      {items
-        .filter(({ id }) => changed.includes(id))
-        .map(({ id, isTicked = true }) => (
-          <input
-            key={id}
-            type="hidden"
-            name={isTicked ? "unticked" : "ticked"}
-            value={id}
-          />
-        ))}
     </fieldset>
   );
 }

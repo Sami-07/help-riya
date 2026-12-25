@@ -774,9 +774,15 @@ test.each(["an accepted check", "Resume"])(
     for (const body of ["1", "2", "3", "4", "5"]) await owner.post(body);
     await owner.failing();
     expect(await isSendingAgain()).toBe(false);
-    app.answer = () => ({ status: 200, afterMs: 400 });
+    app.answer = ({ body }) => ({
+      status: 200,
+      afterMs: body.toString() === "5" ? 2_000 : 400,
+    });
     if (end === "Resume") await owner.resume();
     await until(async () => (await owner.page()).state === "working");
+    expect(await isSendingAgain()).toBe(true);
+    // The last one is on its way, and is not out until its reply is here.
+    await until(() => app.open === 1 && bodies(app.requests).at(-1) === "5");
     expect(await isSendingAgain()).toBe(true);
     // A new event is not one of them.
     await until(async () => !(await isSendingAgain()));

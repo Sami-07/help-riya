@@ -46,7 +46,14 @@ export async function findApp(
                   routeId: route.id,
                   state: "waiting",
                   number: { lte: route.heldUpTo },
-                  triesLeft: rules.triesPerDelivery,
+                  OR: [
+                    { triesLeft: rules.triesPerDelivery },
+                    // Its first try since the pause is on its way.
+                    {
+                      triesLeft: rules.triesPerDelivery - 1,
+                      tries: { some: { outcome: null } },
+                    },
+                  ],
                 },
               }),
           findOpenCheck(prisma, route),

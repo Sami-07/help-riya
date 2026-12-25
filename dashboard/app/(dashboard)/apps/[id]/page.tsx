@@ -134,17 +134,21 @@ export default keepLastGood(async function AppPage({
               name="minutesBeforeFailingMessage"
               defaultValue={String(app.minutesBeforeFailingMessage)}
               aria-label="Message me after the app has been failing for"
-              className="grid-cols-2 sm:grid-cols-5"
+              className="flex flex-wrap items-center gap-2"
             >
               {MINUTES_BEFORE_FAILING_MESSAGE.map((minutes) => (
                 <Label
                   key={minutes}
-                  className="rounded-lg border p-3 hover:bg-muted/50 has-data-checked:border-ring has-data-checked:bg-muted"
+                  className="rounded-lg border p-2.5 tabular-nums hover:bg-muted/50 has-data-checked:border-ring has-data-checked:bg-muted"
                 >
-                  <RadioGroupItem value={String(minutes)} />
-                  {count(minutes, "minute")}
+                  <RadioGroupItem
+                    value={String(minutes)}
+                    aria-label={count(minutes, "minute")}
+                  />
+                  {minutes}
                 </Label>
               ))}
+              <span className="text-sm text-muted-foreground">minutes</span>
             </RadioGroup>
             {app.testAppSwitch && (
               <p className="text-sm text-muted-foreground">
@@ -194,9 +198,9 @@ function Status({ app, timeZone }: { app: App; timeZone: string | null }) {
   return (
     <section className="space-y-4">
       <div className="space-y-1">
-        <h2 className="text-xl leading-snug">
+        <h2 className="flex flex-wrap items-center gap-x-1.5 text-xl leading-snug">
           <StatusWord status={status} />
-          {since && ` since ${when(since, timeZone)}`}
+          {since && <span>since {when(since, timeZone)}</span>}
         </h2>
         {hasStopped && since && (
           <p>
@@ -264,8 +268,9 @@ function Status({ app, timeZone }: { app: App; timeZone: string | null }) {
       </div>
       {app.state === "failing" && (
         <p className="text-sm text-muted-foreground">
-          Try now sends one waiting event to see if the app works again. Resume
-          sends them all.
+          Try now sends one waiting event
+          {failing.length > 1 && " from each failing sender"} to see if the app
+          works again. Resume sends them all.
         </p>
       )}
     </section>
