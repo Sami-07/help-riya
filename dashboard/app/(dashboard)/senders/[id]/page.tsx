@@ -25,7 +25,7 @@ export default async function SenderPage({
         <h1 className="text-3xl font-semibold tracking-tight break-words">
           {sender.name}
         </h1>
-        <p className="mt-1 text-sm text-muted-foreground">
+        <p className="mt-1 text-sm text-muted-foreground first-letter:uppercase">
           {lastEvent(sender.lastEventAt)}
         </p>
       </div>
