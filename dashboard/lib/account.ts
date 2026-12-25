@@ -2,6 +2,7 @@ import { auth, currentUser } from "@clerk/nextjs/server";
 import { attachDatabasePool } from "@vercel/functions";
 import { findSendersAndApps, openAccount } from "database/account";
 import { createPrisma, openPool, schemasOf } from "database/client";
+import type { EventFilters } from "database/events";
 import { openQueue } from "database/open-queue";
 import { cache } from "react";
 
@@ -13,6 +14,17 @@ const schemas = schemasOf(databaseUrl);
 const pool = openPool(databaseUrl, limits);
 attachDatabasePool(pool);
 export const prisma = createPrisma(pool, schemas.tables);
+// Few: Supabase's pooler has 15 connections for the whole product, and slow searches must leave some for saving events.
+const searchPool = openPool(databaseUrl, {
+  max: 4,
+  connectionTimeoutMillis: 10_000,
+  query_timeout: 10_000,
+});
+attachDatabasePool(searchPool);
+const searchPrisma = createPrisma(searchPool, schemas.tables);
+/** What reads the events of these filters. A search may take longer than anything else. */
+export const prismaFor = ({ search }: EventFilters) =>
+  search === undefined ? prisma : searchPrisma;
 // pg-boss may look a queue up while each connection of the other pool is held by a save that waits for the answer.
 const queuePool = openPool(databaseUrl, { ...limits, max: 1 });
 attachDatabasePool(queuePool);

@@ -246,7 +246,13 @@ model Event {
   body          Bytes
   /// A list of [name, value] pairs.
   headers       Json
+  /// What search looks through: the text of the body as `searchable` makes it, or empty when the body is not text.
   bodyText      String?
+  /// Not for an event from before there was a search: its bodyText is the plain text of the body.
+  isTextReady   Boolean    @default(false)
+  /// Whether the index of the texts has it. The worker sets it for long texts and older events. That index and the one of
+  /// the events that are not in it are only in the migrations, written by hand.
+  isTextFiled   Boolean    @default(false)
   type          String?
   senderEventId String?
   customerEmail String?
@@ -258,6 +264,7 @@ model Event {
 
   @@index([senderId, receivedAt(sort: Desc)])
   @@index([accountId, receivedAt, id, senderId])
+  @@index([senderEventId], type: Hash)
   @@index([testBatchId])
 }
 
