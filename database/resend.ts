@@ -1,40 +1,71 @@
 import { fromPrisma, type PgBoss } from "pg-boss";
 import { matching, type EventFilters } from "./events.ts";
-import type { PrismaClient } from "./generated/client.ts";
+import type { Prisma, PrismaClient } from "./generated/client.ts";
 import { DELIVERY_QUEUE, type DeliveryJob } from "./queue.ts";
 import { rules } from "./rules.ts";
 
+/** The ticked events, or without their IDs every event that matches. */
+export type Selection = { filters: EventFilters; eventIds?: string[] };
+
 /**
- * What a re-send of these events would send, per app and oldest first. Without event IDs it is every event that
- * matches. Of each event only the deliveries that match count, so "Stuck" never re-sends a Delivered one beside it.
+ * What a re-send of these events would send: how many to each app, and when the last of them finished. The re-send
+ * takes that time, so that it sends what was asked about and nothing that finished later.
  */
-export async function findResendable(
+export async function countResendable(
   prisma: PrismaClient,
   accountId: string,
-  filters: EventFilters,
-  eventIds?: string[],
+  selection: Selection,
+) {
+  const perApp = await prisma.delivery.groupBy({
+    by: ["appId"],
+    where: resendable(accountId, selection),
+    orderBy: { appId: "asc" },
+    _count: true,
+    _max: { finishedAt: true },
+  });
+  const apps = await prisma.app.findMany({
+    where: { id: { in: perApp.map(({ appId }) => appId) } },
+    select: { id: true, name: true },
+  });
+  const finished = perApp.map(({ _max }) => Number(_max.finishedAt));
+  return {
+    apps: perApp.flatMap(({ appId, _count: count }) => {
+      const app = apps.find(({ id }) => id === appId);
+      return app ? [{ app, count }] : [];
+    }),
+    finishedUpTo: finished.length > 0 ? new Date(Math.max(...finished)) : null,
+  };
+}
+
+/** Sends them again, oldest first, and returns how many. */
+export async function resendSelected(
+  prisma: PrismaClient,
+  boss: PgBoss,
+  accountId: string,
+  selection: Selection,
+  finishedUpTo: Date,
 ) {
   const deliveries = await prisma.delivery.findMany({
     where: {
-      event: { ...matching(accountId, filters), id: { in: eventIds } },
-      appId: filters.appId,
-      state: filters.state,
-      NOT: { state: "waiting" },
-      route: { isOn: true },
+      ...resendable(accountId, selection),
+      finishedAt: { lte: finishedUpTo },
     },
     orderBy: { number: "asc" },
-    select: { id: true, app: { select: { id: true, name: true } } },
+    select: { id: true },
   });
-  const perApp = new Map<
-    string,
-    { app: { id: string; name: string }; deliveryIds: string[] }
-  >();
-  for (const { id, app } of deliveries) {
-    const ofApp = perApp.get(app.id) ?? { app, deliveryIds: [] };
-    ofApp.deliveryIds.push(id);
-    perApp.set(app.id, ofApp);
-  }
-  return [...perApp.values()];
+  const ids = deliveries.map(({ id }) => id);
+  return resendDeliveries(prisma, boss, accountId, ids);
+}
+
+/** Of each event only the deliveries that match, so "Stuck" never re-sends a Delivered one beside it. */
+function resendable(accountId: string, { filters, eventIds }: Selection) {
+  return {
+    event: { ...matching(accountId, filters), id: { in: eventIds } },
+    appId: filters.appId,
+    state: filters.state,
+    NOT: { state: "waiting" },
+    route: { isOn: true },
+  } satisfies Prisma.DeliveryWhereInput;
 }
 
 /**

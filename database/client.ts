@@ -3,6 +3,7 @@ import pg from "pg";
 import { PrismaClient } from "./generated/client.ts";
 
 export type {
+  DeliveryState,
   Event,
   Prisma,
   Route,

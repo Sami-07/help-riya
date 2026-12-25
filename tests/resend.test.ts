@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { findEvents, type EventFilters } from "database/events";
 import { openQueue } from "database/open-queue";
-import { findResendable, resendDeliveries } from "database/resend";
+import {
+  countResendable,
+  resendDeliveries,
+  resendSelected,
+} from "database/resend";
 import { rules } from "database/rules";
 import { afterAll, expect, test } from "vitest";
 import {
@@ -21,12 +25,31 @@ afterAll(() => boss.stop());
 const resend = (accountId: string, deliveryIds: string[]) =>
   resendDeliveries(prisma, boss, accountId, deliveryIds);
 
-/** What "Re-send" would send for the ticked events, or for every one that matches. */
-const resendable = (
+/** What the question before a re-send of these events states: each app with its count. */
+const counts = async (
   accountId: string,
   filters: EventFilters = {},
   eventIds?: string[],
-) => findResendable(prisma, accountId, filters, eventIds);
+) => {
+  const { apps } = await countResendable(prisma, accountId, {
+    filters,
+    eventIds,
+  });
+  return apps.map(({ app, count }) => [app.name, count]);
+};
+
+/** Asks and then presses "Re-send", for the ticked events or for every one that matches. */
+const askAndResend = async (
+  accountId: string,
+  filters: EventFilters = {},
+  eventIds?: string[],
+) => {
+  const selection = { filters, eventIds };
+  const { finishedUpTo } = await countResendable(prisma, accountId, selection);
+  return finishedUpTo
+    ? resendSelected(prisma, boss, accountId, selection, finishedUpTo)
+    : 0;
+};
 
 // Fails one event alone without pausing its route, and quickly.
 const QUICK_STUCK = {
@@ -89,7 +112,7 @@ test("a Waiting event cannot be re-sent, and a second press does nothing", async
   const { accountId, post, onlyDelivery, finished } = await sendTo([app.url]);
   await post();
   const { delivery } = await onlyDelivery();
-  expect(await resendable(accountId)).toEqual([]);
+  expect(await counts(accountId)).toEqual([]);
   expect(await resend(accountId, [delivery.id])).toBe(0);
   expect((await onlyDelivery()).delivery).toEqual(delivery);
 
@@ -117,7 +140,8 @@ test("another account's event is never offered or re-sent", async () => {
   await Promise.all([riya.finished(), other.finished()]);
   const { event, delivery } = await other.onlyDelivery();
 
-  expect(await resendable(riya.accountId, {}, [event.id])).toEqual([]);
+  expect(await counts(riya.accountId, {}, [event.id])).toEqual([]);
+  expect(await askAndResend(riya.accountId, {}, [event.id])).toBe(0);
   expect(await resend(riya.accountId, [delivery.id])).toBe(0);
   expect((await other.onlyDelivery()).delivery).toEqual(delivery);
   expect(theirs.requests).toHaveLength(1);
@@ -133,17 +157,9 @@ test("300 events are re-sent in one step, and each app gets each of them exactly
     await Promise.all(Array.from({ length: 10 }, () => post()));
   await finished(30_000);
 
-  const offered = await resendable(accountId);
-  expect(offered.map(({ deliveryIds }) => deliveryIds.length)).toEqual([
-    60, 60, 60, 60, 60,
-  ]);
+  expect(await counts(accountId)).toEqual(Array(5).fill(["An app", 60]));
   const started = Date.now();
-  expect(
-    await resend(
-      accountId,
-      offered.flatMap(({ deliveryIds }) => deliveryIds),
-    ),
-  ).toBe(300);
+  expect(await askAndResend(accountId)).toBe(300);
   console.log(`Re-sending 300 took ${String(Date.now() - started)} ms`);
   await finished(30_000);
   for (const { requests } of five) {
@@ -161,7 +177,6 @@ test("a re-send that needs longer than one save may take still gets everything o
   for (let batch = 0; batch < 12; batch += 1)
     await Promise.all(Array.from({ length: 10 }, () => post()));
   await finished();
-  const [offered] = await resendable(accountId);
   // 120 jobs take 6 seconds, and a save is cut off after 5.
   await pool.query(`
     create function slow() returns trigger language plpgsql as $$ begin perform pg_sleep(0.05); return new; end $$;
@@ -169,7 +184,7 @@ test("a re-send that needs longer than one save may take still gets everything o
   const { deliveriesPerCatchUpStep } = rules;
   rules.deliveriesPerCatchUpStep = 50;
   try {
-    expect(await resend(accountId, offered?.deliveryIds ?? [])).toBe(120);
+    expect(await askAndResend(accountId)).toBe(120);
   } finally {
     rules.deliveriesPerCatchUpStep = deliveriesPerCatchUpStep;
     await pool.query("drop function slow cascade");
@@ -227,26 +242,53 @@ test("a re-send of ticked events takes only what the filters show, and names eac
   for (const body of ["good", "bad", "bad"]) await post(body);
   await finished();
   const { events } = await findEvents(prisma, accountId, {}, 50);
-  const [ticked] = events.map(({ id }) => id);
+  const ticked = events.slice(0, 1).map(({ id }) => id);
 
-  const counts = async (filters: EventFilters, eventIds?: string[]) =>
-    (await resendable(accountId, filters, eventIds)).map(
-      ({ app, deliveryIds }) => [app.name, deliveryIds.length],
-    );
-  expect(await counts({})).toEqual([
+  expect(await counts(accountId)).toEqual([
     ["Orders app", 3],
     ["Inventory app", 3],
   ]);
-  expect(await counts({ state: "stuck" })).toEqual([["Orders app", 2]]);
-  expect(await counts({}, [ticked ?? ""])).toEqual([
+  expect(await counts(accountId, { state: "stuck" })).toEqual([
+    ["Orders app", 2],
+  ]);
+  expect(await counts(accountId, {}, ticked)).toEqual([
     ["Orders app", 1],
     ["Inventory app", 1],
   ]);
-  expect(await counts({ state: "stuck" }, [ticked ?? ""])).toEqual([
-    ["Orders app", 1],
-  ]);
-  expect(await counts({ senderId: randomUUID() })).toEqual([]);
-  expect(await counts({}, [])).toEqual([]);
+  expect(await counts(accountId, { senderId: randomUUID() })).toEqual([]);
+  expect(await counts(accountId, {}, [])).toEqual([]);
+
+  const stuck: EventFilters = { state: "stuck" };
+  expect(await askAndResend(accountId, stuck, ticked)).toBe(1);
+  await until(() => orders.requests.length === 1 + 5 + 5 + 5);
+  await finished();
+  expect(inventory.requests).toHaveLength(3);
+});
+
+test("a re-send of everything that matches takes nothing that finished after the question", async () => {
+  const app = apps.add();
+  const { accountId, post, finished, events } = await sendTo([app.url]);
+  await runWorker();
+  await post("asked about");
+  await finished();
+  const selection = { filters: {} };
+  const { apps: asked, finishedUpTo } = await countResendable(
+    prisma,
+    accountId,
+    selection,
+  );
+  expect(asked).toMatchObject([{ count: 1 }]);
+  await post("later");
+  await finished();
+  if (!finishedUpTo) throw new Error("Nothing was offered");
+  expect(
+    await resendSelected(prisma, boss, accountId, selection, finishedUpTo),
+  ).toBe(1);
+  await finished();
+  const resends = (await events()).map(
+    ({ deliveries: [one] }) => one?.resentAt.length,
+  );
+  expect(resends).toEqual([1, 0]);
 });
 
 test("a Not sent event can be re-sent only while its route is on", async () => {
@@ -276,13 +318,11 @@ test("a Not sent event can be re-sent only while its route is on", async () => {
   await pool.query("delete from pgboss.job");
 
   await runWorker();
-  expect(await resendable(accountId)).toEqual([]);
+  expect(await counts(accountId)).toEqual([]);
   expect(await resend(accountId, [delivery.id])).toBe(0);
   expect((await onlyDelivery()).delivery.state).toBe("not_sent");
   await turn(true);
-  expect(await resendable(accountId)).toMatchObject([
-    { deliveryIds: [delivery.id] },
-  ]);
+  expect(await counts(accountId)).toEqual([["An app", 1]]);
   expect(await resend(accountId, [delivery.id])).toBe(1);
   await finished();
   expect(app.requests).toHaveLength(1);

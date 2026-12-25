@@ -55,6 +55,25 @@ export async function findEvents(
   };
 }
 
+/** How many events the list would hold for each state, with the other filters left as they are. */
+export async function countEventsByState(
+  prisma: PrismaClient,
+  accountId: string,
+  filters: EventFilters,
+) {
+  const count = (state: DeliveryState) =>
+    prisma.event.count({
+      where: matching(accountId, { ...filters, state }),
+    });
+  const [waiting, delivered, stuck, not_sent] = await Promise.all([
+    count("waiting"),
+    count("delivered"),
+    count("stuck"),
+    count("not_sent"),
+  ]);
+  return { waiting, delivered, stuck, not_sent };
+}
+
 /** The events next to this one among those that match. It does not have to match itself. */
 export async function findNewerAndOlder(
   prisma: PrismaClient,

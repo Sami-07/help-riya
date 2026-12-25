@@ -1,5 +1,9 @@
 import type { SenderKind } from "database/client";
-import { findEvents, findNewerAndOlder } from "database/events";
+import {
+  countEventsByState,
+  findEvents,
+  findNewerAndOlder,
+} from "database/events";
 import { expect, test } from "vitest";
 import { apps, prisma, runWorker, sendTo } from "./event-path.ts";
 
@@ -96,6 +100,19 @@ test("each filter narrows the list, and they combine", async () => {
     "bad order",
   ]);
   expect(await find({ state: "waiting" })).toEqual([]);
+
+  const count = (filters: Parameters<typeof findEvents>[2]) =>
+    countEventsByState(prisma, riya.accountId, filters);
+  // An event that is Stuck at one app and Delivered at the other counts in both.
+  const all = { waiting: 0, delivered: 4, stuck: 2, not_sent: 0 };
+  expect(await count({})).toEqual(all);
+  expect(await count({ state: "stuck" })).toEqual(all);
+  expect(await count({ appId: ordersId, senderId })).toEqual({
+    waiting: 0,
+    delivered: 1,
+    stuck: 1,
+    not_sent: 0,
+  });
 });
 
 test("the list says how many events match and loads older ones on request", async () => {
