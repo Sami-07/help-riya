@@ -21,23 +21,39 @@ export async function saveRepository(
 ) {
   const { accountId, receivedAt } = event;
   const where = { accountId_githubId: { accountId, githubId } };
+  const data = {
+    accountId,
+    githubId,
+    fullName,
+    mainBranch,
+    firstSeenAt: receivedAt,
+  };
   // Not an upsert: its lock would make all events of a repository wait for each other.
   let repository = await tx.repository.findUnique({ where });
   if (!repository) {
-    await tx.repository.createMany({
-      data: {
-        accountId,
-        githubId,
-        fullName,
-        mainBranch,
-        firstSeenAt: receivedAt,
-      },
-      skipDuplicates: true,
-    });
-    repository = await tx.repository.findUniqueOrThrow({ where });
+    await tx.repository.createMany({ data, skipDuplicates: true });
+    repository = await tx.repository.findUnique({ where });
   }
-  if (repository.fullName !== fullName)
-    await tx.repository.update({ where, data: { fullName } });
+  // It is renamed, or another repository still has its name here.
+  if (repository?.fullName !== fullName) {
+    // Two events at once could otherwise both give the same name, and the second would not be saved.
+    await tx.$executeRaw`select pg_advisory_xact_lock(hashtextextended(${accountId}, 0))`;
+    const former = await tx.repository.findUnique({
+      where: { accountId_fullName: { accountId, fullName } },
+    });
+    if (former && former.githubId !== BigInt(githubId))
+      await tx.repository.update({
+        where: { id: former.id },
+        data: {
+          fullName: `${fullName} (old, GitHub ID ${String(former.githubId)})`,
+        },
+      });
+    repository = await tx.repository.upsert({
+      where,
+      create: data,
+      update: { fullName },
+    });
+  }
   if (merge)
     await tx.merge.createMany({
       data: {

@@ -2,6 +2,7 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { addApp } from "database/account";
 import { findApp } from "database/app";
 import { pauseApp, resumeApp } from "database/controls";
+import { findEventPanel } from "database/event-panel";
 import { findHome } from "database/home";
 import {
   findCodeLine,
@@ -88,8 +89,10 @@ const headersOf = (type: string, body: string, id: string = randomUUID()) => ({
   "Content-Type": "application/json",
   "X-GitHub-Event": type,
   "X-GitHub-Delivery": id,
-  "X-Hub-Signature-256": `sha256=${createHmac("sha256", "It's a Secret to Everybody").update(body).digest("hex")}`,
+  "X-Hub-Signature-256": signatureOf(body),
 });
+const signatureOf = (body: string | Buffer) =>
+  `sha256=${createHmac("sha256", "It's a Secret to Everybody").update(body).digest("hex")}`;
 
 type Post = Awaited<ReturnType<typeof sendTo>>["post"];
 
@@ -109,10 +112,8 @@ const hearOf = (post: Post, repository = pushBody().repository) =>
 async function failingApp() {
   const app = apps.add();
   app.switch = "failing";
-  const { accountId, post, events, outagesOf, messages } = await sendTo(
-    [app.url],
-    "github",
-  );
+  const { accountId, post, events, outagesOf, messages, finished } =
+    await sendTo([app.url], "github");
   const worker = await runWorker();
   for (let sent = 0; sent < 3; sent += 1) await post();
   await until(async () => (await outagesOf(app.url)).open !== null);
@@ -120,9 +121,11 @@ async function failingApp() {
   const { open: outage } = await outagesOf(app.url);
   if (!outage) throw new Error("There is no outage");
   return {
+    app,
     accountId,
     appId: outage.appId,
     outage,
+    finished,
     events,
     post,
     messages,
@@ -283,13 +286,70 @@ test("a push whose other fields have an unexpected shape is saved, and what can 
   await postEvent(post, pushBody(), "push", "1".repeat(6_000));
   expect(await codeLine()).toMatchObject({ form: "may_be_related" });
   moveClockTo(MINUTE_MS);
-  await postEvent(post, pushBody({ message: "x".repeat(1_000_000) }));
+  const long = "x".repeat(1_000_000);
+  await postEvent(post, pushBody({ message: long }));
+  expect(await prisma.merge.count({ where: { message: long } })).toBe(1);
   const line = (await codeLine())?.line ?? "";
   expect(line).toBe(
     `Code merged 1 minute before this started: '${"x".repeat(100)}…' by arjun-dev. It may be related.`,
   );
   expect(await events()).toHaveLength(before + 9);
 });
+
+test("a push that GitHub sends as a form is a merge like any other, and the app gets the form unchanged", async () => {
+  const {
+    app,
+    accountId,
+    appId,
+    post,
+    events,
+    codeLine,
+    link,
+    moveClockTo,
+    finished,
+  } = await failingApp();
+  moveClockTo(2 * MINUTE_MS);
+  const push = pushBody({ message: "fix 100% of refunds & tax + ₹ rounding" });
+  const form = new URLSearchParams({
+    payload: JSON.stringify(push),
+  }).toString();
+  await post(form, {
+    ...headersOf("push", form),
+    "Content-Type": "application/x-www-form-urlencoded",
+  });
+  await link();
+  expect(await codeLine()).toMatchObject({
+    line: "Code merged 2 minutes before this started: 'fix 100% of refunds & tax + ₹ rounding' by arjun-dev. It may be related.",
+  });
+
+  const event = (await events()).find(({ type }) => type === "push");
+  const panel = await findEventPanel(
+    prisma,
+    accountId,
+    event?.id ?? "",
+    "Asia/Kolkata",
+  );
+  expect(panel).toMatchObject({
+    title: "Code merged into main: 'fix 100% of refunds & tax + ₹ rounding'",
+    customer: "riya-shop/orders",
+  });
+  expect(JSON.parse(panel?.payload ?? "")).toEqual(push);
+
+  vi.useRealTimers();
+  app.switch = "working";
+  await pauseApp(prisma, queue, accountId, appId);
+  await resumeApp(prisma, queue, accountId, appId);
+  await runWorker();
+  await finished();
+  const received = app.requests.find(
+    ({ headers }) => headers["x-github-event"] === "push",
+  );
+  expect(received?.body.toString()).toBe(form);
+  expect(received?.headers).toMatchObject({
+    "content-type": "application/x-www-form-urlencoded",
+    "x-hub-signature-256": signatureOf(received?.body ?? ""),
+  });
+}, 30_000);
 
 test("the event, its deliveries, the repository and the merge are saved together or not at all", async () => {
   const { accountId, post, events } = await sendTo([apps.add().url], "github");
@@ -491,6 +551,32 @@ test("a repository that is renamed on GitHub stays the one the app is linked to,
     "riya-shop/orders-api",
   ]);
   expect((await codeLine())?.line).toContain("5 minutes before this started");
+});
+
+test("no two repositories of an account have one name, also before the renamed one has sent an event", async () => {
+  const { accountId, post, codeLine, link, moveClockTo } = await failingApp();
+  moveClockTo(5 * MINUTE_MS);
+  const push = pushBody();
+  await postEvent(post, push);
+  await link();
+  const another = { ...push.repository, id: 900_000_009 };
+  await Promise.all(
+    Array.from({ length: 5 }, () =>
+      postEvent(post, { ...pushBody(), repository: another }),
+    ),
+  );
+  expect(await repositoriesOf(accountId)).toEqual([
+    "riya-shop/orders",
+    "riya-shop/orders (old, GitHub ID 900000001)",
+  ]);
+  expect(await codeLine()).toMatchObject({ earlier: [] });
+
+  await hearOf(post, { ...push.repository, full_name: "riya-shop/orders-api" });
+  expect(await repositoriesOf(accountId)).toEqual([
+    "riya-shop/orders",
+    "riya-shop/orders-api",
+  ]);
+  expect(await codeLine()).toMatchObject({ earlier: [] });
 });
 
 test("when an app fails again after a Resume, Home and the message count from then, and the outage's panel from its start", async () => {

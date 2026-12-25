@@ -79,6 +79,12 @@ export function RepositoryPicker({
                 </SelectItem>
               ),
             )}
+            {repositories.length === 0 && (
+              <p className="max-w-64 px-1.5 py-1 text-sm text-muted-foreground">
+                Nothing to pick yet. Once GitHub is a sender, each repository
+                shows here from its first event.
+              </p>
+            )}
           </SelectContent>
         </Select>
         {isWorking && <Spinner className="size-3.5 shrink-0" />}

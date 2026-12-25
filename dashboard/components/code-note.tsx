@@ -18,8 +18,6 @@ export function CodeNote({
   if (!code) return null;
   const { form, line, earlier } = code;
   if ("repositories" in code) {
-    // With nothing to pick, it would ask for what she cannot do here.
-    if (code.repositories.length === 0) return null;
     return (
       <div className="flex flex-wrap items-center gap-2 py-1 text-sm">
         <span id={lineId}>{line}</span>

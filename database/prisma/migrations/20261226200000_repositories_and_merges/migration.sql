@@ -30,6 +30,9 @@ CREATE TABLE "Merge" (
 CREATE UNIQUE INDEX "Repository_accountId_githubId_key" ON "Repository"("accountId", "githubId");
 
 -- CreateIndex
+CREATE UNIQUE INDEX "Repository_accountId_fullName_key" ON "Repository"("accountId", "fullName");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "Merge_eventId_key" ON "Merge"("eventId");
 
 -- CreateIndex

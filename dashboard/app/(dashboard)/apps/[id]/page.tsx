@@ -180,22 +180,13 @@ export default keepLastGood(async function AppPage({
           </div>
           <div className="space-y-1.5">
             <h3 id="repository">Code for this app lives in</h3>
-            {repositories.length > 0 ? (
-              <RepositoryPicker
-                appId={app.id}
-                labelledBy="repository"
-                repositoryId={app.repositoryId}
-                repositories={repositories}
-                canRemove
-              />
-            ) : (
-              <p className="text-muted-foreground">
-                Nothing to pick yet.{" "}
-                {senders.some(({ kind }) => kind === "github")
-                  ? "Each GitHub repository shows here from its first event. In GitHub, the webhook's content type must be application/json."
-                  : "Add GitHub as a sender, and each repository shows here from its first event."}
-              </p>
-            )}
+            <RepositoryPicker
+              appId={app.id}
+              labelledBy="repository"
+              repositoryId={app.repositoryId}
+              repositories={repositories}
+              canRemove
+            />
           </div>
           <ActionForm
             action={changeApp.bind(null, app.id)}
