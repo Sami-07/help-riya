@@ -30,7 +30,7 @@ export async function findEventPanel(
       const route = `${sender.name} → ${delivery.app.name}`;
       return {
         id: delivery.id,
-        app: delivery.app,
+        app: { id: delivery.app.id, name: delivery.app.name },
         route,
         isRouteOn: delivery.route.isOn,
         state: delivery.state,
@@ -49,12 +49,12 @@ export async function findEventPanel(
 
 /** Whether it was held, the pause of its route is over, and its app has not answered it since. */
 function isSendingAgain(
-  { state, route, resentAt, tries }: Delivery,
+  { state, app, route, resentAt, tries }: Delivery,
   receivedAt: Date,
 ) {
   const { pauseEndedAt } = route;
-  if (state !== "waiting" || route.state === "paused" || !pauseEndedAt)
-    return false;
+  if (state !== "waiting" || !pauseEndedAt) return false;
+  if (route.state === "paused" || app.pausedByOwnerAt) return false;
   return (
     pauseEndedAt > (resentAt.at(-1) ?? receivedAt) &&
     !tries.some(({ finishedAt }) => finishedAt && finishedAt > pauseEndedAt)

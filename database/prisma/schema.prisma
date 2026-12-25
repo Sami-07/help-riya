@@ -159,7 +159,7 @@ model Route {
   checkingSince     DateTime?  @db.Timestamptz(3)
   /// The number of the newest delivery that was held when the last pause ended.
   heldUpTo          Int?
-  /// When the last pause ended.
+  /// When the last pause ended. Turning the route off empties both.
   pauseEndedAt      DateTime?  @db.Timestamptz(3)
   deliveries        Delivery[]
   tries             Try[]

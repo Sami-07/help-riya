@@ -40,7 +40,7 @@ export async function findApp(
       const [
         waiting,
         stuck,
-        stillGoingOut,
+        isSendingAgain,
         openCheck,
         reply,
         arrived,
@@ -53,22 +53,8 @@ export async function findApp(
           where: { routeId: route.id, state: "stuck" },
         }),
         isPaused || !route.isOn || route.heldUpTo === null
-          ? 0
-          : prisma.delivery.count({
-              where: {
-                routeId: route.id,
-                state: "waiting",
-                number: { lte: route.heldUpTo },
-                OR: [
-                  { triesLeft: rules.triesPerDelivery },
-                  // Its first try since the pause is on its way.
-                  {
-                    triesLeft: rules.triesPerDelivery - 1,
-                    tries: { some: { outcome: null } },
-                  },
-                ],
-              },
-            }),
+          ? false
+          : isHeldGoingOut(prisma, route),
         findOpenCheck(prisma, route),
         findLastReply(prisma, route.id),
         countArrived(prisma, route, aDayAgo),
@@ -86,7 +72,7 @@ export async function findApp(
         waiting,
         stuck,
         held: isPaused ? waiting : 0,
-        isSendingAgain: stillGoingOut > 0,
+        isSendingAgain,
         isBeingChecked: openCheck !== null,
         /** How often we check it at this moment, or null when we do not. */
         secondsBetweenChecks:
@@ -160,6 +146,25 @@ async function countArrived(
     arrived: byState.reduce((sum, { _count }) => sum + _count, 0),
     delivered: byState.find(({ state }) => state === "delivered")?._count ?? 0,
   };
+}
+
+/** Whether one that was held when the pause ended still has no reply since. */
+async function isHeldGoingOut(
+  prisma: PrismaClient,
+  { id, heldUpTo, pauseEndedAt }: Route,
+) {
+  const [found] = await prisma.$queryRaw<{ isGoingOut: boolean }[]>`
+    select exists (
+      select from "Delivery" delivery
+      where "routeId" = ${id}::uuid and state = 'waiting' and number <= ${heldUpTo}
+        -- One that was re-sent after the pause ended was not held.
+        and ("resentAt"[cardinality("resentAt")] > ${pauseEndedAt}) is not true
+        and ("triesLeft" = ${rules.triesPerDelivery}
+          -- Its first try since the pause is on its way.
+          or "triesLeft" = ${rules.triesPerDelivery - 1}
+            and exists (select from "Try" where "deliveryId" = delivery.id and outcome is null))
+    ) as "isGoingOut"`;
+  return found?.isGoingOut ?? false;
 }
 
 function findLastReply(prisma: PrismaClient, routeId: string) {

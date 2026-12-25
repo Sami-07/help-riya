@@ -13,7 +13,7 @@ export function findEvent(
       deliveries: {
         orderBy: { number: "asc" },
         include: {
-          app: { select: { id: true, name: true } },
+          app: { select: { id: true, name: true, pausedByOwnerAt: true } },
           route: { select: { isOn: true, state: true, pauseEndedAt: true } },
           tries: { orderBy: { startedAt: "asc" } },
         },

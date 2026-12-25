@@ -168,7 +168,7 @@ export async function turnRouteOff(
       // Off from the first save on, so that a break before the last one leaves no sender that looks ticked.
       await dropJob(tx, boss, route);
       const isPaused = route.state === "paused" || app.pausedByOwnerAt !== null;
-      const { heldUpTo } = await endPause(tx, route.id);
+      const { heldUpTo, pauseEndedAt } = await endPause(tx, route.id);
       const off = await tx.route.update({
         where: { id: route.id },
         data: {
@@ -176,6 +176,7 @@ export async function turnRouteOff(
           turnedOffAt: new Date(),
           jobId: null,
           heldUpTo: isPaused ? heldUpTo : route.heldUpTo,
+          pauseEndedAt: isPaused ? pauseEndedAt : route.pauseEndedAt,
         },
       });
       const isDone = await clearStep(tx, boss, off);

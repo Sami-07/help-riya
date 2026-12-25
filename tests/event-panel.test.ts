@@ -1,4 +1,11 @@
 import type { SenderKind } from "database/client";
+import { findApp } from "database/app";
+import {
+  pauseApp,
+  resumeApp,
+  turnRouteOff,
+  turnRouteOn,
+} from "database/controls";
 import { findEventPanel } from "database/event-panel";
 import { openQueue } from "database/open-queue";
 import { resendDeliveries } from "database/resend";
@@ -46,7 +53,23 @@ async function setUp(kind: SenderKind = "stripe") {
     (await onlyPanel()).delivery.history.map(({ words }) =>
       words.replace(/ in \d+ ms$/, " in N ms"),
     );
-  return { ...account, app, panels, onlyPanel, lines };
+  const { id: appId } = await prisma.app.findFirstOrThrow({
+    where: { accountId },
+  });
+  const { senderId } = await account.routeTo(app.url);
+  const press = [prisma, boss, accountId, appId] as const;
+  return {
+    ...account,
+    app,
+    panels,
+    onlyPanel,
+    lines,
+    page: () => findApp(prisma, accountId, appId),
+    pause: () => pauseApp(...press),
+    resume: () => resumeApp(...press),
+    untick: () => turnRouteOff(...press, senderId),
+    tick: () => turnRouteOn(prisma, accountId, appId, senderId),
+  };
 }
 
 const timeInIndia = (at: Date | null | undefined) =>
@@ -144,20 +167,11 @@ test("a try that is open and a try lost to a restart are told as they are", asyn
 }, 60_000);
 
 test("a Not sent delivery says when its route was turned off", async () => {
-  const { post, lines, onlyPanel, onlyDelivery } = await setUp();
+  const { post, lines, onlyPanel, onlyDelivery, untick } = await setUp();
   await post();
-  const { delivery } = await onlyDelivery();
-  // What turning the route off will do to a Waiting delivery.
-  const finishedAt = new Date(Date.now() - 60 * 60 * 1000);
-  await prisma.route.update({
-    where: { id: delivery.routeId },
-    data: { isOn: false, turnedOffAt: finishedAt },
-  });
-  await prisma.delivery.update({
-    where: { id: delivery.id },
-    data: { state: "not_sent", finishedAt, nextTryAt: null, jobId: null },
-  });
-  await pool.query("delete from pgboss.job");
+  await untick();
+  const { finishedAt } = (await onlyDelivery()).delivery;
+  expect(finishedAt).not.toBeNull();
   expect(await lines()).toEqual([
     `Not sent. You turned off Stripe → Orders app at ${timeInIndia(finishedAt)}.`,
   ]);
@@ -165,6 +179,66 @@ test("a Not sent delivery says when its route was turned off", async () => {
     state: "not_sent",
     isRouteOn: false,
   });
+});
+
+test("an event held by the owner's pause is being sent again after Resume, until its app has answered", async () => {
+  const { app, post, panels, finished, pause, resume } = await setUp();
+  const sendingAgain = async () =>
+    (await panels()).map(({ delivery }) => delivery.isSendingAgain);
+  app.answer = () => ({ status: 200, afterMs: 1_000 });
+  await runWorker({ openTriesPerApp: 1 });
+  await pause();
+  for (const body of ["1", "2"]) await post(body);
+  expect(await sendingAgain()).toEqual([false, false]);
+  await resume();
+  expect(await sendingAgain()).toEqual([true, true]);
+  await pause();
+  expect(await sendingAgain()).toEqual([false, false]);
+  await resume();
+  await post("new");
+  await until(async () => (await panels())[0]?.delivery.state === "delivered");
+  expect(await sendingAgain()).toEqual([false, true, false]);
+  await finished();
+  expect(await sendingAgain()).toEqual([false, false, false]);
+});
+
+test("an event that was on its way while its sender was unticked and ticked again is not being sent again", async () => {
+  const { app, post, onlyPanel, page, untick, tick, finished } = await setUp();
+  app.answer = () => ({ status: 200, afterMs: 2_000 });
+  await runWorker();
+  await post();
+  await until(() => app.open === 1);
+  await untick();
+  await tick();
+  expect((await onlyPanel()).delivery).toMatchObject({
+    state: "waiting",
+    isSendingAgain: false,
+  });
+  expect((await page())?.routes).toMatchObject([{ isSendingAgain: false }]);
+  await finished();
+});
+
+test("an old event that is re-sent later does not count as being sent again after the pause", async () => {
+  const { app, accountId, post, panels, page, finished, pause, resume } =
+    await setUp();
+  const first = await runWorker();
+  await post("old");
+  await finished();
+  await pause();
+  await post("held");
+  await resume();
+  await finished();
+  await first.stop();
+  expect(app.requests).toHaveLength(2);
+  const [old] = await panels();
+  await resendDeliveries(prisma, boss, accountId, [old?.delivery.id ?? ""]);
+  expect((await panels())[0]?.delivery).toMatchObject({
+    state: "waiting",
+    isSendingAgain: false,
+  });
+  expect((await page())?.routes).toMatchObject([{ isSendingAgain: false }]);
+  await runWorker();
+  await finished();
 });
 
 test("an event that was held is being sent again once the pause is over, until its app has answered", async () => {

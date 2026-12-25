@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
+import { turnRouteOff, turnRouteOn } from "database/controls";
 import { findEvents, type EventFilters } from "database/events";
 import { openQueue } from "database/open-queue";
 import { findOutage } from "database/outage";
@@ -300,30 +301,14 @@ test("a Not sent event can be re-sent only while its route is on", async () => {
   ]);
   await post();
   const { delivery } = await onlyDelivery();
-  const { id } = await routeTo(app.url);
-  const turn = (isOn: boolean) =>
-    prisma.route.update({
-      where: { id },
-      data: { isOn, turnedOffAt: isOn ? null : new Date() },
-    });
-  // What turning the route off will do to a Waiting delivery.
-  await turn(false);
-  await prisma.delivery.update({
-    where: { id: delivery.id },
-    data: {
-      state: "not_sent",
-      finishedAt: new Date(),
-      nextTryAt: null,
-      jobId: null,
-    },
-  });
-  await pool.query("delete from pgboss.job");
+  const { appId, senderId } = await routeTo(app.url);
+  await turnRouteOff(prisma, boss, accountId, appId, senderId);
 
   await runWorker();
   expect(await counts(accountId)).toEqual([]);
   expect(await resend(accountId, [delivery.id])).toBe(0);
   expect((await onlyDelivery()).delivery.state).toBe("not_sent");
-  await turn(true);
+  await turnRouteOn(prisma, accountId, appId, senderId);
   expect(await counts(accountId)).toEqual([["Orders app", 1]]);
   expect(await resend(accountId, [delivery.id])).toBe(1);
   await finished();
@@ -447,6 +432,19 @@ test("a Stuck event that is re-sent and held again in the same open outage count
   ]);
 }, 30_000);
 
+/** The steps of a catch-up after its first come an hour later, so it goes on for as long as this runs. */
+async function whileCatchUpWaits(run: () => Promise<void>) {
+  await pool.query(`
+    create function come_later() returns trigger language plpgsql as $$ begin new.start_after = now() + interval '1 hour'; return new; end $$;
+    create trigger come_later before insert on pgboss.job for each row
+      when (new.data ? 'catchUpAfter') execute function come_later()`);
+  try {
+    await run();
+  } finally {
+    await pool.query("drop function come_later cascade");
+  }
+}
+
 test("an old event joins the outage when it is re-sent during the pause, and not when it is re-sent during the catch-up", async () => {
   const app = apps.add();
   app.answer = ({ body }) => ({
@@ -475,12 +473,7 @@ test("an old event joins the outage when it is re-sent during the pause, and not
   expect(await resend(accountId, [await idOf(2)])).toBe(1);
   await until(async () => (await outagesOf(app.url)).open?.waited === 5);
 
-  // The steps after the first come an hour later, so the catch-up goes on until the test lets it end.
-  await pool.query(`
-    create function come_later() returns trigger language plpgsql as $$ begin new.start_after = now() + interval '1 hour'; return new; end $$;
-    create trigger come_later before insert on pgboss.job for each row
-      when (new.data ? 'catchUpAfter') execute function come_later()`);
-  try {
+  await whileCatchUpWaits(async () => {
     app.answer = undefined;
     await until(async () => (await routeTo(app.url)).state === "sending");
     // This one goes out by its own job before the next step.
@@ -496,15 +489,12 @@ test("an old event joins the outage when it is re-sent during the pause, and not
       "update pgboss.job set start_after = now() + interval '1 hour' where data ->> 'deliveryId' = $1",
       [await idOf(4)],
     );
-  } finally {
-    await pool.query("drop function come_later cascade");
-  }
+  });
   await pool.query(
     "update pgboss.job set start_after = now() where data ? 'catchUpAfter' and state = 'created'",
   );
   await runWorker(changedRules);
-  await until(async () => (await outagesOf(app.url)).open === null);
-  expect((await events())[4]?.deliveries[0]?.state).toBe("waiting");
+  await until(async () => (await routeTo(app.url)).outageId === null);
   await pool.query(
     "update pgboss.job set start_after = now() where state = 'created'",
   );
@@ -513,3 +503,35 @@ test("an old event joins the outage when it is re-sent during the pause, and not
     { waited: 5, delivered: 5 },
   ]);
 }, 40_000);
+
+test("an old event that is re-sent during the catch-up is not in the outage when its sender is unticked then", async () => {
+  const app = apps.add();
+  const { accountId, post, events, finished, routeTo, outagesOf } =
+    await sendTo([app.url]);
+  const firstWorker = await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 1,
+    deliveriesPerCatchUpStep: 1,
+  });
+  await post("old");
+  await finished();
+  app.switch = "failing";
+  await post("held");
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  for (const body of ["held", "held"]) await post(body);
+  await until(async () => (await outagesOf(app.url)).open?.waited === 3);
+  await whileCatchUpWaits(async () => {
+    app.switch = "working";
+    await until(async () => (await routeTo(app.url)).state === "sending");
+    await firstWorker.stop();
+    const old = (await events())[0]?.deliveries[0];
+    expect(await resend(accountId, [old?.id ?? ""])).toBe(1);
+    const { appId, senderId } = await routeTo(app.url);
+    await turnRouteOff(prisma, boss, accountId, appId, senderId);
+  });
+  expect((await events())[0]?.deliveries[0]?.state).toBe("not_sent");
+  expect(await outagesOf(app.url)).toMatchObject({
+    open: null,
+    last24Hours: [{ waited: 3 }],
+  });
+}, 30_000);
