@@ -17,6 +17,24 @@ import { openGate } from "./gate.ts";
 const bodies = (requests: { body: Buffer }[]) =>
   requests.map(({ body }) => body.toString());
 
+/** Waits until the next check is saved. Returns how many seconds after that save it was set to go out. */
+async function nextCheckIsIn() {
+  const waits = async () => {
+    const { rows } = await pool.query<{ seconds: number }>(
+      "select extract(epoch from start_after - created_on)::float as seconds from pgboss.job where data ? 'routeId' and state = 'created'",
+    );
+    return rows.map(({ seconds }) => seconds);
+  };
+  await until(async () => (await waits()).length === 1);
+  return (await waits())[0];
+}
+
+/** Makes the next check due, whatever the clock of Postgres does. */
+const makeCheckDue = () =>
+  pool.query(
+    "update pgboss.job set start_after = now() - interval '1 hour' where data ? 'routeId' and state = 'created'",
+  );
+
 test("three failed tries in a row pause the route, and nothing more goes to the app", async () => {
   const app = apps.add();
   app.switch = "failing";
@@ -90,45 +108,47 @@ test("the checks of a paused route go round the held deliveries and use up none 
 });
 
 test("the checks come less often after a while, and then stop with no job left", async () => {
-  const failing = [apps.add(), apps.add()];
-  for (const app of failing) app.switch = "failing";
-  const { post, routeTo } = await sendTo(failing.map(({ url }) => url));
-  await runWorker({
-    secondsBetweenTries: [1, 1, 1, 1],
-    secondsBetweenChecks: 2,
-    laterChecksAfterSeconds: 3.7,
-    secondsBetweenLaterChecks: 4,
-    checkingStopsAfterSeconds: 9.5,
-  });
+  const app = apps.add();
+  app.switch = "failing";
+  const { post, routeTo } = await sendTo([app.url]);
+  await runWorker({ secondsBetweenTries: [1, 1, 1, 1] });
   await post();
-  const routes = () => Promise.all(failing.map(({ url }) => routeTo(url)));
-  await until(
-    async () =>
-      (await routes()).every(({ checkingStoppedAt }) => checkingStoppedAt),
-    25_000,
-  );
-  const waits = (await routes()).map(({ pausedAt }, index) => {
-    const times = failing[index]?.requests.slice(3).map(({ at }) => at) ?? [];
-    return times.map(
-      (at, check) => at - (times[check - 1] ?? pausedAt?.getTime() ?? 0),
-    );
-  });
-  // Two at the first pace, one at the later one, and then none. One of the routes may have had a late job.
-  const isAsSet = (ofRoute: number[]) =>
-    ofRoute.length === 3 &&
-    [2_000, 2_000, 4_000].every((set, check) => {
-      const wait = ofRoute[check] ?? 0;
-      return wait > set - 250 && wait < set + 500 + CLOCK_SLACK_MS;
-    });
-  expect(waits.filter(isAsSet), JSON.stringify(waits)).not.toEqual([]);
+  await until(async () => (await routeTo(app.url)).state === "paused");
 
-  const before = failing.map(({ requests }) => requests.length);
-  await post();
-  await until(async () => (await openJobs()).length === 0);
-  expect(failing.map(({ requests }) => requests.length)).toEqual(before);
-  for (const route of await routes())
-    expect(route).toMatchObject({ state: "paused", held: 2 });
-}, 35_000);
+  const pauseLasts = (minutes: number) =>
+    prisma.route.updateMany({
+      data: { pausedAt: new Date(Date.now() - minutes * 60_000) },
+    });
+  const waits = [await nextCheckIsIn()];
+  for (const minutes of [0, 29, 31, 3 * 24 * 60 - 1]) {
+    await pauseLasts(minutes);
+    const before = app.requests.length;
+    await makeCheckDue();
+    // Its signal wakes the worker.
+    await post();
+    await until(() => app.requests.length === before + 1);
+    waits.push(await nextCheckIsIn());
+  }
+  // From the start of one check to the next, so a little of each wait is over when it is saved.
+  for (const [index, set] of [60, 60, 60, 300, 300].entries()) {
+    expect(waits[index]).toBeLessThanOrEqual(set);
+    expect(waits[index]).toBeGreaterThan(set - 30);
+  }
+
+  await pauseLasts(3 * 24 * 60 + 1);
+  await makeCheckDue();
+  const sent = app.requests.length;
+  for (let after = 0; after < 2; after += 1) {
+    await post();
+    await until(async () => (await openJobs()).length === 0);
+  }
+  expect(app.requests).toHaveLength(sent);
+  expect(await routeTo(app.url)).toMatchObject({
+    state: "paused",
+    checkingStoppedAt: expect.any(Date) as Date,
+    held: 7,
+  });
+});
 
 test("an accepted check brings the route back, and every held event goes out oldest first with a fresh 5 tries", async () => {
   const app = apps.add();
@@ -767,9 +787,7 @@ test("a check takes one of the 3 sends open per app, and goes ahead of the event
   for (let sent = 0; sent < 6; sent += 1) await postFromShopify("from Shopify");
   await until(() => app.open === 3);
   // The check comes due while the first 3 are open. Left alone it may be late, as the clock of Postgres can jump back.
-  const { rowCount } = await pool.query(
-    "update pgboss.job set start_after = now() - interval '1 hour' where data ? 'routeId' and state < 'active'",
-  );
+  const { rowCount } = await makeCheckDue();
   expect(rowCount).toBe(1);
   await until(() => app.requests.length >= 3 + 3 + 2);
 
