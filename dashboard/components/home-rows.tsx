@@ -10,8 +10,8 @@ import { homeHref } from "@/lib/home-address";
 import { when } from "@/lib/when";
 import { ActionButton } from "./action-button";
 import { CodeNote } from "./code-note";
-import { LinkSpinner } from "./link-spinner";
 import { KeepResendNote, ResendSelected } from "./resend-selected";
+import { WaitingLink } from "./waiting-link";
 import { StatusWord, type Status } from "./status-word";
 import { TryNowButton } from "./try-now-button";
 
@@ -143,23 +143,19 @@ function NeedsYouRow({ row, timeZone }: { row: NeedsYou; timeZone: string }) {
               {!isOne && resendable.toLocaleString("en-IN")}
             </ResendSelected>
             {resendable === 0 && (
-              <Link
+              <WaitingLink
                 href={`/apps/${app.id}`}
-                prefetch={false}
                 className={buttonVariants()}
               >
                 Turn the {row.sendersOff === 1 ? "sender" : "senders"} on
-                <LinkSpinner />
-              </Link>
+              </WaitingLink>
             )}
-            <Link
+            <WaitingLink
               href={eventsHref({ state: "stuck", app: app.id })}
-              prefetch={false}
               className={buttonVariants({ variant: "outline" })}
             >
               Look at {isOne ? "it" : "them"} first
-              <LinkSpinner />
-            </Link>
+            </WaitingLink>
           </>
         }
       >
@@ -338,15 +334,13 @@ function Numbers({
 }
 
 const SeeOutage = ({ id }: { id: string }) => (
-  <Link
+  <WaitingLink
     href={homeHref({ outage: id })}
-    prefetch={false}
     scroll={false}
     className={buttonVariants({ variant: "outline" })}
   >
     See what is happening
-    <LinkSpinner />
-  </Link>
+  </WaitingLink>
 );
 
 const Arrow = ({ isAlwaysShown = false }: { isAlwaysShown?: boolean }) => (

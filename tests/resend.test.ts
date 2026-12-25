@@ -5,11 +5,18 @@ import {
   resumeApp,
   turnRouteOff,
   turnRouteOn,
+  updateApp,
 } from "database/controls";
 import { findEvents, type EventFilters } from "database/events";
 import { openQueue } from "database/open-queue";
 import { findOutage } from "database/outage";
-import { countResendable, resendDeliveries } from "database/resend";
+import {
+  cancelResend,
+  countResendable,
+  countTicked,
+  resendCounted,
+  resendDeliveries,
+} from "database/resend";
 import { rules } from "database/rules";
 import { afterAll, expect, test, vi } from "vitest";
 import {
@@ -49,12 +56,12 @@ const askAndResend = async (
   eventIds?: string[],
   beforeThePress?: () => Promise<unknown>,
 ) => {
-  const { deliveryIds, askedAt } = await countResendable(prisma, accountId, {
+  const { id } = await countResendable(prisma, accountId, {
     filters,
     eventIds,
   });
   await beforeThePress?.();
-  return resendDeliveries(prisma, boss, accountId, deliveryIds, askedAt);
+  return resendCounted(prisma, boss, accountId, id);
 };
 
 // Fails one event alone without pausing its route, and quickly.
@@ -176,35 +183,82 @@ test("60 events to 5 apps, 300 deliveries, are re-sent in one step, and each app
   }
 }, 60_000);
 
-test("one re-send takes at most its limit, and the question says so", async () => {
-  const app = apps.add();
-  const { accountId, post, finished } = await sendTo([app.url]);
-  const limitOf = async (eventIds?: string[]) =>
-    (await countResendable(prisma, accountId, { filters: {}, eventIds })).limit;
-  await runWorker();
-  for (const body of ["1", "2", "3"]) {
-    await post(body);
-    await finished();
+test("one press re-sends everything that matches, however many that is", async () => {
+  const many = Array.from({ length: 101 }, () => apps.add());
+  const { accountId, post } = await sendTo(many.map(({ url }) => url));
+  for (let batch = 0; batch < 10; batch += 1)
+    await Promise.all(Array.from({ length: 10 }, () => post()));
+  // Unticked and ticked again, they are all Not sent, and none of them has to go out first.
+  const routes = await prisma.route.findMany({ where: { app: { accountId } } });
+  for (const { appId, senderId } of routes) {
+    await turnRouteOff(prisma, boss, accountId, appId, senderId);
+    await turnRouteOn(prisma, boss, accountId, appId, senderId);
   }
-  expect(await limitOf()).toBeNull();
-  const { deliveriesPerResend } = rules;
-  rules.deliveriesPerResend = 2;
+  const waiting = () =>
+    prisma.delivery.count({
+      where: { state: "waiting", event: { accountId } },
+    });
+  expect(await waiting()).toBe(0);
+
+  // The 100 events are read in parts of 7.
+  const { eventsCountedAtOnce } = rules;
+  rules.eventsCountedAtOnce = 7;
   try {
-    expect(await limitOf()).toBe(2);
-    expect(await counts(accountId)).toEqual([["Orders app", 2]]);
-    expect(await askAndResend(accountId)).toBe(2);
+    expect(await counts(accountId)).toEqual(
+      Array(101).fill(["Orders app", 100]),
+    );
   } finally {
-    rules.deliveriesPerResend = deliveriesPerResend;
+    rules.eventsCountedAtOnce = eventsCountedAtOnce;
   }
-  await finished();
-  expect(app.requests.map(({ body }) => body.toString()).toSorted()).toEqual([
-    "1",
-    "1",
-    "2",
-    "2",
-    "3",
-  ]);
+  const started = Date.now();
+  expect(await askAndResend(accountId)).toBe(10_100);
+  console.log(`Re-sending 10,100 took ${String(Date.now() - started)} ms`);
+  expect(await waiting()).toBe(10_100);
+}, 120_000);
+
+test("another account cannot press Re-send on a question", async () => {
+  const [app, theirs] = [apps.add(), apps.add()];
+  const riya = await sendTo([app.url]);
+  const other = await sendTo([theirs.url]);
+  await runWorker();
+  await other.post();
+  await other.finished();
+  const { id } = await countResendable(prisma, other.accountId, {
+    filters: {},
+  });
+  await expect(
+    resendCounted(prisma, boss, riya.accountId, id),
+  ).rejects.toThrow();
+  expect((await other.onlyDelivery()).delivery.state).toBe("delivered");
 });
+
+test("a question that is cancelled, and one that nobody answers for a day, is forgotten", async () => {
+  const app = apps.add();
+  const other = await sendTo([]);
+  const { accountId, post, finished } = await sendTo([app.url]);
+  const ask = () => countResendable(prisma, accountId, { filters: {} });
+  const saved = async () =>
+    (await prisma.resendQuestion.findMany()).map(({ id }) => id);
+  await runWorker();
+  await post();
+  await finished();
+
+  const [cancelled, open] = [await ask(), await ask()];
+  await cancelResend(prisma, other.accountId, cancelled.id);
+  expect(await saved()).toHaveLength(2);
+  await cancelResend(prisma, accountId, cancelled.id);
+  expect(await saved()).toEqual([open.id]);
+
+  await worker?.stop();
+  await runWorker({
+    secondsBetweenLooksForMessages: 1,
+    resendQuestionClearedAfterSeconds: 5,
+  });
+  const fresh = await ask();
+  await until(async () => !(await saved()).includes(open.id));
+  await until(async () => !(await saved()).includes(fresh.id));
+  expect(app.requests).toHaveLength(1);
+}, 40_000);
 
 test("a re-send that needs longer than one save may take still gets everything out", async () => {
   const app = apps.add();
@@ -343,21 +397,16 @@ test("a re-sent event goes out behind an older one that is due and ahead of a ne
 
 test("a re-send of ticked events takes only what the filters show, and names each app with its events", async () => {
   const [orders, inventory] = [apps.add(), apps.add()];
-  const { accountId, post, finished } = await sendTo([
+  const { accountId, post, finished, routeTo } = await sendTo([
     orders.url,
     inventory.url,
   ]);
   orders.answer = ({ body }) => ({
     status: body.toString() === "bad" ? 500 : 200,
   });
-  await prisma.app.updateMany({
-    where: { url: orders.url },
-    data: { name: "Orders app" },
-  });
-  await prisma.app.updateMany({
-    where: { url: inventory.url },
-    data: { name: "Inventory app" },
-  });
+  const { appId: ordersId } = await routeTo(orders.url);
+  const { appId: inventoryId } = await routeTo(inventory.url);
+  await updateApp(prisma, accountId, inventoryId, { name: "Inventory app" });
   await runWorker(QUICK_STUCK);
   for (const body of ["good", "bad", "bad"]) await post(body);
   await finished();
@@ -378,11 +427,106 @@ test("a re-send of ticked events takes only what the filters show, and names eac
   expect(await counts(accountId, { senderId: randomUUID() })).toEqual([]);
   expect(await counts(accountId, {}, [])).toEqual([]);
 
+  // The app of the menu decides, not the one that the list is filtered by.
+  const { apps: other } = await countResendable(prisma, accountId, {
+    filters: { appId: ordersId },
+    toAppId: inventoryId,
+  });
+  expect(other).toMatchObject([{ app: { name: "Inventory app" }, count: 3 }]);
+  const { apps: chosen } = await countResendable(prisma, accountId, {
+    filters: {},
+    exceptIds: ticked,
+    toAppId: ordersId,
+  });
+  expect(chosen).toMatchObject([{ app: { name: "Orders app" }, count: 2 }]);
+
   const stuck: EventFilters = { state: "stuck" };
   expect(await askAndResend(accountId, stuck, ticked)).toBe(1);
   await until(() => orders.requests.length === 1 + 5 + 5 + 5);
   await finished();
   expect(inventory.requests).toHaveLength(3);
+});
+
+test("after Select all the button counts what will be sent to each app, without an unticked event that is gone", async () => {
+  const [orders, inventory] = [apps.add(), apps.add()];
+  const { accountId, post, finished, routeTo } = await sendTo([
+    orders.url,
+    inventory.url,
+  ]);
+  orders.answer = ({ body }) => ({
+    status: body.toString() === "bad" ? 500 : 200,
+  });
+  const toOrders = await routeTo(orders.url);
+  const { appId: inventoryId } = await routeTo(inventory.url);
+  const worker = await runWorker(QUICK_STUCK);
+  for (const body of ["good", "bad", "bad"]) await post(body);
+  await finished();
+  const one = { sender: "Stripe", isRouteOn: true };
+  const [atOrders, atInventory] = [toOrders.appId, inventoryId].map(
+    (appId) => ({ ...one, appId }),
+  );
+  const count = async (filters: EventFilters, exceptIds: string[] = []) => {
+    const answer = await countTicked(prisma, accountId, { filters, exceptIds });
+    const { deliveries } = answer;
+    return {
+      ...answer,
+      deliveries: deliveries.toSorted((one, other) => one.count - other.count),
+    };
+  };
+  const stuck = { ...atOrders, state: "stuck", count: 2 };
+  const all = {
+    ticked: 3,
+    toAnyApp: 3,
+    deliveries: [
+      { ...atOrders, state: "delivered", count: 1 },
+      stuck,
+      { ...atInventory, state: "delivered", count: 3 },
+    ],
+  };
+  expect(await count({})).toEqual(all);
+  // The menu offers Inventory app also when the list is filtered by Orders app.
+  expect(await count({ appId: toOrders.appId })).toEqual(all);
+  expect(await count({ state: "stuck" })).toEqual({
+    ticked: 2,
+    toAnyApp: 2,
+    deliveries: [stuck],
+  });
+
+  await worker.stop();
+  const { events } = await findEvents(prisma, accountId, { state: "stuck" }, 9);
+  const [unticked] = events;
+  // Ticked one by one, for the ones that are no longer on the screen.
+  expect(
+    await countTicked(prisma, accountId, {
+      filters: { state: "stuck" },
+      eventIds: [unticked?.id ?? ""],
+    }),
+  ).toMatchObject({ ticked: 1, deliveries: [{ ...stuck, count: 1 }] });
+  const id = unticked?.deliveries.find(({ state }) => state === "stuck")?.id;
+  await resend(accountId, [id ?? ""]);
+  // It is Waiting now, so it no longer matches. It must not be taken off a second time.
+  expect(await count({ state: "stuck" }, [unticked?.id ?? ""])).toEqual({
+    ticked: 1,
+    toAnyApp: 1,
+    deliveries: [{ ...stuck, count: 1 }],
+  });
+  expect(await count({}, [events[1]?.id ?? ""])).toMatchObject({
+    ticked: 2,
+    toAnyApp: 2,
+  });
+
+  await turnRouteOff(
+    prisma,
+    boss,
+    accountId,
+    toOrders.appId,
+    toOrders.senderId,
+  );
+  expect(await count({ state: "stuck" })).toEqual({
+    ticked: 1,
+    toAnyApp: 0,
+    deliveries: [{ ...stuck, isRouteOn: false, count: 1 }],
+  });
 });
 
 test("a re-send of everything that matches takes nothing that finished after the question", async () => {

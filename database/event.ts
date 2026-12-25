@@ -29,3 +29,34 @@ export function findEvent(
     },
   });
 }
+
+type Delivery = NonNullable<
+  Awaited<ReturnType<typeof findEvent>>
+>["deliveries"][number];
+
+/** Whether it was held, the pause of its route is over, and its app has not answered it since. */
+export function isSendingAgain({
+  number,
+  state,
+  app,
+  route,
+  resentAt,
+  tries,
+}: Pick<Delivery, "number" | "state" | "resentAt"> & {
+  app: Pick<Delivery["app"], "pausedByOwnerAt">;
+  route: Pick<
+    Delivery["route"],
+    "isOn" | "state" | "heldUpTo" | "pauseEndedAt"
+  >;
+  tries: Pick<Delivery["tries"][number], "finishedAt">[];
+}) {
+  const { heldUpTo, pauseEndedAt } = route;
+  if (state !== "waiting" || !heldUpTo || !pauseEndedAt) return false;
+  if (!route.isOn || route.state === "paused" || app.pausedByOwnerAt)
+    return false;
+  return (
+    number <= heldUpTo &&
+    !resentAt.some((at) => at > pauseEndedAt) &&
+    !tries.some(({ finishedAt }) => finishedAt && finishedAt > pauseEndedAt)
+  );
+}

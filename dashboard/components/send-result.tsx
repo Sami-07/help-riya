@@ -1,10 +1,9 @@
 import type { findTestBatch } from "database/test-batch";
 import { cn } from "cn";
-import Link from "next/link";
 import { count } from "@/lib/count";
 import { eventsHref } from "@/lib/events-address";
 import { when } from "@/lib/when";
-import { LinkSpinner } from "./link-spinner";
+import { WaitingLink } from "./waiting-link";
 
 export type Batch = NonNullable<Awaited<ReturnType<typeof findTestBatch>>>;
 
@@ -42,16 +41,14 @@ export function SendResult({
         <span className="font-mono text-xs">{when(sentAt, timeZone)}</span>
       </p>
       {saved > 0 && (
-        <Link
+        <WaitingLink
           href={eventsHref({ batch: id, show: 100 })}
-          prefetch={false}
           className="inline-flex items-center gap-1.5 underline underline-offset-4"
         >
           {saved === 1
             ? "See this event"
             : `See these ${count(saved, "event")}`}
-          <LinkSpinner />
-        </Link>
+        </WaitingLink>
       )}
     </div>
   );

@@ -1,6 +1,5 @@
-import Link from "next/link";
 import { z } from "zod";
-import { LinkSpinner } from "@/components/link-spinner";
+import { WaitingLink } from "@/components/waiting-link";
 import { buttonVariants } from "@/components/ui/button";
 import { count } from "@/lib/count";
 
@@ -41,16 +40,14 @@ export function ShowOlder({
       </p>
     );
   return (
-    <Link
+    <WaitingLink
       href={`${href}?show=${String(shown + next)}`}
-      prefetch={false}
       scroll={false}
       className={buttonVariants({ variant: "outline" })}
     >
       {left > next
         ? `Show ${String(next)} older of the ${left.toLocaleString("en-IN")} left`
         : `Show the ${String(left)} older`}
-      <LinkSpinner />
-    </Link>
+    </WaitingLink>
   );
 }

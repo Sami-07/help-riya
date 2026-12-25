@@ -14,9 +14,13 @@ import {
   findNewerAndOlder,
 } from "database/events";
 import { openQueue } from "database/open-queue";
-import { findBesideInOutage, findOutageTimes } from "database/outage";
+import {
+  findBesideInOutage,
+  findOutageApp,
+  findOutageTimes,
+} from "database/outage";
 import { findOutagePanel } from "database/outage-panel";
-import { countResendable, resendDeliveries } from "database/resend";
+import { countResendable, countTicked, resendCounted } from "database/resend";
 import { rules } from "database/rules";
 import { afterAll, expect, test } from "vitest";
 import {
@@ -51,15 +55,15 @@ const payment = (email?: string) =>
     },
   });
 
-/** An account in India with one app that fails, and the panel of its only outage. */
-async function openPanel() {
+/** An account in India with an app that fails, and the panel of its only outage. */
+async function openPanel(...others: string[]) {
   const app = apps.add();
   app.switch = "failing";
-  const account = await sendTo([app.url]);
+  const account = await sendTo([app.url, ...others]);
   const { accountId } = account;
   await saveTimeZone(prisma, accountId, "Asia/Kolkata");
   const { id: appId } = await prisma.app.findFirstOrThrow({
-    where: { accountId },
+    where: { accountId, url: app.url },
   });
   const press = [prisma, queue, accountId, appId] as const;
   const panel = async (eventsAtMost = 50) => {
@@ -287,15 +291,11 @@ test("the panel knows which of the stuck events can still be re-sent", async () 
   await turnRouteOn(prisma, queue, owner.accountId, owner.appId, senderId);
   owner.app.answer = undefined;
   owner.app.switch = "working";
-  const { deliveryIds, askedAt } = await countResendable(
-    prisma,
-    owner.accountId,
-    {
-      filters: { state: "stuck", appId: owner.appId },
-      eventIds: [bad?.id ?? ""],
-    },
-  );
-  await resendDeliveries(prisma, queue, owner.accountId, deliveryIds, askedAt);
+  const { id } = await countResendable(prisma, owner.accountId, {
+    filters: { state: "stuck", appId: owner.appId },
+    eventIds: [bad?.id ?? ""],
+  });
+  await resendCounted(prisma, queue, owner.accountId, id);
   await owner.finished();
   const panel = await owner.panel();
   // The numbers stay those of the outage, and each event says how it is now.
@@ -309,6 +309,46 @@ test("the panel knows which of the stuck events can still be re-sent", async () 
     state: "delivered",
     isSendingAgain: false,
   });
+}, 30_000);
+
+test("the events that waited in an outage can go to another app as well, and no others go with them", async () => {
+  const other = apps.add();
+  const owner = await openPanel(other.url);
+  owner.app.switch = "working";
+  await runWorker(QUICK);
+  await owner.post(payment("before@shop.in"));
+  await owner.finished();
+  owner.app.switch = "failing";
+  await owner.post(payment("first@shop.in"));
+  await owner.isFailing();
+  await owner.post(payment("second@shop.in"));
+  owner.app.switch = "working";
+  await owner.finished();
+  await owner.isOver();
+
+  const { id: outageId } = await owner.panel();
+  const { id: otherId } = await prisma.app.findFirstOrThrow({
+    where: { accountId: owner.accountId, url: other.url },
+  });
+  expect(await findOutageApp(prisma, owner.accountId, outageId)).toBe(
+    owner.appId,
+  );
+  const filters = { outageId, appId: owner.appId };
+  const { deliveries } = await countTicked(prisma, owner.accountId, {
+    filters,
+  });
+  const toOther = deliveries.filter(({ appId }) => appId === otherId);
+  expect(toOther.reduce((sum, { count }) => sum + count, 0)).toBe(2);
+  const question = await countResendable(prisma, owner.accountId, {
+    filters,
+    toAppId: otherId,
+  });
+  expect(question.apps).toMatchObject([{ app: { id: otherId }, count: 2 }]);
+  expect(await resendCounted(prisma, queue, owner.accountId, question.id)).toBe(
+    2,
+  );
+  await owner.finished();
+  expect(other.requests).toHaveLength(5);
 }, 30_000);
 
 test("the Events page of an outage lists the events that waited in it and no others", async () => {
@@ -354,20 +394,29 @@ test("the Events page of an outage lists the events that waited in it and no oth
 
   // A re-send does not take an event out of the outage it waited in.
   const [, , second] = await owner.events();
-  const { deliveryIds, askedAt } = await countResendable(
-    prisma,
-    owner.accountId,
-    { filters, eventIds: [second?.id ?? ""] },
-  );
-  expect(deliveryIds).toHaveLength(1);
-  await resendDeliveries(prisma, queue, owner.accountId, deliveryIds, askedAt);
+  const one = await countResendable(prisma, owner.accountId, {
+    filters,
+    eventIds: [second?.id ?? ""],
+  });
+  expect(one.apps).toMatchObject([{ count: 1 }]);
+  await resendCounted(prisma, queue, owner.accountId, one.id);
   await owner.finished();
   expect(await list()).toEqual({ count: 3, customers: waited });
   expect(await list(2)).toEqual({ count: 3, customers: waited.slice(0, 2) });
   // "Select all" takes the one that was re-sent since as well, and each of them once.
   const all = await countResendable(prisma, owner.accountId, { filters });
+  // The button counts the same, without the one that she unticked again.
+  expect(
+    await countTicked(prisma, owner.accountId, {
+      filters,
+      exceptIds: [second?.id ?? ""],
+    }),
+  ).toMatchObject({ ticked: 2, toAnyApp: 2 });
   const listed = await findEvents(prisma, owner.accountId, filters, 10);
-  expect(all.deliveryIds).toEqual(
+  const { deliveryIds } = await prisma.resendQuestion.findUniqueOrThrow({
+    where: { id: all.id },
+  });
+  expect(deliveryIds).toEqual(
     listed.events
       .flatMap(({ deliveries }) => deliveries.map(({ id }) => id))
       .toReversed(),

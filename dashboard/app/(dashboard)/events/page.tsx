@@ -8,21 +8,21 @@ import {
   prepareSearch,
   SlowSearch,
 } from "database/events";
-import { findOutageTimes } from "database/outage";
+import { findOutageApp, findOutageTimes } from "database/outage";
 import { findSearchProblem, readSearch } from "database/event-text";
 import { rules } from "database/rules";
 import { findTestBatch } from "database/test-batch";
 import { cn } from "cn";
-import Link from "next/link";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Suspense, type ReactNode } from "react";
 import { EventList } from "@/components/event-list";
 import { EventPanel, NewerOlder } from "@/components/event-panel";
-import { LinkSpinner } from "@/components/link-spinner";
+import { WaitingLink } from "@/components/waiting-link";
 import { Message } from "@/components/message";
 import { PageLoading } from "@/components/page-loading";
 import { Settled } from "@/components/settled";
 import { stateWords } from "@/components/state-word";
+import { TimesInMono } from "@/components/times-in-mono";
 import { buttonVariants } from "@/components/ui/button";
 import {
   getAccount,
@@ -33,8 +33,8 @@ import {
 import {
   eventsHref,
   filtersOf,
+  MORE_AT_A_TIME,
   readEventsAddress,
-  SHOWN_AT_A_TIME,
   type EventsAddress,
 } from "@/lib/events-address";
 import { keepLastGood } from "@/lib/keep-last-good";
@@ -124,17 +124,24 @@ async function EventsListed({
   const { olderThan, filters, reader, prepared, list } = await reading;
   const hasOtherFilters =
     state || app || sender || outage || batch || olderThan;
-  const [{ senders, apps }, { count, events }, perState, sent, times] =
-    await Promise.all([
-      getSendersAndApps(),
-      list,
-      countEventsByState(reader, accountId, prepared),
-      batch ? findTestBatch(prisma, accountId, batch) : null,
-      outage ? findOutageTimes(prisma, accountId, outage, timeZone) : null,
-    ]);
+  const [
+    { senders, apps },
+    { count, events },
+    perState,
+    sent,
+    times,
+    outageAppId,
+  ] = await Promise.all([
+    getSendersAndApps(),
+    list,
+    countEventsByState(reader, accountId, prepared),
+    batch ? findTestBatch(prisma, accountId, batch) : null,
+    outage ? findOutageTimes(prisma, accountId, outage, timeZone) : null,
+    outage ? findOutageApp(prisma, accountId, outage) : undefined,
+  ]);
   const left = count - events.length;
   const next = Math.min(
-    SHOWN_AT_A_TIME,
+    MORE_AT_A_TIME,
     left,
     rules.eventsListedAtMost - events.length,
   );
@@ -185,17 +192,23 @@ async function EventsListed({
         ))}
         {batch && (
           <Chip href={eventsHref({ ...filtered, batch: undefined })} isOn>
-            Sent from Test{sent && `, ${when(sent.sentAt, timeZone)}`} ×
+            Sent from Test
+            {sent && (
+              <TimesInMono>{`, ${when(sent.sentAt, timeZone)}`}</TimesInMono>
+            )}{" "}
+            ×
           </Chip>
         )}
         {olderThan && (
           <Chip href={eventsHref({ ...filtered, olderThan: undefined })} isOn>
-            Older than {when(olderThan.receivedAt, timeZone)} ×
+            Older than{" "}
+            <TimesInMono>{when(olderThan.receivedAt, timeZone)}</TimesInMono> ×
           </Chip>
         )}
         {outage && (
           <Chip href={eventsHref({ ...filtered, outage: undefined })} isOn>
-            Waited {times ?? "in an outage"} ×
+            Waited {times ? <TimesInMono>{times}</TimesInMono> : "in an outage"}{" "}
+            ×
           </Chip>
         )}
         {search && (
@@ -216,44 +229,43 @@ async function EventsListed({
           sender: event.sender.name,
           title: event.title ?? "Event",
           customer: event.customer,
-          states: Object.fromEntries(
-            event.deliveries.map((one) => [one.appId, one.state]),
+          // Without a plain name the title is the type already.
+          type: event.title === event.type ? null : event.type,
+          deliveries: Object.fromEntries(
+            event.deliveries.map((one) => [one.appId, one]),
           ),
         }))}
         total={count}
         apps={apps.map(({ id, name }) => ({ id, name }))}
         filters={filters}
+        outageAppId={outageAppId}
         openId={openId}
         emptyText={
           search
             ? `Nothing found for “${search}”${hasOtherFilters ? " with the other filters on" : ""}. Search looks through all of each event, and finds an event by its full ID. Try a shorter part of the text.`
             : hasOtherFilters
-              ? "No event matches these filters."
+              ? "No event matches. Search looks through all of each event, and finds an event by its full ID."
               : "No events yet. Each one shows here as soon as a sender sends it."
         }
       />
       {next > 0 && (
-        <Link
+        <WaitingLink
           href={eventsHref({ ...address, show: events.length + next })}
-          prefetch={false}
           scroll={false}
           className={buttonVariants({ variant: "outline" })}
         >
           {left > next
             ? `Show ${String(next)} more of the ${left.toLocaleString("en-IN")} left`
             : `Show the ${String(left)} left`}
-          <LinkSpinner />
-        </Link>
+        </WaitingLink>
       )}
       {left > 0 && next <= 0 && (
-        <Link
+        <WaitingLink
           href={eventsHref({ ...filtered, olderThan: events.at(-1)?.id })}
-          prefetch={false}
           className={buttonVariants({ variant: "outline" })}
         >
           Go on with the {left.toLocaleString("en-IN")} older
-          <LinkSpinner />
-        </Link>
+        </WaitingLink>
       )}
     </div>
   );
@@ -355,20 +367,16 @@ function Chip({
   children: ReactNode;
 }) {
   return (
-    <Link
+    <WaitingLink
       href={href}
-      prefetch={false}
       aria-current={isOn ? "true" : undefined}
       className={cn(
-        "flex max-w-full items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs whitespace-nowrap",
-        isOn
-          ? "border-foreground bg-foreground text-background"
-          : "hover:bg-muted",
+        buttonVariants({ size: "xs", variant: isOn ? "default" : "outline" }),
+        "max-w-full rounded-full px-2.5 font-normal",
       )}
     >
       <span className="truncate">{children}</span>
-      <LinkSpinner />
-    </Link>
+    </WaitingLink>
   );
 }
 

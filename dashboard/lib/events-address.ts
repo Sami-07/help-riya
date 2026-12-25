@@ -2,6 +2,8 @@ import type { EventFilters } from "database/events";
 import { z } from "zod";
 
 export const SHOWN_AT_A_TIME = 50;
+const SHOWN_AT_FIRST = 100;
+export const MORE_AT_A_TIME = 200;
 
 // Whatever in the address cannot be read is left out.
 const address = z.object({
@@ -16,7 +18,7 @@ const address = z.object({
   outage: z.uuid().optional().catch(undefined),
   search: z.string().min(1).optional().catch(undefined),
   event: z.uuid().optional().catch(undefined),
-  show: z.coerce.number().int().positive().catch(SHOWN_AT_A_TIME),
+  show: z.coerce.number().int().positive().catch(SHOWN_AT_FIRST),
 });
 
 export type EventsAddress = z.infer<typeof address>;
@@ -47,7 +49,7 @@ export function eventsHref({
   const params = new URLSearchParams();
   for (const [name, value] of Object.entries(filters))
     if (value) params.set(name, value);
-  if (show && show !== SHOWN_AT_A_TIME) params.set("show", String(show));
+  if (show && show !== SHOWN_AT_FIRST) params.set("show", String(show));
   const query = params.toString();
   return query ? `/events?${query}` : "/events";
 }

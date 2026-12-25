@@ -104,6 +104,19 @@ export async function findOutageTimes(
   );
 }
 
+/** The ID of the app that failed in it. */
+export async function findOutageApp(
+  prisma: PrismaClient,
+  accountId: string,
+  id: string,
+) {
+  const outage = await prisma.outage.findUnique({
+    where: { id, app: { accountId } },
+    select: { appId: true },
+  });
+  return outage?.appId;
+}
+
 /** "02:14 to 02:34" or "08:41 to now" */
 export const tellTimes = (
   { startedAt, overAt }: { startedAt: Date; overAt: Date | null },
