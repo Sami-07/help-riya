@@ -64,10 +64,9 @@ export function ResendSelected({
       try {
         const { deliveryIds, askedAt } = question;
         const resent = await resendDeliveries(deliveryIds, askedAt);
-        if (resent === asked) {
-          setIsOpen(false);
-          onSent();
-        } else {
+        onSent();
+        if (resent === asked) setIsOpen(false);
+        else {
           setQuestion(undefined);
           setProblem(
             `${inIndia(resent)} of ${inIndia(asked)} re-sent. The other ${inIndia(asked - resent)} had changed in the meantime.${aboutPaused}`,
