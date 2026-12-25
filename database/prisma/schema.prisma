@@ -70,9 +70,20 @@ enum MessageOutcome {
   refused
 }
 
+enum SampleEvent {
+  payment_succeeded
+  checkout_completed
+  refund_created
+  order_created
+  order_updated
+  order_cancelled
+  code_merged
+  code_pushed
+}
+
 model Account {
-  id           String    @id @default(uuid(7)) @db.Uuid
-  clerkUserId  String    @unique
+  id           String      @id @default(uuid(7)) @db.Uuid
+  clerkUserId  String      @unique
   email        String
   timeZone     String?
   hasRealInbox Boolean
@@ -80,17 +91,19 @@ model Account {
   apps         App[]
   events       Event[]
   messages     Message[]
+  testBatches  TestBatch[]
 }
 
 model Sender {
-  id        String     @id @default(uuid(7)) @db.Uuid
-  accountId String     @db.Uuid
-  account   Account    @relation(fields: [accountId], references: [id])
-  kind      SenderKind
-  name      String
-  token     String     @unique
-  routes    Route[]
-  events    Event[]
+  id          String      @id @default(uuid(7)) @db.Uuid
+  accountId   String      @db.Uuid
+  account     Account     @relation(fields: [accountId], references: [id])
+  kind        SenderKind
+  name        String
+  token       String      @unique
+  routes      Route[]
+  events      Event[]
+  testBatches TestBatch[]
 }
 
 model App {
@@ -233,10 +246,33 @@ model Event {
   type          String?
   senderEventId String?
   customerEmail String?
+  /// Only a sample event has one.
+  testBatchId   String?    @db.Uuid
+  testBatch     TestBatch? @relation(fields: [testBatchId], references: [id])
   deliveries    Delivery[]
 
   @@index([senderId, receivedAt(sort: Desc)])
   @@index([accountId, receivedAt, id, senderId])
+  @@index([testBatchId])
+}
+
+/// One press of Send on the "Test" page.
+model TestBatch {
+  id        String      @id @default(uuid(7)) @db.Uuid
+  accountId String      @db.Uuid
+  account   Account     @relation(fields: [accountId], references: [id])
+  senderId  String      @db.Uuid
+  sender    Sender      @relation(fields: [senderId], references: [id])
+  sample    SampleEvent
+  askedFor  Int
+  /// Empty until the last answer is in, as are the two below.
+  accepted  Int?
+  refused   Int?
+  tookMs    Int?
+  sentAt    DateTime    @db.Timestamptz(3)
+  events    Event[]
+
+  @@index([accountId, sentAt])
 }
 
 /// The index of the ones that have a time to go out is only in the migration, written by hand.

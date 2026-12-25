@@ -98,6 +98,17 @@ export async function playApps() {
   if (address === null || typeof address === "string")
     throw new Error("The server has no port");
   const { port } = address;
+  const addAt = (path: string, url: string) => {
+    const app: PlayedApp = {
+      url,
+      switch: "working",
+      requests: [],
+      open: 0,
+      mostOpen: 0,
+    };
+    apps.set(path, app);
+    return app;
+  };
 
   return {
     total,
@@ -105,16 +116,10 @@ export async function playApps() {
     all: () => [...apps.values()],
     add: () => {
       const path = `/app-${String(apps.size + 1)}`;
-      const app: PlayedApp = {
-        url: `http://127.0.0.1:${String(port)}${path}`,
-        switch: "working",
-        requests: [],
-        open: 0,
-        mostOpen: 0,
-      };
-      apps.set(path, app);
-      return app;
+      return addAt(path, `http://127.0.0.1:${String(port)}${path}`);
     },
+    /** An app that another server answers for, so that what it gets can be written down here. */
+    addHosted: (url: string) => addAt(url, url),
     close: async () => {
       server.closeAllConnections();
       server.close();

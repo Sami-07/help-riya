@@ -420,6 +420,18 @@ test("what came in is listed newest first up to the limit, with the number of al
   });
 });
 
+test("however many lines are asked for, no more than the most that a page shows are read", async () => {
+  rules.testAppLinesAtMost = 2;
+  const { app, post, receipts } = await setUp();
+  await runWorker();
+  for (const id of ["evt_1", "evt_2", "evt_3"]) await post(`{"id":"${id}"}`);
+  await until(async () => (await receipts()).total === 3);
+
+  const { total, newest } = await receipts(app.id, 1_000_000);
+  expect(total).toBe(3);
+  expect(newest).toHaveLength(2);
+});
+
 test("an unknown token gets a 404 and nothing is written down", async () => {
   const { account, app, post, deliveries } = await setUp();
   const wrong = await Promise.all(
