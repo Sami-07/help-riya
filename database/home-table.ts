@@ -108,7 +108,7 @@ function partsOf(pauses: Stretch[], ownerPauses: Stretch[], from: Date) {
 }
 
 function countDeliveries(prisma: PrismaClient, accountId: string, from: Date) {
-  // With "offset 0" Postgres looks up each event's deliveries in their index. It would read all deliveries ever made.
+  // Without "offset 0" Postgres may read every delivery there is, instead of looking up those of each event in the index.
   return prisma.$queryRaw<
     {
       routeId: string;
