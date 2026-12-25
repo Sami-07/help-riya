@@ -1,0 +1,508 @@
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { addApp } from "database/account";
+import { findApp } from "database/app";
+import {
+  findCodeLine,
+  findRepositories,
+  linkRepository,
+  tellCode,
+  unlinkRepository,
+} from "database/merge";
+import { afterEach, expect, test, vi } from "vitest";
+import { apps, pool, prisma, runWorker, sendTo, until } from "./event-path.ts";
+
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+const newHash = () => randomBytes(20).toString("hex");
+
+/** The body of GitHub's `push` event, with the fields its schema `webhook-push` requires. */
+function pushBody({
+  repository = "riya-shop/orders",
+  mainBranch = "main",
+  author = "arjun-dev",
+  message = "fix refund rounding",
+} = {}) {
+  const person = { name: author, email: `${author}@example.com` };
+  const commit = {
+    id: newHash(),
+    tree_id: newHash(),
+    distinct: true,
+    message,
+    timestamp: "2026-12-24T01:58:00+05:30",
+    url: `https://github.com/${repository}/commit/1`,
+    author: person,
+    committer: person,
+  };
+  return {
+    ref: `refs/heads/${mainBranch}`,
+    before: newHash(),
+    after: commit.id,
+    created: false,
+    deleted: false,
+    forced: false,
+    base_ref: null,
+    compare: `https://github.com/${repository}/compare/1...2`,
+    commits: [commit],
+    head_commit: commit,
+    repository: {
+      id: 900_000_001,
+      name: repository.split("/")[1],
+      full_name: repository,
+      private: true,
+      default_branch: mainBranch,
+    },
+    pusher: person,
+  };
+}
+
+/** The headers GitHub sends with an event. */
+const headersOf = (type: string, body: string, id: string = randomUUID()) => ({
+  "Content-Type": "application/json",
+  "X-GitHub-Event": type,
+  "X-GitHub-Delivery": id,
+  "X-Hub-Signature-256": `sha256=${createHmac("sha256", "It's a Secret to Everybody").update(body).digest("hex")}`,
+});
+
+type Post = Awaited<ReturnType<typeof sendTo>>["post"];
+
+function postEvent(post: Post, body: unknown, type = "push", id?: string) {
+  const text = JSON.stringify(body);
+  return post(text, headersOf(type, text, id));
+}
+
+const repositoriesOf = async (accountId: string) =>
+  (await findRepositories(prisma, accountId)).map(({ fullName }) => fullName);
+
+/** An app that gets the events of GitHub and has started failing. */
+async function failingApp() {
+  const app = apps.add();
+  app.switch = "failing";
+  const { accountId, post, events, outagesOf } = await sendTo(
+    [app.url],
+    "github",
+  );
+  const worker = await runWorker();
+  for (let sent = 0; sent < 3; sent += 1) await post();
+  await until(async () => (await outagesOf(app.url)).open !== null);
+  await worker.stop();
+  const { open: outage } = await outagesOf(app.url);
+  if (!outage) throw new Error("There is no outage");
+  return {
+    accountId,
+    appId: outage.appId,
+    outage,
+    events,
+    post,
+    codeLine: () => findCodeLine(prisma, accountId, outage.id),
+    link: async (fullName = "riya-shop/orders") => {
+      const repository = (await findRepositories(prisma, accountId)).find(
+        (one) => one.fullName === fullName,
+      );
+      if (!repository) throw new Error(`${fullName} cannot be picked`);
+      await linkRepository(prisma, accountId, outage.appId, repository.id);
+    },
+    /** Moves the clock of the receiver, which runs in this process, to so long before the outage started. */
+    moveClockTo: (msBefore: number) => {
+      vi.useFakeTimers({
+        toFake: ["Date"],
+        now: outage.startedAt.getTime() - msBefore,
+      });
+    },
+  };
+}
+
+test("a merge 2 minutes before the outage is shown with its message and author as soon as the app is linked", async () => {
+  const { post, codeLine, link, moveClockTo } = await failingApp();
+  moveClockTo(2 * MINUTE_MS);
+  await postEvent(post, pushBody());
+
+  expect(await codeLine()).toEqual(FORMS.not_linked);
+  await link();
+  expect(await codeLine()).toEqual({
+    form: "may_be_related",
+    line: "Code merged 2 minutes before this started: 'fix refund rounding' by arjun-dev. It may be related.",
+    earlier: [],
+  });
+});
+
+const FORMS = {
+  none: {
+    form: "none",
+    line: "No code merged in the 24 hours before this.",
+    earlier: [],
+  },
+  not_linked: {
+    form: "not_linked",
+    line: "Link this app to its code to see what shipped before this",
+    earlier: [],
+  },
+};
+
+test("only a push to the main branch is a merge", async () => {
+  const { post, codeLine, link, moveClockTo } = await failingApp();
+  moveClockTo(5 * MINUTE_MS);
+  const push = pushBody({ mainBranch: "trunk" });
+  await postEvent(post, { ...push, ref: "refs/heads/main" });
+  await postEvent(post, { ...push, ref: "refs/heads/fix/trunk" });
+  await postEvent(post, { ...push, ref: "refs/tags/trunk" });
+  await postEvent(post, { ...push, ref: "trunk" });
+  await postEvent(post, { ...push, deleted: true, head_commit: null });
+  await postEvent(post, push, "workflow_run");
+  await link();
+  expect(await codeLine()).toEqual(FORMS.none);
+
+  await postEvent(post, push);
+  expect(await codeLine()).toMatchObject({ form: "may_be_related" });
+
+  // The owner has changed the main branch on GitHub since the repository was saved.
+  moveClockTo(MINUTE_MS);
+  await postEvent(post, pushBody({ mainBranch: "main", message: "renamed" }));
+  expect((await codeLine())?.line).toContain(
+    "1 minute before this started: 'renamed'",
+  );
+});
+
+test("a push with no commit, or with an empty message, is a merge that names only its author", async () => {
+  const { post, codeLine, link, moveClockTo } = await failingApp();
+  moveClockTo(3 * MINUTE_MS);
+  await postEvent(post, { ...pushBody(), head_commit: null });
+  moveClockTo(2 * MINUTE_MS);
+  await postEvent(post, pushBody({ author: "meera", message: "" }));
+  await link();
+  expect(await codeLine()).toEqual({
+    form: "may_be_related",
+    line: "Code merged 2 minutes before this started by meera. It may be related.",
+    earlier: ["Earlier: by arjun-dev, 3 minutes before."],
+  });
+});
+
+test("a GitHub event of an unexpected shape is saved and passed on like any other, with no repository", async () => {
+  const { accountId, post, events } = await sendTo([apps.add().url], "github");
+  const push = pushBody();
+  const bodies = [
+    "not JSON",
+    "null",
+    "[]",
+    '"riya-shop/orders"',
+    ...[
+      { ...push, repository: undefined },
+      { ...push, repository: null },
+      { ...push, repository: "riya-shop/orders" },
+      { ...push, repository: { full_name: 7, default_branch: "main" } },
+      { ...push, repository: { full_name: "riya-shop/orders" } },
+      { ...push, repository: { full_name: "", default_branch: "main" } },
+      { ...push, repository: { full_name: "a\0b", default_branch: "main" } },
+      {
+        ...push,
+        repository: {
+          full_name: randomBytes(5_000).toString("hex"),
+          default_branch: "main",
+        },
+      },
+      {
+        ...push,
+        repository: {
+          full_name: "riya-shop/orders",
+          default_branch: "m".repeat(5_000),
+        },
+      },
+    ].map((body) => JSON.stringify(body)),
+  ];
+  for (const body of bodies) await post(body, headersOf("push", body));
+
+  const saved = await events();
+  expect(saved).toHaveLength(bodies.length);
+  for (const event of saved) expect(event.deliveries).toHaveLength(1);
+  expect(await repositoriesOf(accountId)).toEqual([]);
+});
+
+test("a push whose other fields have an unexpected shape is saved, and what can be read of it is shown", async () => {
+  const { post, codeLine, link, moveClockTo, events } = await failingApp();
+  const before = (await events()).length;
+  moveClockTo(9 * MINUTE_MS);
+  const push = pushBody();
+  await postEvent(post, { ...push, pusher: undefined });
+  await postEvent(post, { ...push, pusher: { name: ["arjun-dev"] } });
+  await postEvent(post, { ...push, pusher: { name: "a".repeat(100_000) } });
+  await postEvent(post, { ...push, ref: 7 });
+  await link();
+  expect(await codeLine()).toEqual(FORMS.none);
+
+  await postEvent(post, { ...push, head_commit: { message: 7 } });
+  await postEvent(post, { ...push, head_commit: "fix" });
+  await postEvent(post, pushBody({ message: "half \ud83d" }));
+  await postEvent(post, pushBody(), "push", "1".repeat(6_000));
+  expect(await codeLine()).toMatchObject({ form: "may_be_related" });
+  moveClockTo(MINUTE_MS);
+  await postEvent(post, pushBody({ message: "x".repeat(1_000_000) }));
+  const line = (await codeLine())?.line ?? "";
+  expect(line).toBe(
+    `Code merged 1 minute before this started: '${"x".repeat(100)}…' by arjun-dev. It may be related.`,
+  );
+  expect(await events()).toHaveLength(before + 9);
+});
+
+test("the event, its deliveries, the repository and the merge are saved together or not at all", async () => {
+  const { accountId, post, events } = await sendTo([apps.add().url], "github");
+  await pool.query(
+    "create function refuse() returns trigger language plpgsql as $$ begin raise 'refused'; end $$",
+  );
+  try {
+    for (const table of ['"Merge"', '"Delivery"', "pgboss.job"]) {
+      await pool.query(
+        `create trigger refuse before insert on ${table} for each row execute function refuse()`,
+      );
+      await expect(postEvent(post, pushBody())).rejects.toThrow("503");
+      expect(await events()).toEqual([]);
+      expect(await repositoriesOf(accountId)).toEqual([]);
+      await pool.query(`drop trigger refuse on ${table}`);
+    }
+  } finally {
+    await pool.query("drop function refuse cascade");
+  }
+  await postEvent(post, pushBody());
+  expect(await events()).toHaveLength(1);
+  expect(await repositoriesOf(accountId)).toEqual(["riya-shop/orders"]);
+});
+
+test("the same GitHub event sent again is one merge, at the time it first came", async () => {
+  const { post, codeLine, link, moveClockTo, events } = await failingApp();
+  const before = (await events()).length;
+  const push = pushBody();
+  const id = randomUUID();
+  moveClockTo(20 * MINUTE_MS);
+  await Promise.all(
+    Array.from({ length: 5 }, () => postEvent(post, push, "push", id)),
+  );
+  moveClockTo(MINUTE_MS);
+  await postEvent(post, push, "push", id);
+  await link();
+  expect(await codeLine()).toMatchObject({
+    line: "Code merged 20 minutes before this started: 'fix refund rounding' by arjun-dev. It may be related.",
+    earlier: [],
+  });
+  expect(await events()).toHaveLength(before + 6);
+});
+
+test("accounts do not share a repository of the same name, and cannot link or read each other's", async () => {
+  const riya = await failingApp();
+  const other = await sendTo([apps.add().url], "github");
+  riya.moveClockTo(2 * MINUTE_MS);
+  await postEvent(other.post, pushBody({ author: "someone-else" }));
+  expect(await repositoriesOf(riya.accountId)).toEqual([]);
+  const [theirs] = await findRepositories(prisma, other.accountId);
+  if (!theirs) throw new Error("There is no repository");
+
+  await expect(
+    linkRepository(prisma, riya.accountId, riya.appId, theirs.id),
+  ).rejects.toThrow();
+  expect(await riya.codeLine()).toEqual(FORMS.not_linked);
+
+  await postEvent(riya.post, { ...pushBody(), ref: "refs/heads/fix" });
+  await riya.link();
+  expect(await riya.codeLine()).toEqual(FORMS.none);
+  const [hers] = await findRepositories(prisma, riya.accountId);
+  expect(hers?.id).not.toBe(theirs.id);
+
+  await expect(
+    linkRepository(prisma, other.accountId, riya.appId, theirs.id),
+  ).rejects.toThrow();
+  await expect(
+    unlinkRepository(prisma, other.accountId, riya.appId),
+  ).rejects.toThrow();
+  expect(await riya.codeLine()).toEqual(FORMS.none);
+  expect(
+    await findCodeLine(prisma, other.accountId, riya.outage.id),
+  ).toBeNull();
+});
+
+test("an app has one repository, which can be changed and removed, and several apps can share one", async () => {
+  const { accountId, appId, post, codeLine, link, moveClockTo } =
+    await failingApp();
+  const analytics = await addApp(prisma, {
+    accountId,
+    name: "Analytics",
+    url: apps.add().url,
+  });
+  moveClockTo(2 * MINUTE_MS);
+  await postEvent(post, pushBody());
+  await postEvent(
+    post,
+    pushBody({ repository: "riya-shop/analytics", message: "add a chart" }),
+  );
+  const linked = async (id: string) =>
+    (await findApp(prisma, accountId, id))?.repositoryId;
+  const [charts, orders] = await findRepositories(prisma, accountId);
+
+  await link("riya-shop/orders");
+  await linkRepository(prisma, accountId, analytics.id, orders?.id ?? "");
+  expect([await linked(appId), await linked(analytics.id)]).toEqual([
+    orders?.id,
+    orders?.id,
+  ]);
+
+  await link("riya-shop/analytics");
+  expect((await codeLine())?.line).toContain("'add a chart'");
+  expect([await linked(appId), await linked(analytics.id)]).toEqual([
+    charts?.id,
+    orders?.id,
+  ]);
+
+  await unlinkRepository(prisma, accountId, appId);
+  expect(await codeLine()).toEqual(FORMS.not_linked);
+  expect(await linked(analytics.id)).toBe(orders?.id);
+});
+
+test("the time rule holds to the millisecond, counted back from the first failed try of the outage", async () => {
+  const { post, codeLine, link, moveClockTo, outage, events } =
+    await failingApp();
+  const [first] = await events();
+  expect(outage.startedAt).toEqual(first?.deliveries[0]?.tries[0]?.startedAt);
+
+  await postEvent(post, { ...pushBody(), ref: "refs/heads/fix" });
+  await link();
+  const mergedAt = async (msBefore: number) => {
+    moveClockTo(msBefore);
+    await postEvent(post, pushBody());
+    return codeLine();
+  };
+  expect(await mergedAt(-1)).toEqual(FORMS.none);
+  expect(await mergedAt(24 * HOUR_MS + 1)).toEqual(FORMS.none);
+  expect(await mergedAt(24 * HOUR_MS)).toEqual({
+    form: "last",
+    line: "Last code merged: 24 hours before this started.",
+    earlier: [],
+  });
+  expect(await mergedAt(6 * HOUR_MS)).toEqual({
+    form: "last",
+    line: "Last code merged: 6 hours before this started.",
+    earlier: [],
+  });
+  expect(await mergedAt(30 * MINUTE_MS + 1)).toEqual({
+    form: "last",
+    line: "Last code merged: 30 minutes before this started.",
+    earlier: [],
+  });
+  expect(await mergedAt(30 * MINUTE_MS)).toEqual({
+    form: "may_be_related",
+    line: "Code merged 30 minutes before this started: 'fix refund rounding' by arjun-dev. It may be related.",
+    earlier: [],
+  });
+  expect(await mergedAt(0)).toMatchObject({
+    line: "Code merged less than a minute before this started: 'fix refund rounding' by arjun-dev. It may be related.",
+  });
+});
+
+test("of 4 merges in the 30 minutes before, the newest 3 are shown", async () => {
+  const { post, codeLine, link, moveClockTo } = await failingApp();
+  for (const minutes of [2, 25, 9, 14]) {
+    moveClockTo(minutes * MINUTE_MS);
+    await postEvent(post, pushBody({ message: `change ${String(minutes)}` }));
+  }
+  await link();
+  expect(await codeLine()).toEqual({
+    form: "may_be_related",
+    line: "Code merged 2 minutes before this started: 'change 2' by arjun-dev. It may be related.",
+    earlier: [
+      "Earlier: 'change 9' by arjun-dev, 9 minutes before.",
+      "Earlier: 'change 14' by arjun-dev, 14 minutes before.",
+    ],
+  });
+});
+
+const START = new Date("2026-12-24T02:00:00Z");
+const merged = (msBefore: number, message = "fix", author = "arjun-dev") => ({
+  receivedAt: new Date(START.getTime() - msBefore),
+  message,
+  author,
+});
+
+test.each([
+  [
+    0,
+    "Code merged less than a minute before this started: 'fix' by arjun-dev. It may be related.",
+  ],
+  [
+    MINUTE_MS - 1,
+    "Code merged less than a minute before this started: 'fix' by arjun-dev. It may be related.",
+  ],
+  [
+    MINUTE_MS,
+    "Code merged 1 minute before this started: 'fix' by arjun-dev. It may be related.",
+  ],
+  [
+    2 * MINUTE_MS - 1,
+    "Code merged 1 minute before this started: 'fix' by arjun-dev. It may be related.",
+  ],
+  [
+    2 * MINUTE_MS,
+    "Code merged 2 minutes before this started: 'fix' by arjun-dev. It may be related.",
+  ],
+  [
+    30 * MINUTE_MS,
+    "Code merged 30 minutes before this started: 'fix' by arjun-dev. It may be related.",
+  ],
+  [30 * MINUTE_MS + 1, "Last code merged: 30 minutes before this started."],
+  [HOUR_MS - 1, "Last code merged: 59 minutes before this started."],
+  [HOUR_MS, "Last code merged: 1 hour before this started."],
+  [2 * HOUR_MS - 1, "Last code merged: 1 hour before this started."],
+  [6 * HOUR_MS, "Last code merged: 6 hours before this started."],
+  [24 * HOUR_MS, "Last code merged: 24 hours before this started."],
+])("a merge %i ms before reads: %s", (msBefore, line) => {
+  expect(tellCode(START, [merged(msBefore)])).toMatchObject({
+    line,
+    earlier: [],
+  });
+});
+
+test.each([
+  ["fix refund rounding", "started: 'fix refund rounding' by"],
+  [
+    "\n  fix refund rounding (#12)\r\n\r\nThe cents were lost.",
+    "started: 'fix refund rounding (#12)' by",
+  ],
+  ["", "started by"],
+  [" \n ", "started by"],
+  ["x".repeat(100), `started: '${"x".repeat(100)}' by`],
+  ["😀".repeat(101), `started: '${"😀".repeat(100)}…' by`],
+  ["<b>it's</b>", "started: '<b>it's</b>' by"],
+])("a merge with the message %j reads: %s", (message, words) => {
+  expect(tellCode(START, [merged(2 * MINUTE_MS, message)]).line).toBe(
+    `Code merged 2 minutes before this ${words} arjun-dev. It may be related.`,
+  );
+});
+
+test("only the merges of the 30 minutes before are told after the newest one", () => {
+  const half = 30 * MINUTE_MS;
+  expect(
+    tellCode(START, [
+      merged(MINUTE_MS, "third"),
+      merged(half, "", "meera"),
+      merged(half + 1, "first"),
+    ]).earlier,
+  ).toEqual(["Earlier: by meera, 30 minutes before."]);
+  expect(
+    tellCode(START, [merged(half + 1), merged(2 * HOUR_MS)]).earlier,
+  ).toEqual([]);
+});
+
+test("a repository can be picked from its first GitHub event of any type, once", async () => {
+  const { accountId, post } = await sendTo([apps.add().url], "github");
+  expect(await repositoriesOf(accountId)).toEqual([]);
+
+  const { repository } = pushBody();
+  await postEvent(post, { zen: "Design for failure.", repository }, "ping");
+  expect(await repositoriesOf(accountId)).toEqual(["riya-shop/orders"]);
+
+  await postEvent(post, pushBody());
+  await postEvent(post, pushBody({ repository: "riya-shop/analytics" }));
+  expect(await repositoriesOf(accountId)).toEqual([
+    "riya-shop/analytics",
+    "riya-shop/orders",
+  ]);
+});
