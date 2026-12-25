@@ -255,7 +255,7 @@ async function onApp(
  * The receiver and the worker wait for the locks taken here. When this program stops or hangs in the middle, Postgres
  * lets go of them soon enough for the receiver to still save its event.
  */
-function inShortSave<Result>(
+export function inShortSave<Result>(
   prisma: PrismaClient,
   change: (tx: Transaction) => Promise<Result>,
 ) {
