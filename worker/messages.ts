@@ -1,0 +1,390 @@
+import { lockAccount } from "database/account";
+import type { createPrisma, MessageKind, Prisma } from "database/client";
+import {
+  countEmails,
+  failingMessageDueAt,
+  outageMessageId,
+} from "database/message";
+import { findOutage } from "database/outage";
+import { secondsBetweenChecks } from "database/route";
+import { rules } from "database/rules";
+import { askResend } from "./resend.ts";
+import {
+  failingWords,
+  pausedByOwnerWords,
+  stillFailingWords,
+  stoppedTryingWords,
+  stuckEventsWords,
+  workingAgainWords,
+  type Facts,
+} from "./words.ts";
+
+type Database = ReturnType<typeof createPrisma>;
+type App = NonNullable<Awaited<ReturnType<typeof findApp>>>;
+type Due = {
+  id: string;
+  kind: MessageKind;
+  outageId?: string;
+  /** The stuck deliveries that it tells about. */
+  stuckDeliveryIds?: string[];
+  words: { subject: string; paragraphs: string[] };
+};
+
+const TRANSACTION = { maxWait: 5_000, timeout: 5_000 };
+const LAST_EMAIL_TODAY =
+  "This is the last email today. Further messages are in the product.";
+
+// Outages that were over without the app having worked again, because the owner turned its failing senders off.
+const endedByOwner = new Set<string>();
+
+/** Saves every message that is due and has Resend send the ones that go out by email. */
+export async function lookForMessages(prisma: Database) {
+  for (const { id } of await findAppsToLookAt(prisma)) {
+    try {
+      while (await saveNextDue(prisma, id));
+    } catch (error) {
+      // The other apps get their messages. This one is looked at again next time.
+      console.error("A message was not saved:", error);
+    }
+  }
+  await sendEmails(prisma);
+}
+
+function findAppsToLookAt(prisma: Database) {
+  const now = Date.now();
+  const secondsAgo = (seconds: number) => new Date(now - seconds * 1000);
+  return prisma.$queryRaw<{ id: string }[]>`
+    select id from "App" app
+    where "pausedByOwnerAt" <= ${secondsAgo(rules.ownerPauseMessageAfterSeconds)}
+      or "pausedByOwnerAt" is null and exists (
+        select from "Outage" where "appId" = app.id and "endedAt" is null and "waitsFrom" is not null)
+      or exists (
+        select from "Outage" outage
+        join "Message" told on told."outageId" = outage.id and told.kind in ('failing', 'stopped_trying')
+        where outage."appId" = app.id and outage."endedAt" is not null
+          and not exists (select from "Message" where "outageId" = outage.id and kind = 'working_again'))
+      or ("toldOfStuckAt" is null or "toldOfStuckAt" <= ${secondsAgo(rules.secondsBetweenStuckMessages)}) and exists (
+        select from "Delivery"
+        where "appId" = app.id and state = 'stuck' and ("toldAt" is null or "toldAt" < "finishedAt"))
+    order by id`;
+}
+
+const findApp = (prisma: Database, id: string) =>
+  prisma.app.findUnique({
+    where: { id },
+    include: {
+      account: true,
+      routes: {
+        where: { isOn: true },
+        include: { sender: { select: { name: true } } },
+      },
+      outages: {
+        where: {
+          OR: [
+            { endedAt: null },
+            {
+              messages: {
+                some: { kind: { in: ["failing", "stopped_trying"] } },
+                none: { kind: "working_again" },
+              },
+            },
+          ],
+        },
+        orderBy: { pausedAt: "asc" },
+      },
+    },
+  });
+
+/** Says whether it saved one. What else is due can be different after that. */
+async function saveNextDue(prisma: Database, appId: string) {
+  const app = await findApp(prisma, appId);
+  if (!app) return false;
+  const now = new Date();
+  const due =
+    (await findWorkingAgain(prisma, app, now)) ??
+    (app.pausedByOwnerAt
+      ? await findStillPaused(prisma, app, app.pausedByOwnerAt, now)
+      : await findStillFailing(prisma, app, now)) ??
+    (await findStuck(prisma, app, now));
+  return due ? save(prisma, app, due, now) : false;
+}
+
+function save(
+  prisma: Database,
+  { id: appId, name, account }: App,
+  { id, kind, outageId, stuckDeliveryIds = [], words }: Due,
+  createdAt: Date,
+) {
+  return prisma.$transaction(async (tx) => {
+    // The emails of an account are counted one after another.
+    await lockAccount(tx, account.id);
+    // Another worker was faster.
+    if (await isSaved(tx, id)) return false;
+    const { count } = await countEmails(tx, account.id, createdAt);
+    const isEmailed = account.hasRealInbox && count < rules.emailsPerAccount;
+    const isLast = isEmailed && count === rules.emailsPerAccount - 1;
+    await tx.message.create({
+      data: {
+        id,
+        accountId: account.id,
+        appId,
+        outageId,
+        kind,
+        subject: words.subject,
+        body: [
+          ...words.paragraphs,
+          ...(isLast ? [LAST_EMAIL_TODAY] : []),
+          `Open ${tidy(name)} in Catchup`,
+        ].join("\n\n"),
+        createdAt,
+        outcome: isEmailed
+          ? null
+          : account.hasRealInbox
+            ? "limit_reached"
+            : "no_real_inbox",
+      },
+    });
+    if (stuckDeliveryIds.length > 0) {
+      await tx.$executeRaw`
+        update "Delivery" set "toldAt" = greatest(${createdAt}, "finishedAt") where id = any(${stuckDeliveryIds}::uuid[])`;
+      await tx.app.update({
+        where: { id: appId },
+        data: { toldOfStuckAt: createdAt },
+      });
+    }
+    return true;
+  }, TRANSACTION);
+}
+
+async function findWorkingAgain(
+  prisma: Database,
+  app: App,
+  now: Date,
+): Promise<Due | undefined> {
+  for (const outage of app.outages) {
+    if (outage.endedAt === null || endedByOwner.has(outage.id)) continue;
+    const over = await findOutage(prisma, app.accountId, outage.id);
+    if (!over) continue;
+    const { waited, delivered, stuck, waiting, events, lastReply } = over;
+    const lastFailedAt = lastReply?.at ?? outage.pausedAt;
+    const [since] = events
+      .flatMap(({ delivery }) =>
+        delivery.state === "delivered" ? (delivery.finishedAt ?? []) : [],
+      )
+      .filter((at) => at > lastFailedAt)
+      .toSorted((one, other) => one.getTime() - other.getTime());
+    if (!since) {
+      endedByOwner.add(outage.id);
+      continue;
+    }
+    return {
+      id: outageMessageId("working_again", outage),
+      kind: "working_again",
+      outageId: outage.id,
+      stuckDeliveryIds: events
+        .filter(({ delivery }) => delivery.state === "stuck")
+        .map(({ delivery }) => delivery.id),
+      words: workingAgainWords({
+        ...factsOf(app, now),
+        since,
+        waited,
+        delivered,
+        stuck,
+        notSent: waited - delivered - stuck - waiting,
+      }),
+    };
+  }
+}
+
+/** "Failing", "still failing" or "stopped trying": how the open outage goes on. */
+async function findStillFailing(
+  prisma: Database,
+  app: App,
+  now: Date,
+): Promise<Due | undefined> {
+  const outage = app.outages.find(({ endedAt }) => endedAt === null);
+  // It is empty after a Resume, until the app fails again.
+  if (!outage?.waitsFrom) return;
+  const stoppedId = outageMessageId("stopped_trying", outage);
+  if (await isSaved(prisma, stoppedId)) return;
+  const itsRoutes = app.routes.filter(({ outageId }) => outageId === outage.id);
+  const paused = itsRoutes.filter(({ state }) => state === "paused");
+  const checked = paused.filter(({ checkingStoppedAt }) => !checkingStoppedAt);
+
+  const readFacts = async () => {
+    const open = await findOutage(prisma, app.accountId, outage.id);
+    return {
+      ...factsOf(app, now),
+      since: outage.startedAt,
+      waiting: (open?.events ?? [])
+        .filter(({ delivery }) => delivery.state === "waiting")
+        .map(({ sender }) => sender.name),
+      lastReply: open?.lastReply ?? null,
+    };
+  };
+  if (checked.length === 0) {
+    // One that is not paused has recovered and is sending what waited.
+    if (paused.length === 0 || paused.length < itsRoutes.length) return;
+    return {
+      id: stoppedId,
+      kind: "stopped_trying",
+      outageId: outage.id,
+      words: stoppedTryingWords(await readFacts()),
+    };
+  }
+
+  const often = Math.min(...checked.map(secondsBetweenChecks));
+  const failingId = outageMessageId("failing", outage);
+  const failing = await prisma.message.findUnique({ where: { id: failingId } });
+  if (!failing) {
+    if (failingMessageDueAt(app, outage.waitsFrom) > now) return;
+    return {
+      id: failingId,
+      kind: "failing",
+      outageId: outage.id,
+      words: failingWords({
+        ...(await readFacts()),
+        secondsBetweenChecks: often,
+        onlyFrom:
+          paused.length < app.routes.length
+            ? paused.map(({ sender }) => sender.name)
+            : [],
+      }),
+    };
+  }
+  const dayNumber = Math.floor(
+    secondsBetween(failing.createdAt, now) / rules.secondsBetweenReminders,
+  );
+  const id = outageMessageId("still_failing", outage, dayNumber);
+  if (dayNumber < 1 || (await isSaved(prisma, id))) return;
+  return {
+    id,
+    kind: "still_failing",
+    outageId: outage.id,
+    words: stillFailingWords({
+      ...(await readFacts()),
+      secondsBetweenChecks: often,
+    }),
+  };
+}
+
+async function findStuck(
+  prisma: Database,
+  app: App,
+  now: Date,
+): Promise<Due | undefined> {
+  const { id: appId, toldOfStuckAt } = app;
+  if (
+    toldOfStuckAt &&
+    secondsBetween(toldOfStuckAt, now) < rules.secondsBetweenStuckMessages
+  )
+    return;
+  const notTold = await prisma.$queryRaw<{ id: string; finishedAt: Date }[]>`
+    select id, "finishedAt" from "Delivery"
+    where "appId" = ${appId}::uuid and state = 'stuck' and ("toldAt" is null or "toldAt" < "finishedAt")
+    order by "finishedAt", id`;
+  const [oldest] = notTold;
+  if (!oldest) return;
+  const lastReply = await prisma.try.findFirst({
+    where: { deliveryId: notTold.at(-1)?.id, outcome: "failure" },
+    orderBy: { startedAt: "desc" },
+  });
+  return {
+    id: [
+      appId,
+      "stuck_events",
+      oldest.finishedAt.toISOString(),
+      oldest.id,
+    ].join(":"),
+    kind: "stuck_events",
+    stuckDeliveryIds: notTold.map(({ id }) => id),
+    words: stuckEventsWords({
+      ...factsOf(app, now),
+      stuck: await prisma.delivery.count({ where: { appId, state: "stuck" } }),
+      isFirst: toldOfStuckAt === null,
+      lastReply,
+    }),
+  };
+}
+
+async function findStillPaused(
+  prisma: Database,
+  app: App,
+  pausedAt: Date,
+  now: Date,
+): Promise<Due | undefined> {
+  const { id: appId, routes } = app;
+  const overdue =
+    secondsBetween(pausedAt, now) - rules.ownerPauseMessageAfterSeconds;
+  if (overdue < 0) return;
+  const day = Math.floor(overdue / rules.secondsBetweenReminders) + 1;
+  const id = `${appId}:paused_by_owner:${pausedAt.toISOString()}:day-${String(day)}`;
+  if (await isSaved(prisma, id)) return;
+  const counts = await prisma.delivery.groupBy({
+    by: ["routeId"],
+    where: { appId, state: "waiting" },
+    _count: true,
+  });
+  const waiting = counts.flatMap(({ routeId, _count }) => {
+    const route = routes.find((one) => one.id === routeId);
+    return route ? Array<string>(_count).fill(route.sender.name) : [];
+  });
+  return {
+    id,
+    kind: "paused_by_owner",
+    words: pausedByOwnerWords({ ...factsOf(app, now), pausedAt, waiting }),
+  };
+}
+
+/** Each message whose email Resend has not answered for yet, also one that a worker left behind when it stopped. */
+async function sendEmails(prisma: Database) {
+  const askedLongAgo = () => ({
+    outcome: null,
+    OR: [
+      { askedAt: null },
+      {
+        askedAt: {
+          lt: new Date(Date.now() - rules.askResendAgainAfterSeconds * 1000),
+        },
+      },
+    ],
+  });
+  const messages = await prisma.message.findMany({
+    where: askedLongAgo(),
+    orderBy: { createdAt: "asc" },
+    include: { account: true },
+  });
+  for (const message of messages) {
+    const where = { id: message.id };
+    const isTooLate =
+      secondsBetween(message.createdAt, new Date()) >
+      rules.stopAskingResendAfterSeconds;
+    // Two workers can find the same one. Only the first to write this asks for it.
+    const { count } = await prisma.message.updateMany({
+      where: { ...where, ...askedLongAgo() },
+      data: { askedAt: new Date() },
+    });
+    if (count === 0) continue;
+    const answer = isTooLate
+      ? { outcome: "refused" as const, refusal: "Resend did not answer" }
+      : await askResend(message);
+    // Resend cannot be reached now, so the rest waits for the next look.
+    if (!answer) return;
+    await prisma.message.update({ where, data: answer });
+  }
+}
+
+const secondsBetween = (from: Date, to: Date) =>
+  (to.getTime() - from.getTime()) / 1000;
+
+const isSaved = async (db: Prisma.TransactionClient, id: string) =>
+  (await db.message.count({ where: { id } })) > 0;
+
+const tidy = (name: string) => name.replaceAll(/\s+/g, " ").trim();
+
+const factsOf = ({ name, account }: App, now: Date): Facts => ({
+  app: tidy(name),
+  timeZone: account.timeZone,
+  hasRealInbox: account.hasRealInbox,
+  now,
+});

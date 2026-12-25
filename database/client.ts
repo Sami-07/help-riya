@@ -4,6 +4,7 @@ import { PrismaClient } from "./generated/client.ts";
 
 export type {
   Event,
+  MessageKind,
   Prisma,
   Route,
   SenderKind,

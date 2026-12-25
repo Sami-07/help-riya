@@ -2,6 +2,7 @@ import type { createPrisma } from "database/client";
 import type pg from "pg";
 import { expect } from "vitest";
 import type { ReceivedRequest } from "./play-apps.ts";
+import type { playResend } from "./play-resend.ts";
 
 // How far the clock of a request at the app may be from the try it belongs to. Both run on this machine.
 const SLACK_MS = 250;
@@ -126,4 +127,39 @@ export async function checkNothingDisagrees(
     disagreements.push(`An app got ${eventId} and no try says so`);
 
   expect(disagreements).toEqual([]);
+}
+
+/** Every email that Resend sent is a message with the same words, and only those messages say they were emailed. */
+export async function checkMessagesAgree(
+  prisma: ReturnType<typeof createPrisma>,
+  { sent }: Pick<Awaited<ReturnType<typeof playResend>>, "sent">,
+) {
+  const messages = await prisma.message.findMany();
+  const emailed = messages.filter(({ outcome }) => outcome === "emailed");
+  const byKey = <Row extends { key: string }>(rows: Row[]) =>
+    rows.toSorted((one, other) => one.key.localeCompare(other.key));
+  expect(
+    byKey(
+      emailed.map(({ id, subject, body, resendId }) => ({
+        key: id,
+        subject,
+        body,
+        resendId,
+      })),
+    ),
+  ).toEqual(
+    byKey(
+      [...sent].map(([key, { id, email }]) => ({
+        key,
+        subject: email.subject,
+        // The text of the link has its address behind it.
+        body: email.text.replace(
+          /: https:\/\/catchup\.test\/apps\/[0-9a-f-]+$/,
+          "",
+        ),
+        resendId: id,
+      })),
+    ),
+  );
+  expect(messages.filter(({ outcome }) => outcome === null)).toEqual([]);
 }

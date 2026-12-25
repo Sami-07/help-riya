@@ -3,15 +3,20 @@ import { addApp, addSender, createAccount } from "database/account";
 import { createPrisma, type SenderKind } from "database/client";
 import { findApp } from "database/app";
 import { findEvent } from "database/event";
+import { findMessages } from "database/message";
 import { findOutages } from "database/outage";
 import type { rules } from "database/rules";
 import pg from "pg";
 import { createReceiver } from "receiver/receive";
 import { serve } from "receiver/serve";
 import { afterAll, afterEach, beforeAll, beforeEach, expect } from "vitest";
-import { checkNothingDisagrees } from "./check-nothing-disagrees.ts";
+import {
+  checkMessagesAgree,
+  checkNothingDisagrees,
+} from "./check-nothing-disagrees.ts";
 import { createOwnDatabase } from "./own-database.ts";
 import { playApps } from "./play-apps.ts";
+import { playResend } from "./play-resend.ts";
 import { startWorker } from "./start-worker.ts";
 
 // What every test of the event's path needs. Each test file that imports this gets its own database.
@@ -21,6 +26,7 @@ export const prisma = createPrisma(pool);
 const receiver = createReceiver(databaseUrl);
 let served: Awaited<ReturnType<typeof serve>>;
 export let apps: Awaited<ReturnType<typeof playApps>>;
+export let resend: Awaited<ReturnType<typeof playResend>>;
 export let worker: Awaited<ReturnType<typeof startWorker>> | undefined;
 
 beforeAll(async () => {
@@ -39,6 +45,7 @@ beforeAll(async () => {
       "Delivery",
       "Try",
       "Outage",
+      "Message",
     ]
       .map(
         (table) =>
@@ -49,6 +56,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   apps = await playApps();
+  resend = await playResend();
 });
 
 afterEach(async () => {
@@ -56,8 +64,10 @@ afterEach(async () => {
   worker = undefined;
   try {
     await checkNothingDisagrees(prisma, pool, apps);
+    await checkMessagesAgree(prisma, resend);
   } finally {
     await apps.close();
+    await resend.close();
     await pool.query('truncate "Account" cascade; delete from pgboss.job');
   }
 });
@@ -141,6 +151,8 @@ export async function sendTo(urls: string[], kind: SenderKind = "stripe") {
     /** The outages of the app with this URL, as Home will show them. */
     outagesOf: async (url: string) =>
       findOutages(prisma, account.id, (await appAt(url)).id),
+    /** The account's messages, the newest first, as the Messages page will show them. */
+    messages: async () => (await findMessages(prisma, account.id)).messages,
     /** Adds a second sender, which goes to the same apps, and returns what posts its events. */
     addPoster,
     routesTo,
@@ -172,7 +184,7 @@ export async function runWorker(
   changedRules: Partial<typeof rules> = {},
   url = databaseUrl,
 ) {
-  worker = await startWorker(url, changedRules);
+  worker = await startWorker(url, changedRules, resend.url);
   return worker;
 }
 
@@ -183,7 +195,7 @@ export const until = (
 
 export const openJobs = async () => {
   const { rows } = await pool.query<{ id: string }>(
-    "select id from pgboss.job where state < 'completed'",
+    "select id from pgboss.job where name = 'deliveries' and state < 'completed'",
   );
   return rows;
 };
