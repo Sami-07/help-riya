@@ -4,7 +4,6 @@ import type {
   createPrisma,
   DeliveryState,
   MessageKind,
-  Outage,
   Prisma,
 } from "database/client";
 import {
@@ -15,6 +14,7 @@ import {
 import { findOutage } from "database/outage";
 import { secondsBetweenChecks } from "database/route";
 import { rules } from "database/rules";
+import { findRecovery } from "./recovery.ts";
 import { askResend } from "./resend.ts";
 import {
   failingWords,
@@ -40,6 +40,9 @@ type Due = {
 const TRANSACTION = { maxWait: 5_000, timeout: 5_000 };
 const LAST_EMAIL_TODAY =
   "This is the last email today. Further messages are in the product.";
+
+// Outages that no "working again" can come for any more, because the owner turned the failing senders off.
+const givenUp = new Set<string>();
 
 /** Saves every message that is due and has Resend send the ones that go out by email. */
 export async function lookForMessages(prisma: Database) {
@@ -188,8 +191,9 @@ async function findWorkingAgain(
   now: Date,
 ): Promise<Due | undefined> {
   for (const outage of app.outages) {
-    if (outage.endedAt === null) continue;
-    const recoveredAt = await findRecovery(prisma, outage);
+    if (outage.endedAt === null || givenUp.has(outage.id)) continue;
+    const { recoveredAt, isGivenUp } = await findRecovery(prisma, outage);
+    if (isGivenUp) givenUp.add(outage.id);
     if (!recoveredAt) continue;
     const over = await findOutage(prisma, app.accountId, outage.id);
     if (!over) continue;
@@ -204,6 +208,8 @@ async function findWorkingAgain(
     });
     const idsNow = (state: DeliveryState) =>
       theirStates.filter((one) => one.state === state).map(({ id }) => id);
+    // Then it is not known yet what became of them.
+    if (idsNow("waiting").length > 0) continue;
     const stuckNow = idsNow("stuck");
     // The last one to fail was turned off by the owner, and from then on nothing failed.
     const since =
@@ -219,47 +225,11 @@ async function findWorkingAgain(
         waited,
         delivered: delivered + idsNow("delivered").length,
         stuck: stuckNow.length,
-        notSent: waited - delivered - stuck - waiting,
+        notSent:
+          waited - delivered - stuck - waiting + idsNow("not_sent").length,
       }),
     };
   }
-}
-
-/**
- * When the last of the senders that recovered got an event through after its own last failure, also one that did not
- * wait, or that came after the outage when all that waited got stuck. A sender that the owner turned off is left out.
- */
-async function findRecovery(
-  prisma: Database,
-  { id, appId, pausedAt, endedAt }: Outage,
-) {
-  const [found] = await prisma.$queryRaw<{ at: Date | null }[]>`
-    with run as (
-      select id as "deliveryId", "routeId", coalesce(cardinality("resentAt"), 0) as resend, state
-      from "Delivery" where "outageId" = ${id}::uuid
-      union all
-      select earlier."deliveryId", delivery."routeId", earlier.resend, earlier.state
-      from "EarlierRun" earlier join "Delivery" delivery on delivery.id = earlier."deliveryId"
-      where earlier."outageId" = ${id}::uuid
-    ), failed as (
-      select run."routeId", max(coalesce(one."finishedAt", one."startedAt")) as at
-      from run join "Try" one on one."deliveryId" = run."deliveryId" and one.resend = run.resend
-      where one.outcome = 'failure' and (one."pausedRoute" or one.kind = 'check')
-      group by run."routeId"
-    ), recovered as (
-      select min(taken."finishedAt") as at
-      from (select "routeId", bool_or(state = 'not_sent') as "wasTurnedOff" from run group by "routeId") route
-      left join failed on failed."routeId" = route."routeId"
-      join "Try" taken on taken."routeId" = route."routeId" and taken.outcome = 'success'
-      where taken."finishedAt" > coalesce(failed.at, ${pausedAt})
-        and (taken."finishedAt" <= ${endedAt} or not route."wasTurnedOff")
-        and not exists (
-          select from "Outage" later
-          where later."appId" = ${appId}::uuid and later."pausedAt" > ${pausedAt} and later."startedAt" < taken."finishedAt")
-      group by route."routeId"
-    )
-    select max(at) as at from recovered`;
-  return found?.at ?? null;
 }
 
 /** "Failing", "still failing" or "stopped trying": how the open outage goes on. */

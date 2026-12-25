@@ -5,6 +5,7 @@ import { endOutageIfOver } from "database/outage";
 import { DELIVERY_QUEUE, type DeliveryJob } from "database/queue";
 import { queueRouteJob, secondsBetweenChecks } from "database/route";
 import { fromPrisma, type PgBoss } from "pg-boss";
+import { findRecovery } from "./recovery.ts";
 
 type Transaction = Prisma.TransactionClient;
 
@@ -145,7 +146,9 @@ async function openOrJoinOutage(
   // Waits for a save that is ending the open outage, so that its end is seen below.
   await tx.$queryRaw`select id from "Outage" where "appId" = ${appId}::uuid and "endedAt" is null for no key update`;
   const open = { appId, endedAt: null };
-  const joined = await tx.outage.findFirst({ where: open });
+  const joined =
+    (await tx.outage.findFirst({ where: open })) ??
+    (await goOnWithLast(tx, appId));
   if (joined)
     return (await startsWaitAgain(tx, id, joined))
       ? tx.outage.update({
@@ -188,6 +191,29 @@ async function openOrJoinOutage(
 }
 
 /**
+ * An outage whose owner was told that the app is failing goes on when all that waited got stuck and the app fails again
+ * before it took any event but those that the owner re-sent. As a new one it would send a second "failing" with only one
+ * "working again" for both.
+ */
+async function goOnWithLast(tx: Transaction, appId: string) {
+  const last = await tx.outage.findFirst({
+    where: { appId, endedAt: { not: null } },
+    orderBy: { endedAt: "desc" },
+    include: { messages: { select: { kind: true } } },
+  });
+  const told = last?.messages.map(({ kind }) => kind) ?? [];
+  if (
+    !last ||
+    told.includes("working_again") ||
+    !(told.includes("failing") || told.includes("stopped_trying"))
+  )
+    return null;
+  const { recoveredAt, isGivenUp } = await findRecovery(tx, last);
+  if (recoveredAt || isGivenUp) return null;
+  return tx.outage.update({ where: { id: last.id }, data: { endedAt: null } });
+}
+
+/**
  * After a Resume the time before it does not count. And an app that took events since has not been failing all the
  * time, unless its owner was told that it is: those messages go on until the outage is over.
  */
@@ -197,23 +223,28 @@ async function startsWaitAgain(
   outage: Outage,
 ) {
   if (!outage.waitsFrom) return true;
-  const waited = { outageId: outage.id };
-  const itsRoutes = await tx.route.findMany({
-    where: {
-      appId: outage.appId,
-      deliveries: { some: { OR: [waited, { earlierRuns: { some: waited } }] } },
-    },
+  const itsRun = { outageId: outage.id };
+  const waited = { OR: [itsRun, { earlierRuns: { some: itsRun } }] };
+  // One that was on its way when the app was paused says nothing about the time since.
+  const isTaken = {
+    outcome: "success",
+    startedAt: { gt: outage.waitsFrom },
+  } as const;
+  const hasWaited = await tx.delivery.findFirst({
+    where: { routeId, ...waited },
     select: { id: true },
   });
-  // Also an event that did not wait: after a Resume the app can take new ones first.
-  const taken = await tx.try.findFirst({
-    where: {
-      routeId: { in: itsRoutes.map(({ id }) => id) },
-      outcome: "success",
-      finishedAt: { gt: outage.waitsFrom },
-    },
-    select: { id: true },
-  });
+  // After a Resume the app can take new events of this sender first. Those of the others say nothing about it.
+  const taken =
+    (hasWaited &&
+      (await tx.try.findFirst({
+        where: { routeId, ...isTaken },
+        select: { id: true },
+      }))) ??
+    (await tx.delivery.findFirst({
+      where: { ...waited, tries: { some: isTaken } },
+      select: { id: true },
+    }));
   const pausedToo = await tx.route.count({
     where: { outageId: outage.id, state: "paused", id: { not: routeId } },
   });
