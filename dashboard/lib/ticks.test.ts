@@ -1,50 +1,105 @@
 import { expect, test } from "vitest";
 import {
+  countRows,
   isTicked,
-  numberThat,
-  numberTicked,
+  resendTo,
   setTick,
+  type Counted,
   type Ticks,
 } from "./ticks";
 
-type Row = { id: string; goes: boolean };
-const [a, b, c, d]: [Row, Row, Row, Row] = [
-  { id: "a", goes: true },
-  { id: "b", goes: false },
-  { id: "c", goes: true },
-  { id: "d", goes: true },
+const apps = [
+  { id: "orders", name: "Orders app" },
+  { id: "inventory", name: "Inventory app" },
 ];
-const goes = (row: Row) => row.goes;
+type State = Counted["deliveries"][number]["state"];
 
-test("each ticked event counts, also when newer events push it off the screen", () => {
-  let ticks: Ticks<Row> = { isAll: false, rows: [] };
-  for (const row of [a, b, c]) ticks = setTick(ticks, row, true);
-  ticks = setTick(ticks, b, true);
-  expect(numberTicked(ticks, 118)).toBe(3);
-  expect(numberThat(ticks, goes, 100)).toBe(2);
-  expect([a, b, c, d].map(({ id }) => isTicked(ticks, id))).toEqual([
-    true,
-    true,
-    true,
-    false,
+/** An event of Stripe with the state it has for each app. A "!" means that Stripe is turned off there. */
+const event = (states: Partial<Record<string, State | `${State}!`>>) => ({
+  sender: "Stripe",
+  deliveries: Object.fromEntries(
+    Object.entries(states).flatMap(([appId, told]) => {
+      const states: State[] = ["waiting", "delivered", "stuck", "not_sent"];
+      const state = states.find((one) => told?.startsWith(one));
+      return state
+        ? [[appId, { appId, state, isRouteOn: !told?.endsWith("!") }]]
+        : [];
+    }),
+  ),
+});
+const delivered = event({ orders: "delivered", inventory: "delivered" });
+const waiting = event({ orders: "waiting", inventory: "waiting" });
+
+test("a tick stays when newer events push its event off the screen", () => {
+  let ticks: Ticks<{ id: string }> = { isAll: false, rows: [] };
+  for (const id of ["a", "b", "c", "b"]) ticks = setTick(ticks, { id }, true);
+  ticks = setTick(ticks, { id: "a" }, false);
+  expect(ticks.rows).toEqual([{ id: "c" }, { id: "b" }]);
+  expect(["a", "b", "c", "d"].map((id) => isTicked(ticks, id))).toEqual([
+    ...[false, true, true, false],
   ]);
-  ticks = setTick(ticks, a, false);
-  expect(numberTicked(ticks, 118)).toBe(2);
-  expect(numberThat(ticks, goes, 100)).toBe(1);
 });
 
-test("after Select all every event that matches is ticked but the ones that are unticked again", () => {
-  let ticks: Ticks<Row> = { isAll: true, rows: [] };
-  expect(numberTicked(ticks, 118)).toBe(118);
-  expect(numberThat(ticks, goes, 100)).toBe(100);
-  ticks = setTick(setTick(ticks, a, false), b, false);
-  expect(numberTicked(ticks, 118)).toBe(116);
-  expect(numberThat(ticks, goes, 100)).toBe(99);
-  expect([a, b, c].map(({ id }) => isTicked(ticks, id))).toEqual([
-    false,
-    false,
-    true,
+test("after Select all every event is ticked but the ones that are unticked again", () => {
+  let ticks: Ticks<{ id: string }> = { isAll: true, rows: [] };
+  for (const id of ["a", "b"]) ticks = setTick(ticks, { id }, false);
+  ticks = setTick(ticks, { id: "a" }, true);
+  expect(ticks).toEqual({ isAll: true, rows: [{ id: "b" }] });
+  expect(["a", "b", "c"].map((id) => isTicked(ticks, id))).toEqual([
+    ...[true, false, true],
   ]);
-  ticks = setTick(ticks, a, true);
-  expect(numberTicked(ticks, 118)).toBe(117);
 });
+
+test("the button counts only the ticked events that will be sent, to one app and to every app", () => {
+  const counted = countRows(
+    [
+      delivered,
+      waiting,
+      event({ orders: "waiting", inventory: "stuck" }),
+      event({ orders: "delivered" }),
+    ],
+    undefined,
+  );
+  expect(counted.ticked).toBe(4);
+  const number = (appId?: string) =>
+    resendTo(counted, apps, appId, undefined).number;
+  expect(number("orders")).toBe(2);
+  expect(number("inventory")).toBe(2);
+  expect(number()).toBe(3);
+});
+
+test.each([
+  [
+    [event({ orders: "not_sent!", inventory: "delivered" })],
+    "orders",
+    undefined,
+    "Can't re-send. You turned off Stripe → Orders app.",
+  ],
+  [
+    [event({ orders: "not_sent!", inventory: "stuck!" }), waiting],
+    undefined,
+    undefined,
+    "Can't re-send. You turned off Stripe → Orders app and Stripe → Inventory app.",
+  ],
+  [[waiting], "orders", undefined, "Can't re-send. It is still on the way."],
+  [
+    [event({ orders: "delivered" }), event({ orders: "stuck" })],
+    "inventory",
+    undefined,
+    "Can't re-send. They do not go to Inventory app.",
+  ],
+  [
+    [event({ orders: "stuck", inventory: "delivered" })],
+    "inventory",
+    "stuck" as const,
+    "Can't re-send. It is not Stuck for Inventory app.",
+  ],
+])(
+  "the button says why it cannot re-send: %#",
+  (rows, appId, state, whyNone) => {
+    expect(resendTo(countRows(rows, state), apps, appId, state)).toEqual({
+      number: 0,
+      whyNone,
+    });
+  },
+);

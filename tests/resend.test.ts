@@ -13,7 +13,7 @@ import { findOutage } from "database/outage";
 import {
   cancelResend,
   countResendable,
-  countResendablePerApp,
+  countTicked,
   resendCounted,
   resendDeliveries,
 } from "database/resend";
@@ -427,16 +427,9 @@ test("a re-send of ticked events takes only what the filters show, and names eac
   expect(await counts(accountId, { senderId: randomUUID() })).toEqual([]);
   expect(await counts(accountId, {}, [])).toEqual([]);
 
-  // What the button "Re-send N" says beside each app of the menu, and what the question then says of that app.
-  const perApp = (filters: EventFilters = {}) =>
-    countResendablePerApp(prisma, accountId, filters);
-  expect(await perApp()).toEqual({ [ordersId]: 3, [inventoryId]: 3 });
-  expect(await perApp({ state: "stuck" })).toEqual({ [ordersId]: 2 });
   // The app of the menu decides, not the one that the list is filtered by.
-  const toOrders = { appId: ordersId };
-  expect(await perApp(toOrders)).toEqual({ [ordersId]: 3, [inventoryId]: 3 });
   const { apps: other } = await countResendable(prisma, accountId, {
-    filters: toOrders,
+    filters: { appId: ordersId },
     toAppId: inventoryId,
   });
   expect(other).toMatchObject([{ app: { name: "Inventory app" }, count: 3 }]);
@@ -452,6 +445,81 @@ test("a re-send of ticked events takes only what the filters show, and names eac
   await until(() => orders.requests.length === 1 + 5 + 5 + 5);
   await finished();
   expect(inventory.requests).toHaveLength(3);
+});
+
+test("after Select all the button counts what will be sent to each app, without an unticked event that is gone", async () => {
+  const [orders, inventory] = [apps.add(), apps.add()];
+  const { accountId, post, finished, routeTo } = await sendTo([
+    orders.url,
+    inventory.url,
+  ]);
+  orders.answer = ({ body }) => ({
+    status: body.toString() === "bad" ? 500 : 200,
+  });
+  const toOrders = await routeTo(orders.url);
+  const { appId: inventoryId } = await routeTo(inventory.url);
+  const worker = await runWorker(QUICK_STUCK);
+  for (const body of ["good", "bad", "bad"]) await post(body);
+  await finished();
+  const one = { sender: "Stripe", isRouteOn: true };
+  const [atOrders, atInventory] = [toOrders.appId, inventoryId].map(
+    (appId) => ({ ...one, appId }),
+  );
+  const count = async (filters: EventFilters, exceptIds: string[] = []) => {
+    const answer = await countTicked(prisma, accountId, { filters, exceptIds });
+    const { deliveries } = answer;
+    return {
+      ...answer,
+      deliveries: deliveries.toSorted((one, other) => one.count - other.count),
+    };
+  };
+  const stuck = { ...atOrders, state: "stuck", count: 2 };
+  const all = {
+    ticked: 3,
+    toAnyApp: 3,
+    deliveries: [
+      { ...atOrders, state: "delivered", count: 1 },
+      stuck,
+      { ...atInventory, state: "delivered", count: 3 },
+    ],
+  };
+  expect(await count({})).toEqual(all);
+  // The menu offers Inventory app also when the list is filtered by Orders app.
+  expect(await count({ appId: toOrders.appId })).toEqual(all);
+  expect(await count({ state: "stuck" })).toEqual({
+    ticked: 2,
+    toAnyApp: 2,
+    deliveries: [stuck],
+  });
+
+  await worker.stop();
+  const { events } = await findEvents(prisma, accountId, { state: "stuck" }, 9);
+  const [unticked] = events;
+  const id = unticked?.deliveries.find(({ state }) => state === "stuck")?.id;
+  await resend(accountId, [id ?? ""]);
+  // It is Waiting now, so it no longer matches. It must not be taken off a second time.
+  expect(await count({ state: "stuck" }, [unticked?.id ?? ""])).toEqual({
+    ticked: 1,
+    toAnyApp: 1,
+    deliveries: [{ ...stuck, count: 1 }],
+  });
+  expect(await count({}, [events[1]?.id ?? ""])).toMatchObject({
+    ticked: 2,
+    toAnyApp: 2,
+  });
+
+  await turnRouteOff(
+    prisma,
+    boss,
+    accountId,
+    toOrders.appId,
+    toOrders.senderId,
+  );
+  expect(await count({ state: "stuck" })).toEqual({
+    ticked: 1,
+    toAnyApp: 0,
+    deliveries: [{ ...stuck, isRouteOn: false, count: 1 }],
+  });
 });
 
 test("a re-send of everything that matches takes nothing that finished after the question", async () => {
