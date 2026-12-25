@@ -68,7 +68,7 @@ export async function pause(
   failuresInARow: number,
 ) {
   const pausedAt = new Date();
-  await tx.route.update({
+  const paused = await tx.route.update({
     where: { id: route.id },
     data: {
       state: "paused",
@@ -78,24 +78,31 @@ export async function pause(
       lastCheckedNumber: null,
     },
   });
-  await queueCheck(tx, boss, route, pausedAt);
+  await queueCheck(tx, boss, paused, pausedAt);
 }
 
-/** One check a minute, counted from the start of the last one and not from its reply. */
+/** The time to the next check is counted from the start of the last one, not from its reply. */
 export async function queueCheck(
   tx: Transaction,
   boss: PgBoss,
   route: Route,
   lastAt: Date,
 ) {
+  const seconds =
+    secondsPaused(route) < rules.laterChecksAfterSeconds
+      ? rules.secondsBetweenChecks
+      : rules.secondsBetweenLaterChecks;
   const jobId = randomUUID();
   await tx.route.update({ where: { id: route.id }, data: { jobId } });
   await boss.send(DELIVERY_QUEUE, { routeId: route.id } satisfies RouteJob, {
     id: jobId,
     group: { id: route.appId },
     priority: AHEAD_OF_DELIVERIES,
-    startAfter:
-      rules.secondsBetweenChecks - (Date.now() - lastAt.getTime()) / 1000,
+    startAfter: seconds - (Date.now() - lastAt.getTime()) / 1000,
     db: fromPrisma(tx),
   });
+}
+
+export function secondsPaused({ pausedAt }: Route) {
+  return pausedAt ? (Date.now() - pausedAt.getTime()) / 1000 : 0;
 }

@@ -7,7 +7,14 @@ import {
 } from "database/queue";
 import { rules } from "database/rules";
 import { fromPrisma, type Job, type PgBoss } from "pg-boss";
-import { hold, lockRoute, pause, queueCheck, queueDelivery } from "./route.ts";
+import {
+  hold,
+  lockRoute,
+  pause,
+  queueCheck,
+  queueDelivery,
+  secondsPaused,
+} from "./route.ts";
 import { send } from "./send.ts";
 
 type Started = Awaited<ReturnType<typeof openTry>>;
@@ -149,6 +156,14 @@ async function startCheck(
 ) {
   const route = await lockRoute(tx, routeId);
   if (route.jobId !== jobId) return null;
+
+  if (secondsPaused(route) >= rules.checkingStopsAfterSeconds) {
+    await tx.route.update({
+      where: { id: routeId },
+      data: { jobId: null, checkingStoppedAt: new Date() },
+    });
+    return null;
+  }
 
   // One that was on its way when the route was paused is passed over until its reply is here.
   const held = {

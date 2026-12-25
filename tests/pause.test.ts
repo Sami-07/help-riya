@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { expect, test } from "vitest";
-import { apps, runWorker, sendTo, until } from "./event-path.ts";
+import { apps, openJobs, runWorker, sendTo, until } from "./event-path.ts";
 
 const bodies = (requests: { body: Buffer }[]) =>
   requests.map(({ body }) => body.toString());
@@ -78,3 +78,30 @@ test("the checks of a paused route go round the held deliveries and use up none 
     "check",
   ]);
 });
+
+test("the checks come less often after a while, and then stop with no job left", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const { post, routeTo } = await sendTo([app.url]);
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 1,
+    laterChecksAfterSeconds: 2.5,
+    secondsBetweenLaterChecks: 2,
+    checkingStopsAfterSeconds: 8,
+  });
+  await post();
+  await until(
+    async () => (await routeTo(app.url)).checkingStoppedAt !== null,
+    16_000,
+  );
+  const pausedAt = (await routeTo(app.url)).pausedAt?.getTime() ?? 0;
+  const checks = app.requests.slice(3).map(({ at }) => (at - pausedAt) / 1000);
+  // After 1, 2, 3, 5 and 7 seconds.
+  expect(checks.map((seconds) => Math.round(seconds))).toEqual([1, 2, 3, 5, 7]);
+
+  await post();
+  await until(async () => (await openJobs()).length === 0);
+  expect(app.requests).toHaveLength(3 + 5);
+  expect(await routeTo(app.url)).toMatchObject({ state: "paused", held: 2 });
+}, 30_000);
