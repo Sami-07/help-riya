@@ -36,7 +36,10 @@ export const underWay = new Map<string, Promise<void>>();
 // The tries whose start this worker did not hear was saved. They were not sent.
 const unsent = new Set<string>();
 
-/** One try: save that it started, send the event, save how it went. No transaction is open while the app is asked. */
+/**
+ * One try: save that it started, send the event, save how it went. No transaction is open while the app is asked. The
+ * job of a route is its next check, which is a try too, or the next step of its catch-up, which sends nothing.
+ */
 export async function deliver(
   prisma: ReturnType<typeof createPrisma>,
   boss: PgBoss,
@@ -90,7 +93,7 @@ function start(
   return prisma.$transaction(
     async (tx) =>
       "routeId" in data
-        ? startCheck(tx, boss, jobId, data)
+        ? startRouteStep(tx, boss, jobId, data)
         : startNormal(tx, jobId, data.deliveryId),
     TRANSACTION,
   );
@@ -148,20 +151,26 @@ async function startNormal(
   });
 }
 
-/** Sends one held delivery of a paused route, the next one each time, going round the list. */
-async function startCheck(
+async function startRouteStep(
   tx: Prisma.TransactionClient,
   boss: PgBoss,
   jobId: string,
   { routeId, catchUpAfter = 0 }: RouteJob,
 ) {
   const route = await lockRoute(tx, routeId);
+  // Only the job that the route expects may change it.
   if (route.jobId !== jobId) return null;
-  if (route.state === "sending") {
-    await catchUp(tx, boss, route, catchUpAfter);
-    return null;
-  }
+  if (route.state === "paused") return startCheck(tx, boss, route);
+  await catchUp(tx, boss, route, catchUpAfter);
+  return null;
+}
 
+/** Sends one held delivery of a paused route, the next one each time, going round the list. */
+async function startCheck(
+  tx: Prisma.TransactionClient,
+  boss: PgBoss,
+  route: Route,
+) {
   if (route.lastCheckedNumber !== null)
     await closeOpenTry(
       tx,
@@ -170,7 +179,7 @@ async function startCheck(
     );
   if (secondsPaused(route) >= rules.checkingStopsAfterSeconds) {
     await tx.route.update({
-      where: { id: routeId },
+      where: { id: route.id },
       data: { jobId: null, checkingStoppedAt: new Date() },
     });
     return null;
@@ -178,7 +187,7 @@ async function startCheck(
 
   // One that was on its way when the route was paused is passed over until its reply is here.
   const held = {
-    routeId,
+    routeId: route.id,
     state: "waiting" as const,
     tries: { none: { outcome: null } },
   };
@@ -194,7 +203,7 @@ async function startCheck(
   }
 
   await tx.route.update({
-    where: { id: routeId },
+    where: { id: route.id },
     data: { lastCheckedNumber: delivery.number },
   });
   // Its own job may not have come up yet, and must not send it any more.
