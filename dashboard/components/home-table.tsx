@@ -36,6 +36,7 @@ const ROW =
   "grid gap-x-3 px-3 @min-[52rem]:grid-cols-[7rem_minmax(10rem,1fr)_4rem_4.5rem_4rem_3.5rem_11rem] @min-[52rem]:items-center";
 const HATCHED =
   "bg-track bg-[image:repeating-linear-gradient(135deg,var(--trouble)_0_3px,transparent_3px_7px)]";
+const BLANK = "bg-muted-foreground/30";
 
 /** One group for each app and one row for each sender that goes to it: how its last 24 hours went. */
 export function HomeTable({
@@ -66,7 +67,7 @@ export function HomeTable({
             <Key look={cn("w-5", HATCHED)}>paused by you</Key>
           )}
           {(kinds.has("not_set_up") || kinds.has("off")) && (
-            <Key look="w-5 rounded-sm bg-muted">not set up yet, or off</Key>
+            <Key look={cn("w-5 rounded-sm", BLANK)}>not set up yet, or off</Key>
           )}
         </ul>
       </div>
@@ -394,8 +395,8 @@ const MARKS = {
     look: "bg-warn hover:brightness-110",
   },
   paused_by_owner: { title: "Paused by you", look: HATCHED },
-  not_set_up: { title: "Not set up yet", look: "bg-muted" },
-  off: { title: "Sender off", look: "bg-muted" },
+  not_set_up: { title: "Not set up yet", look: BLANK },
+  off: { title: "Sender off", look: BLANK },
 };
 
 /** A stretch of the bar that was not delivering. */
