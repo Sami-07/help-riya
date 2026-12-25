@@ -212,7 +212,7 @@ export async function countResendable(selected: resend.Selection) {
   }
 }
 
-/** For "Select all", where the browser does not have all the events. */
+/** For ticked events that the browser does not have, as after "Select all". */
 export async function countTicked(selected: resend.Selection) {
   const { id: accountId } = await getAccount();
   const asked = selection.parse(selected);

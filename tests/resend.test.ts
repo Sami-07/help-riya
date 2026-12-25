@@ -495,6 +495,13 @@ test("after Select all the button counts what will be sent to each app, without 
   await worker.stop();
   const { events } = await findEvents(prisma, accountId, { state: "stuck" }, 9);
   const [unticked] = events;
+  // Ticked one by one, for the ones that are no longer on the screen.
+  expect(
+    await countTicked(prisma, accountId, {
+      filters: { state: "stuck" },
+      eventIds: [unticked?.id ?? ""],
+    }),
+  ).toMatchObject({ ticked: 1, deliveries: [{ ...stuck, count: 1 }] });
   const id = unticked?.deliveries.find(({ state }) => state === "stuck")?.id;
   await resend(accountId, [id ?? ""]);
   // It is Waiting now, so it no longer matches. It must not be taken off a second time.

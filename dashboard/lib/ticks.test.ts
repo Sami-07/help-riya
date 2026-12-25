@@ -1,6 +1,8 @@
 import { expect, test } from "vitest";
 import {
   countRows,
+  firstTarget,
+  goesWithoutQuestion,
   isTicked,
   resendTo,
   setTick,
@@ -103,3 +105,18 @@ test.each([
     });
   },
 );
+
+test("the menu starts with the app of the filter, then with that of the outage, then with the first one", () => {
+  expect(firstTarget({ appId: "orders" }, "inventory", apps)).toBe("orders");
+  expect(firstTarget({}, "inventory", apps)).toBe("inventory");
+  expect(firstTarget({}, undefined, apps)).toBe("orders");
+  expect(firstTarget({}, undefined, [])).toBe("");
+});
+
+test("only one ticked event that goes to one app is re-sent without a question", () => {
+  expect(goesWithoutQuestion(1, [{ count: 1 }])).toBe(true);
+  // Two of the three are still on their way, and she has to read that they are left out.
+  expect(goesWithoutQuestion(3, [{ count: 1 }])).toBe(false);
+  expect(goesWithoutQuestion(1, [{ count: 1 }, { count: 1 }])).toBe(false);
+  expect(goesWithoutQuestion(1, [])).toBe(false);
+});

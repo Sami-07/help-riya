@@ -24,6 +24,7 @@ import { countTicked } from "@/lib/actions";
 import { count } from "@/lib/count";
 import {
   countRows,
+  firstTarget,
   isTicked,
   resendTo,
   setTick,
@@ -31,9 +32,8 @@ import {
   type Ticks,
 } from "@/lib/ticks";
 import { AppCells, AppHeads, type Delivery } from "./app-cells";
-import { CannotResend } from "./cannot-resend";
 import { WaitingLink } from "./waiting-link";
-import { ResendSelected } from "./resend-selected";
+import { ResendTicked } from "./resend-ticked";
 import { WorkingButton } from "./working-button";
 
 type Row = {
@@ -58,6 +58,7 @@ export function EventList({
   total,
   apps,
   filters,
+  outageAppId,
   openId,
   emptyText,
 }: {
@@ -65,12 +66,18 @@ export function EventList({
   total: number;
   apps: { id: string; name: string }[];
   filters: Selection["filters"];
+  /** The app of the outage that the list is filtered by. */
+  outageAppId: string | undefined;
   openId: string | undefined;
   emptyText: string;
 }) {
   const [saved, setTicks] = useState<Ticks<Row>>(NONE);
-  const [target, setTarget] = useState(filters.appId ?? apps[0]?.id ?? "");
-  // The answer for these ticks. The browser does not have all the events of "Select all", so the database counts them.
+  const [target, setTarget] = useState(firstTarget(filters, outageAppId, apps));
+  const now = new Map(rows.map((row) => [row.id, row]));
+  // The browser does not have all the events of "Select all", nor the newest state of one that left the screen.
+  const isCountedThere =
+    saved.isAll || saved.rows.some(({ id }) => !now.has(id));
+  // The answer of the database for these ticks.
   const [answer, setAnswer] = useState<{
     of: Ticks<Row>;
     counted?: Counted;
@@ -80,7 +87,7 @@ export function EventList({
   // Again at every re-read of the list, which makes new rows.
   useEffect(() => {
     latest.current = saved;
-    if (!saved.isAll) return;
+    if (!isCountedThere) return;
     const show = (now: { counted?: Counted; problem?: string }) => {
       if (latest.current !== saved) return;
       setAnswer((last) =>
@@ -89,27 +96,29 @@ export function EventList({
           : { of: saved, ...now },
       );
     };
-    countTicked({ filters, exceptIds: saved.rows.map(({ id }) => id) })
+    const ids = saved.rows.map(({ id }) => id);
+    countTicked({
+      filters,
+      ...(saved.isAll ? { exceptIds: ids } : { eventIds: ids }),
+    })
       .then((now) => {
         show(typeof now === "string" ? { problem: now } : { counted: now });
       })
       .catch(() => {
         show({ problem: "The events could not be counted. We try again." });
       });
-  }, [saved, rows, filters]);
-  // The rows as they are now. One that is off the screen stays as it was when she ticked it.
-  const now = new Map(rows.map((row) => [row.id, row]));
+  }, [saved, isCountedThere, rows, filters]);
   const ticks = {
     ...saved,
     rows: saved.rows.map((row) => now.get(row.id) ?? row),
   };
   const { isAll } = ticks;
-  const isAnswered = !isAll || answer?.of === saved;
-  const problem = isAll && isAnswered ? answer?.problem : undefined;
-  const counted = isAll
+  const isAnswered = !isCountedThere || answer?.of === saved;
+  const problem = isCountedThere && isAnswered ? answer?.problem : undefined;
+  const counted = isCountedThere
     ? answer?.counted
     : countRows(ticks.rows, filters.state);
-  const number = counted?.ticked ?? total;
+  const number = isAll ? (counted?.ticked ?? total) : ticks.rows.length;
   const toAppId = target === EVERY_APP ? undefined : target;
   const resend =
     isAnswered && counted
@@ -178,9 +187,8 @@ export function EventList({
             )}
           </>
         )}
-        {/* Always here, so the question stays open when a re-read takes the ticked events off the list. */}
-        <ResendSelected
-          number={resend?.number ?? 0}
+        <ResendTicked
+          resend={number > 0 ? resend : null}
           ticked={number}
           selection={{
             filters,
@@ -193,9 +201,6 @@ export function EventList({
         />
         {number > 0 && !isAnswered && (
           <WorkingButton size="sm" isWorking workingText="Counting" />
-        )}
-        {number > 0 && resend?.whyNone && (
-          <CannotResend size="sm">{resend.whyNone}</CannotResend>
         )}
         {number > 0 && problem && (
           <span role="alert" className="text-trouble">
@@ -265,19 +270,25 @@ export function EventList({
                 <TableCell className="py-1.5 font-mono text-xs text-muted-foreground max-md:order-3 max-md:col-start-2 max-md:py-0.5">
                   {row.arrived}
                 </TableCell>
-                <TableCell className="max-w-40 truncate py-1.5 max-md:order-4 max-md:col-start-2 max-md:max-w-none max-md:py-0.5 max-md:text-xs max-md:text-muted-foreground">
+                <TableCell
+                  title={row.sender}
+                  className="max-w-36 truncate py-1.5 max-md:order-4 max-md:col-start-2 max-md:max-w-none max-md:py-0.5 max-md:text-xs max-md:text-muted-foreground"
+                >
                   {row.sender}
                   {row.type && (
                     <span className="font-mono md:hidden"> {row.type}</span>
                   )}
                 </TableCell>
-                <TableCell className="py-1.5 md:w-2/5 md:max-w-0 md:min-w-48 max-md:order-2 max-md:col-start-2 max-md:max-w-none max-md:py-0.5">
+                <TableCell className="py-1.5 md:w-2/5 md:max-w-0 md:min-w-32 max-md:order-2 max-md:col-start-2 max-md:max-w-none max-md:py-0.5">
                   <WaitingLink
                     href={row.href}
                     scroll={false}
                     className="flex items-center gap-1.5 hover:underline"
                   >
-                    <span className="truncate max-md:break-words max-md:whitespace-normal">
+                    <span
+                      title={row.title}
+                      className="truncate max-md:break-words max-md:whitespace-normal"
+                    >
                       {row.title}
                     </span>
                     {row.type && (
@@ -290,7 +301,10 @@ export function EventList({
                     )}
                   </WaitingLink>
                 </TableCell>
-                <TableCell className="max-w-56 truncate py-1.5 text-muted-foreground max-md:order-5 max-md:col-start-2 max-md:max-w-none max-md:py-0.5 max-md:text-xs">
+                <TableCell
+                  title={row.customer}
+                  className="max-w-44 truncate py-1.5 text-muted-foreground max-md:order-5 max-md:col-start-2 max-md:max-w-none max-md:py-0.5 max-md:text-xs"
+                >
                   {row.customer}
                 </TableCell>
                 <AppCells apps={apps} deliveries={row.deliveries} />

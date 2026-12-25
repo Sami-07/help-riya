@@ -8,7 +8,7 @@ import {
   prepareSearch,
   SlowSearch,
 } from "database/events";
-import { findOutageTimes } from "database/outage";
+import { findOutageApp, findOutageTimes } from "database/outage";
 import { findSearchProblem, readSearch } from "database/event-text";
 import { rules } from "database/rules";
 import { findTestBatch } from "database/test-batch";
@@ -124,14 +124,21 @@ async function EventsListed({
   const { olderThan, filters, reader, prepared, list } = await reading;
   const hasOtherFilters =
     state || app || sender || outage || batch || olderThan;
-  const [{ senders, apps }, { count, events }, perState, sent, times] =
-    await Promise.all([
-      getSendersAndApps(),
-      list,
-      countEventsByState(reader, accountId, prepared),
-      batch ? findTestBatch(prisma, accountId, batch) : null,
-      outage ? findOutageTimes(prisma, accountId, outage, timeZone) : null,
-    ]);
+  const [
+    { senders, apps },
+    { count, events },
+    perState,
+    sent,
+    times,
+    outageAppId,
+  ] = await Promise.all([
+    getSendersAndApps(),
+    list,
+    countEventsByState(reader, accountId, prepared),
+    batch ? findTestBatch(prisma, accountId, batch) : null,
+    outage ? findOutageTimes(prisma, accountId, outage, timeZone) : null,
+    outage ? findOutageApp(prisma, accountId, outage) : undefined,
+  ]);
   const left = count - events.length;
   const next = Math.min(
     MORE_AT_A_TIME,
@@ -231,6 +238,7 @@ async function EventsListed({
         total={count}
         apps={apps.map(({ id, name }) => ({ id, name }))}
         filters={filters}
+        outageAppId={outageAppId}
         openId={openId}
         emptyText={
           search

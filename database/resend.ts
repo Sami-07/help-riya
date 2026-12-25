@@ -82,19 +82,27 @@ export async function cancelResend(
 }
 
 /**
- * After "Select all": how many events are ticked, how many of them could go to one app or more, and their deliveries per
- * app, sender and state. An event that she unticked and that no longer matches is not counted anywhere.
+ * For ticks that the browser cannot count, as after "Select all": how many events are ticked, how many of them could go
+ * to one app or more, and their deliveries per app, sender and state. An event that she unticked and that no longer matches is not counted anywhere.
  */
 export async function countTicked(
   prisma: PrismaClient,
   accountId: string,
-  { filters: asked, exceptIds }: Pick<Selection, "filters" | "exceptIds">,
+  {
+    filters: asked,
+    eventIds,
+    exceptIds,
+  }: Pick<Selection, "filters" | "eventIds" | "exceptIds">,
 ) {
   const filters = await prepareSearch(prisma, accountId, asked);
   const { state } = filters;
   const counted = await Promise.all(
     groupsThatWaited(filters.outageId).map(async (waited) => {
-      const events = eventsOf(accountId, { filters, exceptIds }, waited);
+      const events = eventsOf(
+        accountId,
+        { filters, eventIds, exceptIds },
+        waited,
+      );
       const deliveries = { some: deliveriesOf({ filters }, waited) };
       const [ticked, toAnyApp, perRoute] = await Promise.all([
         inTime(prisma, filters, (tx) => tx.event.count({ where: events })),

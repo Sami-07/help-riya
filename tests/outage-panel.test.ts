@@ -14,7 +14,11 @@ import {
   findNewerAndOlder,
 } from "database/events";
 import { openQueue } from "database/open-queue";
-import { findBesideInOutage, findOutageTimes } from "database/outage";
+import {
+  findBesideInOutage,
+  findOutageApp,
+  findOutageTimes,
+} from "database/outage";
 import { findOutagePanel } from "database/outage-panel";
 import { countResendable, countTicked, resendCounted } from "database/resend";
 import { rules } from "database/rules";
@@ -326,6 +330,9 @@ test("the events that waited in an outage can go to another app as well, and no 
   const { id: otherId } = await prisma.app.findFirstOrThrow({
     where: { accountId: owner.accountId, url: other.url },
   });
+  expect(await findOutageApp(prisma, owner.accountId, outageId)).toBe(
+    owner.appId,
+  );
   const filters = { outageId, appId: owner.appId };
   const { deliveries } = await countTicked(prisma, owner.accountId, {
     filters,

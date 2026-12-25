@@ -21,6 +21,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { cancelResend, countResendable, resendCounted } from "@/lib/actions";
 import { count } from "@/lib/count";
+import { goesWithoutQuestion } from "@/lib/ticks";
 import { WorkingButton } from "./working-button";
 
 type Question = Exclude<Awaited<ReturnType<typeof countResendable>>, string>;
@@ -89,9 +90,7 @@ export function ResendSelected({
         if (typeof answer === "string") setProblem(answer);
         else {
           setQuestion(answer);
-          const [only, ...others] = answer.apps;
-          if (number === 1 && only?.count === 1 && others.length === 0)
-            send(answer.id, 1);
+          if (goesWithoutQuestion(ticked, answer.apps)) send(answer.id, 1);
           else setIsOpen(true);
         }
       } catch {
@@ -134,7 +133,7 @@ export function ResendSelected({
         <WorkingButton
           size={size}
           isWorking={isCounting || (isSending && !isOpen)}
-          workingText={number === 1 ? "Re-sending" : "Counting"}
+          workingText={ticked === 1 ? "Re-sending" : "Counting"}
           onClick={ask}
         >
           {children}

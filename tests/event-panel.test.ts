@@ -300,6 +300,61 @@ test("what was held says whether it was sent when the app answered again or afte
   );
 }, 30_000);
 
+test("a check that is answered after the owner pressed Pause does not count as what sent the held events", async () => {
+  const { app, post, panels, finished, routeTo, pause, resume } = await setUp();
+  const deliveries = async () =>
+    (await panels()).map(({ delivery }) => delivery);
+  app.switch = "failing";
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    secondsBetweenChecks: 1,
+  });
+  await post();
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  await post();
+  let isChecked = false;
+  app.answer = () => {
+    isChecked = true;
+    return { status: 200, afterMs: 3_000 };
+  };
+  await until(() => isChecked);
+  await pause();
+  await until(async () =>
+    (await deliveries()).some(({ state }) => state === "delivered"),
+  );
+  expect((await routeTo(app.url)).state).toBe("paused");
+  app.answer = undefined;
+  app.switch = "working";
+  await resume();
+  await finished();
+  const last = (await deliveries()).map(
+    ({ history }) => history.at(-1)?.words ?? "",
+  );
+  // The other one is the check itself.
+  expect(last.filter((words) => !words.includes(" try: 200 OK"))).toEqual([
+    "Sent after you pressed Resume: 200 OK",
+  ]);
+}, 30_000);
+
+test("after a pause, a try that follows one lost to a restart is the second one", async () => {
+  const { app, post, finished, lines, pause, resume } = await setUp();
+  const running = await runWorker();
+  await pause();
+  await post();
+  app.answer = () => ({ status: 200, afterMs: 60_000 });
+  await resume();
+  await until(() => app.requests.length === 1);
+  await running.kill();
+  app.answer = undefined;
+  await runWorker();
+  await finished(35_000);
+  expect(await lines()).toEqual([
+    "Arrived while you had Orders app paused. Held.",
+    "No reply recorded. Our worker restarted. Sent again.",
+    "Second try: 200 OK in N ms",
+  ]);
+}, 60_000);
+
 test("an event that is re-sent while its app is paused says why nothing follows", async () => {
   const { accountId, post, finished, onlyPanel, pause, resume } = await setUp();
   const words = async () =>

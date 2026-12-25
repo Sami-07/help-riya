@@ -5,16 +5,15 @@ import { cn } from "cn";
 import { usePathname } from "next/navigation";
 import { useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
+import { onPage } from "@/lib/menu";
 
 /** On a phone the apps and senders open below the menu, and close again on the next page. */
 export function MenuMore({ children }: { children: ReactNode }) {
   const page = usePathname();
-  const [lastPage, setLastPage] = useState(page);
-  const [isOpen, setIsOpen] = useState(false);
-  if (page !== lastPage) {
-    setLastPage(page);
-    setIsOpen(false);
-  }
+  const [saved, setMenu] = useState({ page, isOpen: false });
+  const menu = onPage(saved, page);
+  if (menu !== saved) setMenu(menu);
+  const { isOpen } = menu;
   return (
     <>
       <Button
@@ -23,7 +22,7 @@ export function MenuMore({ children }: { children: ReactNode }) {
         aria-controls="menu-more"
         className="ml-auto px-2 md:hidden"
         onClick={() => {
-          setIsOpen(!isOpen);
+          setMenu({ page, isOpen: !isOpen });
         }}
       >
         More

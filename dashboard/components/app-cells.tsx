@@ -15,7 +15,7 @@ export function AppHeads({ apps }: { apps: App[] }) {
   return apps.map(({ id, name }) => (
     <TableHead
       key={id}
-      className="h-9 max-w-40 truncate text-muted-foreground"
+      className="h-9 max-w-32 truncate text-muted-foreground"
       title={name}
     >
       → {name}

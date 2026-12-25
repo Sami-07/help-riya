@@ -56,6 +56,19 @@ export function countRows(
   };
 }
 
+/** Where "Re-send" goes until she chooses: to the app that the list is filtered by, or to that of the outage it shows. */
+export const firstTarget = (
+  filters: { appId?: string | undefined },
+  outageAppId: string | undefined,
+  apps: { id: string }[],
+) => filters.appId ?? outageAppId ?? apps[0]?.id ?? "";
+
+/** One event to one app goes out at once. With more ticked, the question tells about the ones that are left out. */
+export const goesWithoutQuestion = (
+  ticked: number,
+  apps: { count: number }[],
+) => ticked === 1 && apps.length === 1 && apps[0]?.count === 1;
+
 const list = new Intl.ListFormat("en-GB");
 
 /** How many of the ticked events a re-send takes, to one app or without it to every app, and when none, why. */
