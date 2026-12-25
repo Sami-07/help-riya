@@ -937,6 +937,80 @@ test("unticking is one save: it changes everything or nothing", async () => {
   expect(saves).toHaveLength(1);
 });
 
+test.each([
+  "all in one save",
+  "an event is being saved at that moment",
+  "more wait than fit in one save",
+  "the worker does the rest",
+])(
+  "after unticking, everything reads the same, whichever way it went (%s)",
+  async (way) => {
+    const { app, owner, worker, outages, outage } = await openFailingApp(3);
+    await worker.stop();
+    if (way === "more wait than fit in one save")
+      rules.deliveriesPerCatchUpStep = 1;
+    if (way === "the worker does the rest") rules.secondsBeforeWorkerClears = 0;
+    // As the receiver holds it while it saves an event.
+    const saving = await pool.connect();
+    try {
+      if (
+        way === "an event is being saved at that moment" ||
+        way === "the worker does the rest"
+      )
+        await saving.query('begin; select from "Route" for key share');
+      const unticked = owner.untick();
+      if (way === "an event is being saved at that moment") {
+        await until(async () => !(await owner.page()).routes[0]?.isOn);
+        // Off already, and what is still to be cleared is not told as saved for a Resume.
+        const page = await owner.page();
+        expect(page).toMatchObject({ waiting: 3, held: 0 });
+        expect(isSendingAgain(page)).toBe(false);
+        await saving.query("rollback");
+      }
+      await unticked;
+    } finally {
+      await saving.query("rollback");
+      saving.release();
+      rules.deliveriesPerCatchUpStep = 1_000;
+      rules.secondsBeforeWorkerClears = 30;
+    }
+    const sends = app.requests.length;
+    if (way === "the worker does the rest") {
+      expect((await owner.page()).waiting).toBe(3);
+      await runWorker();
+    }
+    await until(async () => (await outages()).open === null);
+    const page = await owner.page();
+    const turnedOffAt = page.routes[0]?.turnedOffAt;
+    expect(turnedOffAt).toBeInstanceOf(Date);
+    expect(page).toMatchObject({
+      state: "working",
+      waiting: 0,
+      held: 0,
+      stuck: 0,
+      last24Hours: { arrived: 3, delivered: 0, hasFailedTry: true },
+      routes: [
+        {
+          isOn: false,
+          state: "sending",
+          outageId: null,
+          heldUpTo: null,
+          jobId: null,
+          isSendingAgain: false,
+        },
+      ],
+    });
+    expect((await outages()).last24Hours).toMatchObject([
+      { id: outage.id, waited: 3, waiting: 0, delivered: 0, stuck: 0 },
+    ]);
+    for (const { deliveries } of await owner.events())
+      expect(deliveries).toMatchObject([
+        { state: "not_sent", finishedAt: turnedOffAt, outageId: outage.id },
+      ]);
+    expect(app.requests).toHaveLength(sends);
+  },
+);
+
 test("a sender is off without an error when a save goes on for longer than unticking can wait, and the worker does the rest", async () => {
   const app = apps.add();
   const owner = await openAppPage(app.url);
