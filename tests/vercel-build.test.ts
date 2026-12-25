@@ -116,7 +116,6 @@ describe.runIf(process.env.VERCEL_BUILD)("the builds for Vercel", () => {
     });
   });
 
-  /** Starts the build before the tests of its block, and returns what asks it. */
   function start(program: string) {
     let url: string;
     let child: ChildProcess;
