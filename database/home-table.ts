@@ -34,6 +34,8 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
           select: {
             id: true,
             state: true,
+            createdAt: true,
+            offs: { where: inTheDay, select: stretch },
             pauses: {
               where: inTheDay,
               select: {
@@ -58,7 +60,7 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
     apps: apps.map(
       ({ routes, outages: [open], pausedByOwnerAt, ownerPauses, ...app }) => {
         const isFailing = routes.some(({ state }) => state === "paused");
-        const rows = routes.map(({ id: routeId, sender, pauses }) => {
+        const rows = routes.map(({ id: routeId, sender, ...route }) => {
           const {
             arrived = 0,
             delivered = 0,
@@ -67,7 +69,7 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
           } = counts.find((one) => one.routeId === routeId) ?? {};
           return {
             sender,
-            parts: partsOf(pauses, ownerPauses, from),
+            parts: partsOf(route, ownerPauses, from),
             arrived,
             delivered,
             waiting,
@@ -108,6 +110,7 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
               stillStuck: outage.stillStuck,
             }))
             .toReversed(),
+          ownerPauses,
           rows,
         };
       },
@@ -116,7 +119,21 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
 }
 
 /** What the bar draws over the green, the oldest first. No two of them overlap. */
-function partsOf(pauses: Pause[], ownerPauses: Stretch[], from: Date) {
+function partsOf(
+  {
+    createdAt,
+    offs,
+    pauses,
+  }: { createdAt: Date; offs: Stretch[]; pauses: Pause[] },
+  ownerPauses: Stretch[],
+  from: Date,
+) {
+  const grey = [
+    ...(createdAt > from
+      ? [{ kind: "not_set_up" as const, startedAt: from, endedAt: createdAt }]
+      : []),
+    ...offs.map((part) => ({ kind: "off" as const, ...part })),
+  ];
   const failing = pauses
     .map(({ outageId, outage, firstFailedAt, endedAt }) => {
       // An outage never begins before the end of the one before it.
@@ -135,13 +152,45 @@ function partsOf(pauses: Pause[], ownerPauses: Stretch[], from: Date) {
         !endedAt || (endedAt > startedAt && endedAt > from),
     );
   return [
-    ...failing.map((part) => ({ kind: "failing" as const, ...part })),
-    ...ownerPauses.map((part) => ({
-      kind: "paused_by_owner" as const,
-      ...part,
-    })),
+    ...grey,
+    ...failing.flatMap((part) =>
+      outside(grey, { kind: "failing" as const, ...part }),
+    ),
+    ...ownerPauses.flatMap((part) =>
+      outside(grey, { kind: "paused_by_owner" as const, ...part }),
+    ),
   ].toSorted(
     (one, other) => one.startedAt.getTime() - other.startedAt.getTime(),
+  );
+}
+
+/** What is left of a part when these stretches are cut out of it. */
+function outside<Part extends Stretch>(stretches: Stretch[], part: Part) {
+  return stretches.reduce(
+    (left, { startedAt, endedAt }) =>
+      left.flatMap((piece) => [
+        ...(piece.startedAt < startedAt
+          ? [
+              {
+                ...piece,
+                endedAt:
+                  piece.endedAt && piece.endedAt < startedAt
+                    ? piece.endedAt
+                    : startedAt,
+              },
+            ]
+          : []),
+        ...(endedAt && (!piece.endedAt || piece.endedAt > endedAt)
+          ? [
+              {
+                ...piece,
+                startedAt:
+                  piece.startedAt > endedAt ? piece.startedAt : endedAt,
+              },
+            ]
+          : []),
+      ]),
+    [part],
   );
 }
 

@@ -35,7 +35,7 @@ const QUARTER_MS = 15 * 60_000;
 const ROW =
   "grid gap-x-3 px-3 @min-[52rem]:grid-cols-[7rem_minmax(10rem,1fr)_4rem_4.5rem_4rem_3.5rem_11rem] @min-[52rem]:items-center";
 const HATCHED =
-  "bg-[repeating-linear-gradient(135deg,var(--trouble)_0_3px,transparent_3px_7px)]";
+  "bg-track bg-[image:repeating-linear-gradient(135deg,var(--trouble)_0_3px,transparent_3px_7px)]";
 
 /** One group for each app and one row for each sender that goes to it: how its last 24 hours went. */
 export function HomeTable({
@@ -50,9 +50,9 @@ export function HomeTable({
   // Home's sentence above says that there are none.
   if (apps.length === 0) return null;
   const day = { from, to, timeZone };
-  const isPausedByOwner = apps.some(({ rows }) =>
-    rows.some(({ parts }) =>
-      parts.some(({ kind }) => kind === "paused_by_owner"),
+  const kinds = new Set(
+    apps.flatMap(({ rows }) =>
+      rows.flatMap(({ parts }) => parts.map(({ kind }) => kind)),
     ),
   );
   return (
@@ -62,8 +62,11 @@ export function HomeTable({
         <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
           <Key look="w-5 rounded-sm bg-track">delivering</Key>
           <Key look="w-2 bg-warn">every delivery failed</Key>
-          {isPausedByOwner && (
+          {kinds.has("paused_by_owner") && (
             <Key look={cn("w-5", HATCHED)}>paused by you</Key>
+          )}
+          {(kinds.has("not_set_up") || kinds.has("off")) && (
+            <Key look="w-5 rounded-sm bg-muted">not set up yet, or off</Key>
           )}
         </ul>
       </div>
@@ -172,10 +175,7 @@ function statusOf({ id, state }: App, home: Home): Status {
 }
 
 function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
-  // Each row has all the pauses of its app.
-  const pausesOver = (app.rows[0]?.parts ?? []).filter(
-    ({ kind, endedAt }) => kind === "paused_by_owner" && endedAt,
-  );
+  const pausesOver = app.ownerPauses.filter(({ endedAt }) => endedAt);
   return (
     <div className="border-b last:border-b-0">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 bg-muted/40 px-3 py-2">
@@ -302,14 +302,14 @@ function SenderRow({ app, row, day }: { app: App; row: Row; day: Day }) {
         <Arrow className="@min-[52rem]:hidden" />
       </div>
       {/* Each piece is as wide as its time. The least widths keep a short mark visible and apart from the next one. */}
-      <div className="pointer-events-none relative flex h-5 overflow-hidden rounded-sm bg-track">
+      <div className="pointer-events-none relative flex h-5 overflow-hidden rounded-sm">
         {cutBar(parts, day).map(({ ms, part }, index) =>
           part ? (
             <Mark key={index} part={part} ms={ms} day={day} rowHref={href} />
           ) : (
             <div
               key={index}
-              className="min-w-0.5 basis-0 first:min-w-0 last:min-w-0"
+              className="min-w-0.5 basis-0 bg-track first:min-w-0 last:min-w-0"
               style={{ flexGrow: ms }}
             />
           ),
@@ -344,6 +344,17 @@ function SenderRow({ app, row, day }: { app: App; row: Row; day: Day }) {
             {count(stuck)} stuck
           </span>
         </p>
+        {parts.map(
+          (part) =>
+            (part.kind === "not_set_up" || part.kind === "off") && (
+              <p key={part.startedAt.getTime()}>
+                {MARKS[part.kind].title}{" "}
+                {part.kind === "off"
+                  ? timesOf(part, day)
+                  : `until ${clock(part.endedAt, day.timeZone)}`}
+              </p>
+            ),
+        )}
         {reply && (
           <p className="flex">
             <span className="shrink-0 whitespace-pre">Last reply: </span>
@@ -377,6 +388,16 @@ const timesOf = (
     ? fromTo(startedAt, endedAt, timeZone)
     : `${clock(startedAt, timeZone)} to now`;
 
+const MARKS = {
+  failing: {
+    title: "Every delivery failed",
+    look: "bg-warn hover:brightness-110",
+  },
+  paused_by_owner: { title: "Paused by you", look: HATCHED },
+  not_set_up: { title: "Not set up yet", look: "bg-muted" },
+  off: { title: "Sender off", look: "bg-muted" },
+};
+
 /** A stretch of the bar that was not delivering. */
 function Mark({
   part,
@@ -391,9 +412,11 @@ function Mark({
 }) {
   const { startedAt, endedAt } = part;
   const isFailure = part.kind === "failing";
-  const title = isFailure ? "Every delivery failed" : "Paused by you";
-  const times = timesOf(part, day);
-  const lasted = howLong((endedAt ?? day.to).getTime() - startedAt.getTime());
+  const { title, look } = MARKS[part.kind];
+  const times =
+    part.kind === "not_set_up"
+      ? `until ${clock(part.endedAt, day.timeZone)}`
+      : `${timesOf(part, day)}, ${howLong((endedAt ?? day.to).getTime() - startedAt.getTime())}`;
   return (
     <Tooltip>
       <TooltipTrigger
@@ -403,10 +426,10 @@ function Mark({
             prefetch={false}
             // Only the panel of an outage opens on this page.
             scroll={!isFailure}
-            aria-label={`${title}, ${times}, ${lasted}`}
+            aria-label={`${title}, ${times}`}
             className={cn(
               "pointer-events-auto relative min-w-[3px] basis-0 before:absolute before:-inset-x-0.5 before:inset-y-0",
-              isFailure ? "bg-warn hover:brightness-110" : HATCHED,
+              look,
             )}
             style={{ flexGrow: ms }}
           />
@@ -414,9 +437,7 @@ function Mark({
       />
       <TooltipContent className="flex-col items-start gap-0.5">
         <span className="font-medium">{title}</span>
-        <span>
-          {times}, {lasted}
-        </span>
+        <span>{times}</span>
       </TooltipContent>
     </Tooltip>
   );

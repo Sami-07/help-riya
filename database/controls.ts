@@ -194,11 +194,13 @@ export async function turnRouteOff(
       await dropJob(tx, boss, route);
       const isPaused = route.state === "paused" || app.pausedByOwnerAt !== null;
       const { heldUpTo, pauseEndedAt } = await endPause(tx, route.id);
+      const turnedOffAt = new Date();
       const off = await tx.route.update({
         where: { id: route.id },
         data: {
           isOn: false,
-          turnedOffAt: new Date(),
+          turnedOffAt,
+          offs: { create: { startedAt: turnedOffAt } },
           jobId: null,
           heldUpTo: isPaused ? heldUpTo : route.heldUpTo,
           pauseEndedAt: isPaused ? pauseEndedAt : route.pauseEndedAt,
@@ -241,7 +243,15 @@ export async function turnRouteOn(
       await tx.route.upsert({
         where,
         create: { senderId, appId },
-        update: { isOn: true },
+        update: {
+          isOn: true,
+          offs: {
+            updateMany: {
+              where: { endedAt: null },
+              data: { endedAt: new Date() },
+            },
+          },
+        },
       });
       return true;
     });
