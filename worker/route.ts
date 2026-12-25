@@ -67,6 +67,9 @@ export async function pause(
   route: Route,
   failuresInARow: number,
 ) {
+  // The next step of a catch-up that this pause ends.
+  if (route.jobId)
+    await boss.deleteJob(DELIVERY_QUEUE, route.jobId, { db: fromPrisma(tx) });
   const pausedAt = new Date();
   const paused = await tx.route.update({
     where: { id: route.id },
