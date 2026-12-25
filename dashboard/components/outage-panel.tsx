@@ -79,10 +79,10 @@ export function OutagePanel({
             <p>{outage.waiting.toLocaleString("en-IN")} still waiting.</p>
           )}
           {outage.resentSince && <p>{outage.resentSince}</p>}
+          <CodeNote appId={app.id} code={outage.code} />
           {outage.lastReply && (
             <p>Last reply from the app: {outage.lastReply}.</p>
           )}
-          <CodeNote appId={app.id} code={outage.code} />
         </div>
         <div className="flex flex-wrap gap-2 empty:hidden">
           {resendable.length > 0 && (

@@ -18,7 +18,8 @@ export function readEvent(
   headers: Headers,
   body: Uint8Array,
 ) {
-  const bodyText = readText(body);
+  const bodyText =
+    kind === "github" && isForm(headers) ? readForm(body) : readText(body);
   const json = readJson(bodyText);
   if (json === undefined)
     return { bodyText, type: null, senderEventId: null, customerEmail: null };
@@ -82,7 +83,7 @@ export function readRepository({
     mainBranch,
     merge: {
       author,
-      message: message.slice(0, 2_000),
+      message,
       githubDeliveryId: short(senderEventId),
     },
   };
@@ -97,6 +98,16 @@ function readText(body: Uint8Array) {
   } catch {
     return null;
   }
+}
+
+const isForm = (headers: Headers) =>
+  headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() ===
+  "application/x-www-form-urlencoded";
+
+// https://docs.github.com/en/webhooks/using-webhooks/creating-webhooks: such a form has the JSON in its field `payload`.
+function readForm(body: Uint8Array) {
+  const form = readText(body);
+  return form && storable(new URLSearchParams(form).get("payload") ?? form);
 }
 
 function filled(value: unknown) {
