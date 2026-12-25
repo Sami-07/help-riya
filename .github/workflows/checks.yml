@@ -55,26 +55,7 @@ jobs:
         # Each runner starts its own Postgres.
         include:
           - part: 1
-            run: pnpm test tests/deliver.test.ts
-          - part: 2
-            run: pnpm test tests/pause.test.ts
-          - part: 3
-            run: pnpm test tests/outage.test.ts
-          # One file on two runners: the tests whose name says this, and all that do not.
-          - part: 4
-            run: pnpm test tests/app-page.test.ts -t 'lost with its worker'
-          - part: 5
-            run: pnpm test tests/app-page.test.ts -t '^(?!.*lost with its worker)'
-          - part: 6
-            run: pnpm test tests/messages.test.ts tests/test-app.test.ts
-          - part: 7
-            run: pnpm test tests/receive.test.ts tests/resend.test.ts tests/event-panel.test.ts
-          - part: 8
-            run: >-
-              pnpm test
-              --exclude tests/deliver.test.ts --exclude tests/pause.test.ts --exclude tests/outage.test.ts
-              --exclude tests/app-page.test.ts --exclude tests/messages.test.ts --exclude tests/test-app.test.ts
-              --exclude tests/receive.test.ts --exclude tests/resend.test.ts --exclude tests/event-panel.test.ts
+            run: pnpm test tests/hundred-thousand.test.ts
     env:
       DO_NOT_TRACK: "1"
     steps: *steps
