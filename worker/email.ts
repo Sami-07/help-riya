@@ -4,6 +4,7 @@ import {
   Body,
   Button,
   Container,
+  Font,
   Head,
   Heading,
   Html,
@@ -74,11 +75,27 @@ const STYLES = `:root { color-scheme: light dark; supported-color-schemes: light
   .good { color: ${DARK.good} !important; }
 }`;
 
-const FONT =
-  "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
+// The dashboard's fonts, for the few email programs that load one. Gmail does not, so what follows them are the fonts
+// of the reader's device that come closest.
+const SANS =
+  "'Schibsted Grotesk', 'Helvetica Neue', Helvetica, Arial, sans-serif";
+const MONO =
+  "'JetBrains Mono', Menlo, 'Cascadia Mono', Consolas, 'Liberation Mono', monospace";
+const WEB_FONTS = [
+  {
+    fontFamily: "JetBrains Mono",
+    url: "https://fonts.gstatic.com/s/jetbrainsmono/v24/tDbv2o-flEEny0FZhsfKu5WU4zr3E_BX0PnT8RD8yKwBNntkaToggR7BYRbKPxDcwg.woff2",
+  },
+  // Font gives its family to every element, so the last one is the one for text.
+  {
+    fontFamily: "Schibsted Grotesk",
+    url: "https://fonts.gstatic.com/s/schibstedgrotesk/v7/Jqz55SSPQuCQF3t8uOwiUL-taUTtap9Gayo.woff2",
+  },
+];
 const TEXT: CSSProperties = {
   margin: "0 0 16px",
   color: LIGHT.text,
+  fontFamily: SANS,
   fontSize: 15,
   lineHeight: "24px",
   // An app's reply can be one long word.
@@ -111,13 +128,22 @@ export function renderEmail({ kind, subject, body, link }: Email) {
         }),
         h("meta", { name: "color-scheme", content: "light dark" }),
         h("meta", { name: "supported-color-schemes", content: "light dark" }),
+        ...WEB_FONTS.map(({ fontFamily, url }) =>
+          h(Font, {
+            fontFamily,
+            fallbackFontFamily: "Arial",
+            webFont: { url, format: "woff2" },
+            // One file holds all the weights.
+            fontWeight: "400 600",
+          }),
+        ),
         h("style", null, STYLES),
       ),
       h(Preview, null, paragraphs[0] ?? subject),
       h(
         Body,
         // Body would put an inline colour on a cell that takes no class, and that cell would stay light in dark mode.
-        { className: "page", style: { margin: 0, fontFamily: FONT } },
+        { className: "page", style: { margin: 0, fontFamily: SANS } },
         h(
           Section,
           { className: "page", style: { backgroundColor: LIGHT.page } },
@@ -161,7 +187,8 @@ export function renderEmail({ kind, subject, body, link }: Email) {
                     color: LIGHT[tone],
                     fontSize: 14,
                     lineHeight: "20px",
-                    fontWeight: 500,
+                    // The dashboard has 500 here and on the button, which Arial would show as 400.
+                    fontWeight: 600,
                   },
                 },
                 h("span", { "aria-hidden": true }, "● "),
@@ -194,11 +221,12 @@ export function renderEmail({ kind, subject, body, link }: Email) {
                     backgroundColor: LIGHT.button,
                     color: LIGHT.buttonText,
                     fontSize: 14,
-                    fontWeight: 500,
+                    fontWeight: 600,
                     wordBreak: "break-word",
                   },
                 },
-                buttonText,
+                // Button puts its text in a span, where Font's rule for every element would win.
+                h("span", { style: { fontFamily: SANS } }, buttonText),
               ),
             ),
             h(
@@ -246,7 +274,7 @@ function countsTable(counts: string[]) {
             {
               className: "row text",
               width: 24,
-              style: { ...cell, fontWeight: 600 },
+              style: { ...cell, fontFamily: MONO, fontWeight: 600 },
             },
             text.slice(0, space),
           ),
