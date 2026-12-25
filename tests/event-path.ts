@@ -27,11 +27,12 @@ const receiver = createReceiver(databaseUrl);
 let served: Awaited<ReturnType<typeof serve>>;
 export let apps: Awaited<ReturnType<typeof playApps>>;
 export let resend: Awaited<ReturnType<typeof playResend>>;
-let resendPort = 0;
 export let worker: Awaited<ReturnType<typeof startWorker>> | undefined;
 
 beforeAll(async () => {
   served = await serve(receiver.fetch);
+  // One server for the whole file: the code that asks it reads the address only once, and a port that is given back between two tests can be taken.
+  resend = await playResend();
   // Nothing is ever deleted from our tables. A delete fails here, in every test.
   await pool.query(`
     create function refuse_delete() returns trigger language plpgsql as $$ begin raise 'a row was deleted'; end $$;
@@ -59,9 +60,6 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   apps = await playApps();
-  // At the same address in every test of a file, because the code that asks it reads the address only once.
-  resend = await playResend(resendPort);
-  resendPort = resend.port;
 });
 
 afterEach(async () => {
@@ -72,13 +70,14 @@ afterEach(async () => {
     await checkMessagesAgree(prisma, resend);
   } finally {
     await apps.close();
-    await resend.close();
+    resend.reset();
     await pool.query('truncate "Account" cascade; delete from pgboss.job');
   }
 });
 
 afterAll(async () => {
   await served.close();
+  await resend.close();
   await receiver.close();
   await prisma.$disconnect();
   await pool.end();

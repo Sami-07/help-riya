@@ -23,7 +23,7 @@ const refuse = (statusCode: number, name: string, message: string) => ({
  * A real HTTP server that plays Resend, after its documentation of the API, the errors and the idempotency keys. It
  * writes down what it was asked and what it sent.
  */
-export async function playResend(port = 0) {
+export async function playResend() {
   const asks: Ask[] = [];
   const sent = new Map<string, { id: string; json: string; email: Email }>();
   const resend = {
@@ -36,7 +36,14 @@ export async function playResend(port = 0) {
     /** The email goes out at once, and the answer comes later. */
     answersAfterMs: 0,
     url: "",
-    port,
+    /** Cuts off who still waits for an answer and forgets everything, but keeps its address. */
+    reset: () => {
+      server.closeAllConnections();
+      asks.length = 0;
+      sent.clear();
+      resend.answer = undefined;
+      resend.answersAfterMs = 0;
+    },
     close: async () => {
       server.closeAllConnections();
       server.close();
@@ -95,12 +102,11 @@ export async function playResend(port = 0) {
       }, answer.afterMs ?? resend.answersAfterMs);
     });
   });
-  server.listen(port, "127.0.0.1");
+  server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
   if (address === null || typeof address === "string")
     throw new Error("The server has no port");
-  resend.port = address.port;
   resend.url = `http://127.0.0.1:${String(address.port)}`;
   return resend;
 }
