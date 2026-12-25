@@ -2,6 +2,7 @@ import type {
   DeliveryState,
   Prisma,
   PrismaClient,
+  SenderKind,
 } from "./generated/client.ts";
 import { customerOf, LARGEST_BODY_NAMED, titleOf } from "./event-title.ts";
 
@@ -38,22 +39,31 @@ export async function findEvents(
       },
     }),
   ]);
+  return { count, events: await withTitles(prisma, events) };
+}
+
+/** The events, each with its title in plain words and whose it is. */
+export async function withTitles<
+  Listed extends {
+    id: string;
+    type: string | null;
+    customerEmail: string | null;
+    sender: { kind: SenderKind };
+  },
+>(prisma: PrismaClient, events: Listed[]) {
   const bodies = await prisma.$queryRaw<{ id: string; bodyText: string }[]>`
     select id, "bodyText" from "Event"
     where id = any(${events.map(({ id }) => id)}::uuid[])
       and type is not null and octet_length(body) <= ${LARGEST_BODY_NAMED}`;
   const bodyOf = new Map(bodies.map(({ id, bodyText }) => [id, bodyText]));
-  return {
-    count,
-    events: events.map((event) => {
-      const bodyText = bodyOf.get(event.id) ?? null;
-      return {
-        ...event,
-        title: titleOf(event.sender, event.type, bodyText),
-        customer: customerOf(event, bodyText),
-      };
-    }),
-  };
+  return events.map((event) => {
+    const bodyText = bodyOf.get(event.id) ?? null;
+    return {
+      ...event,
+      title: titleOf(event.sender, event.type, bodyText),
+      customer: customerOf(event, bodyText),
+    };
+  });
 }
 
 /** How many events the list would hold for each state, with the other filters left as they are. */

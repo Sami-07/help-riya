@@ -59,6 +59,11 @@ export async function endPause(tx: Transaction, routeId: string) {
       checkingSince: null,
     },
   });
+  const endedAt = new Date();
+  await tx.routePause.updateMany({
+    where: { routeId, endedAt: null },
+    data: { endedAt },
+  });
   // Read after that save: a delivery whose job came up meanwhile is waiting for the route, so it is held as well.
   const newest = await tx.delivery.findFirst({
     where: { routeId, state: "waiting" },
@@ -67,7 +72,7 @@ export async function endPause(tx: Transaction, routeId: string) {
   });
   return tx.route.update({
     where,
-    data: { heldUpTo: newest?.number ?? null, pauseEndedAt: new Date() },
+    data: { heldUpTo: newest?.number ?? null, pauseEndedAt: endedAt },
   });
 }
 

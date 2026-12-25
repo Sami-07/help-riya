@@ -124,6 +124,9 @@ export async function pause(
       checkingSince: null,
     },
   });
+  await tx.routePause.create({
+    data: { routeId: route.id, outageId: outage.id, startedAt: pausedAt },
+  });
   await queueCheck(tx, boss, paused, pausedAt);
   return paused;
 }

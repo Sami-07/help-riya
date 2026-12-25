@@ -1,0 +1,318 @@
+import { saveTimeZone } from "database/account";
+import { pauseApp, resumeApp, tryAppNow } from "database/controls";
+import { findEventPanel } from "database/event-panel";
+import { openQueue } from "database/open-queue";
+import { findOutagePanel } from "database/outage-panel";
+import { rules } from "database/rules";
+import { afterAll, expect, test } from "vitest";
+import {
+  apps,
+  pool,
+  prisma,
+  resend,
+  runWorker,
+  sendTo,
+  until,
+} from "./event-path.ts";
+import { at, lookForMessagesAt } from "./look-for-messages.ts";
+
+// As the dashboard has it.
+const queue = openQueue(pool, "pgboss");
+afterAll(() => queue.stop());
+
+const QUICK = {
+  secondsBetweenTries: [0, 0, 0, 0],
+  secondsBetweenChecks: 1,
+};
+
+const payment = (email?: string) =>
+  JSON.stringify({
+    type: "payment_intent.succeeded",
+    data: {
+      object: {
+        amount_received: 120_000,
+        currency: "inr",
+        receipt_email: email,
+      },
+    },
+  });
+
+/** An account in India with one app that fails, and the panel of its only outage. */
+async function openPanel() {
+  const app = apps.add();
+  app.switch = "failing";
+  const account = await sendTo([app.url]);
+  const { accountId } = account;
+  await saveTimeZone(prisma, accountId, "Asia/Kolkata");
+  const { id: appId } = await prisma.app.findFirstOrThrow({
+    where: { accountId },
+  });
+  const press = [prisma, queue, accountId, appId] as const;
+  const panel = async (eventsAtMost = 50) => {
+    const [{ id } = { id: "" }] = (await account.outagesOf(app.url))
+      .last24Hours;
+    const found = await findOutagePanel(
+      prisma,
+      accountId,
+      id,
+      "Asia/Kolkata",
+      eventsAtMost,
+    );
+    if (!found) throw new Error("There is no panel");
+    return found;
+  };
+  return {
+    ...account,
+    app,
+    appId,
+    panel,
+    steps: async () => (await panel()).steps.map(({ text }) => text),
+    pause: () => pauseApp(...press),
+    resume: () => resumeApp(...press),
+    tryNow: () => tryAppNow(...press),
+    isFailing: () =>
+      until(async () => (await account.outagesOf(app.url)).open !== null),
+    isOver: () =>
+      until(async () => {
+        const { open, last24Hours } = await account.outagesOf(app.url);
+        return open === null && last24Hours.length > 0;
+      }),
+  };
+}
+
+/** The time on a clock in India, 5 and a half hours ahead of UTC, without its day. */
+const inIndia = (at: Date | null | undefined) =>
+  new Date(Number(at) + 5.5 * 3_600_000).toISOString().slice(11, 16);
+
+const PAUSED =
+  "3 failed tries in a row. We paused Stripe → Orders app and started holding its events.";
+const FAILED =
+  "We tried Stripe → Orders app again. The app's reply: 500 Internal Server Error.";
+const ANSWERED =
+  "We tried Stripe → Orders app again. The app's reply: 200 OK. The events we held started going out.";
+const OVER = "Everything that waited was dealt with.";
+
+test("the panel of an outage that is over shows its four numbers, the last reply, the steps and the events", async () => {
+  const owner = await openPanel();
+  await runWorker(QUICK);
+  await owner.post(payment("asha@shop.in"));
+  await owner.isFailing();
+  const open = await owner.panel();
+  const { startedAt } = open;
+  expect(open).toMatchObject({
+    title: `Orders app: ${inIndia(startedAt)} to now`,
+    summary: "Orders app is failing.",
+    waited: 1,
+    delivered: 0,
+    message: expect.stringMatching(
+      /^If it is still failing at \d\d:\d\d, we will email you\.$/,
+    ) as string,
+  });
+  for (const email of ["asha@shop.in", undefined])
+    await owner.post(payment(email));
+  await until(async () => (await owner.steps()).includes(FAILED));
+  owner.app.switch = "working";
+  await owner.finished();
+  await owner.isOver();
+
+  const panel = await owner.panel();
+  expect(panel).toMatchObject({
+    app: { id: owner.appId, name: "Orders app" },
+    title: `Orders app: ${inIndia(startedAt)} to ${inIndia(panel.recoveredAt)}`,
+    summary: expect.stringMatching(
+      /^Orders app failed for \d+ seconds?\.$/,
+    ) as string,
+    waited: 3,
+    delivered: 3,
+    stuck: 0,
+    stillStuck: 0,
+    customers: {
+      known: 1,
+      eventsWithNoEmail: 1,
+      sentence:
+        "3 events waited. They belong to at least 1 customer. 1 event has no email, so we can't tell whose it is.",
+    },
+    lastReply: "500 Internal Server Error",
+    message:
+      "No email was sent about it, because it ended before your 30 minutes were up.",
+  });
+  const steps = await owner.steps();
+  expect(steps[0]).toBe(PAUSED);
+  expect(steps.slice(1, -2).every((text) => text === FAILED)).toBe(true);
+  expect(steps.slice(-2)).toEqual([ANSWERED, OVER]);
+  expect(panel.events).toMatchObject([
+    {
+      title: "Payment of ₹1,200 succeeded",
+      customer: "asha@shop.in",
+      delivery: { state: "delivered" },
+    },
+    { customer: "asha@shop.in" },
+    { customer: "no email in this event" },
+  ]);
+  const [first] = panel.events;
+  expect(
+    await findEventPanel(prisma, owner.accountId, first?.id ?? "", "UTC"),
+  ).toMatchObject({ id: first?.id });
+
+  // The numbers stay whole when only the first events are read.
+  const short = await owner.panel(2);
+  expect(short).toMatchObject({ waited: 3, customers: panel.customers });
+  expect(short.events).toEqual(panel.events.slice(0, 2));
+
+  const stranger = await sendTo([]);
+  expect(
+    await findOutagePanel(prisma, stranger.accountId, panel.id, "UTC", 50),
+  ).toBeNull();
+}, 30_000);
+
+test("what the owner pressed during an outage is among its steps, in time order", async () => {
+  const owner = await openPanel();
+  await runWorker({ ...QUICK, secondsBetweenChecks: 600 });
+  await owner.post();
+  await owner.isFailing();
+  await owner.tryNow();
+  await until(async () => (await owner.steps()).length === 3);
+  await owner.pause();
+  expect((await owner.panel()).message).toBe("");
+  await owner.resume();
+  // It is still broken, so we pause it again.
+  await until(async () => (await owner.steps()).length === 6);
+  owner.app.switch = "working";
+  await owner.resume();
+  await owner.finished();
+  await owner.isOver();
+  // This press is after the outage.
+  await owner.pause();
+  await owner.resume();
+
+  const RESUMED = "You pressed Resume. The events we held started going out.";
+  expect(await owner.steps()).toEqual([
+    PAUSED,
+    "You pressed Try now.",
+    FAILED,
+    "You paused Orders app, and we stopped sending to it.",
+    RESUMED,
+    PAUSED,
+    RESUMED,
+    OVER,
+  ]);
+  const times = (await owner.panel()).steps.map(({ at }) => at.getTime());
+  expect(times).toEqual(times.toSorted((one, other) => one - other));
+}, 30_000);
+
+test("each time we stopped trying is a step", async () => {
+  const owner = await openPanel();
+  await runWorker({ ...QUICK, checkingStopsAfterSeconds: 2 });
+  await owner.post();
+  await owner.isFailing();
+  const stops = async () =>
+    (await owner.steps()).filter((text) =>
+      /^Stripe → Orders app had failed for \d seconds, so we stopped trying\. Its events are saved\.$/.test(
+        text,
+      ),
+    ).length;
+  await until(async () => (await stops()) === 1);
+  await owner.tryNow();
+  await until(async () => (await stops()) === 2);
+  owner.app.switch = "working";
+  await owner.resume();
+  await owner.finished();
+  await owner.isOver();
+  expect(await stops()).toBe(2);
+}, 30_000);
+
+const MINUTE = 60_000;
+const refused = () => ({
+  status: 429,
+  body: {
+    statusCode: 429,
+    name: "daily_quota_exceeded",
+    message: "You have exceeded your daily email sending quota.",
+  },
+});
+
+test.each([
+  {
+    why: "it was emailed",
+    says: "We emailed you at FAILING, and again at WORKING when it was working.",
+  },
+  {
+    why: "the login has no real inbox",
+    hasRealInbox: false,
+    says: "No email was sent, because this login has no real inbox. The message from FAILING is in Messages.",
+  },
+  {
+    why: "the limit was reached",
+    emailsPerAccount: 0,
+    says: "No email was sent, because the limit of 0 emails in 24 hours was reached. The message from FAILING is in Messages.",
+  },
+  {
+    why: "Resend refused it",
+    answer: refused,
+    says: "The email could not be sent. The message from FAILING is in Messages.",
+  },
+])(
+  "the panel says whether the owner was emailed: $why",
+  async ({
+    hasRealInbox = true,
+    emailsPerAccount = rules.emailsPerAccount,
+    answer,
+    says,
+  }) => {
+    const owner = await openPanel();
+    await prisma.account.update({
+      where: { id: owner.accountId },
+      data: { hasRealInbox },
+    });
+    await runWorker(QUICK);
+    await owner.post();
+    await owner.isFailing();
+    const failingAt = Number((await owner.panel()).startedAt) + 31 * MINUTE;
+    const workingAt = failingAt + 2 * MINUTE;
+    const real = rules.emailsPerAccount;
+    rules.emailsPerAccount = emailsPerAccount;
+    resend.answer = answer;
+    try {
+      await lookForMessagesAt(failingAt);
+      owner.app.switch = "working";
+      await owner.isOver();
+      await lookForMessagesAt(workingAt);
+      expect(await owner.messages()).toHaveLength(2);
+      const { message } = await at(workingAt, owner.panel);
+      expect(message.replaceAll("yesterday ", "")).toBe(
+        says
+          .replace("FAILING", inIndia(new Date(failingAt)))
+          .replace("WORKING", inIndia(new Date(workingAt))),
+      );
+    } finally {
+      rules.emailsPerAccount = real;
+      resend.answer = undefined;
+    }
+  },
+  30_000,
+);
+
+test("the panel says that no email was sent because the owner had paused the app when it was due", async () => {
+  const owner = await openPanel();
+  await runWorker(QUICK);
+  await owner.post();
+  await owner.isFailing();
+  await owner.pause();
+  const { secondsPerMinuteOfWait } = rules;
+  // Her 30 minutes take 3 seconds here, and the pause lasts longer.
+  rules.secondsPerMinuteOfWait = 0.1;
+  try {
+    const { pausedAt } = await prisma.outage.findFirstOrThrow({
+      where: { appId: owner.appId },
+    });
+    await until(() => Date.now() > pausedAt.getTime() + 3_500);
+    owner.app.switch = "working";
+    await owner.resume();
+    await owner.isOver();
+    expect((await owner.panel()).message).toBe(
+      "No email was sent about it, because you had paused Orders app.",
+    );
+  } finally {
+    rules.secondsPerMinuteOfWait = secondsPerMinuteOfWait;
+  }
+}, 30_000);

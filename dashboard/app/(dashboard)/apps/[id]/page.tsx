@@ -46,7 +46,9 @@ export default keepLastGood(async function AppPage({
     sender,
     route: app.routes.find(({ senderId }) => senderId === sender.id),
   }));
-  const { last24Hours: outages } = await findOutages(prisma, accountId, app.id);
+  const outages = (await findOutages(prisma, accountId)).filter(
+    (outage) => outage.app.id === app.id,
+  );
   // Read here and not in a component below, where `keepLastGood` would not see it fail.
   const receipts =
     app.testAppSwitch && (await listReceipts(prisma, accountId, app.id, limit));
@@ -121,7 +123,7 @@ export default keepLastGood(async function AppPage({
                   {outages.map((outage) => (
                     <TableRow key={outage.id}>
                       <TableCell className="px-3 py-1.5 font-mono text-xs whitespace-normal">
-                        {fromTo(outage.startedAt, outage.endedAt, timeZone)}
+                        {fromTo(outage.startedAt, outage.recoveredAt, timeZone)}
                       </TableCell>
                       <TableCell className="px-3 py-1.5 whitespace-normal">
                         {howLong(outage.lastedMs)}

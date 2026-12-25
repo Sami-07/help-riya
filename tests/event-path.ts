@@ -4,7 +4,7 @@ import { createPrisma, type SenderKind } from "database/client";
 import { findApp } from "database/app";
 import { findEvent } from "database/event";
 import { findMessages } from "database/message";
-import { findOutages } from "database/outage";
+import { findOutage, findOutages } from "database/outage";
 import type { rules } from "database/rules";
 import pg from "pg";
 import { createReceiver } from "receiver/receive";
@@ -48,6 +48,7 @@ beforeAll(async () => {
       "Outage",
       "EarlierRun",
       "Message",
+      "RoutePause",
     ]
       .map(
         (table) =>
@@ -152,9 +153,22 @@ export async function sendTo(urls: string[], kind: SenderKind = "stripe") {
     accountId: account.id,
     post,
     events,
-    /** The outages of the app with this URL, as Home will show them. */
-    outagesOf: async (url: string) =>
-      findOutages(prisma, account.id, (await appAt(url)).id),
+    /** The outages of the app with this URL, each as its panel will show it. */
+    outagesOf: async (url: string) => {
+      const { id: appId } = await appAt(url);
+      const found = await findOutages(prisma, account.id);
+      const last24Hours = await Promise.all(
+        found
+          .filter(({ app }) => app.id === appId)
+          .map(async ({ id }) => {
+            const outage = await findOutage(prisma, account.id, id);
+            if (!outage) throw new Error("The outage is gone");
+            return outage;
+          }),
+      );
+      const open = last24Hours.find(({ endedAt }) => endedAt === null) ?? null;
+      return { open, last24Hours };
+    },
     /** The account's messages, the newest first, as the Messages page will show them. */
     messages: async () => (await findMessages(prisma, account.id)).messages,
     /** Adds a second sender, which goes to the same apps, and returns what posts its events. */
