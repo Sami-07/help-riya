@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { findApp } from "database/app";
 import {
@@ -9,6 +10,7 @@ import {
 import { findHome } from "database/home";
 import { findHomeTable } from "database/home-table";
 import { openQueue } from "database/open-queue";
+import { countResendable, resendDeliveries } from "database/resend";
 import { afterAll, expect, test, vi } from "vitest";
 import { apps, pool, prisma, runWorker, sendTo, until } from "./event-path.ts";
 
@@ -47,6 +49,14 @@ async function openHome(...urls: string[]) {
     resume: () => resumeApp(...press),
     untick: (senderId: string) => turnRouteOff(...press, senderId),
     tick: (senderId: string) => turnRouteOn(...press, senderId),
+    resendAll: async () => {
+      const { deliveryIds, askedAt } = await countResendable(
+        prisma,
+        accountId,
+        { filters: { state: "stuck", appId } },
+      );
+      await resendDeliveries(prisma, queue, accountId, deliveryIds, askedAt);
+    },
   };
 }
 
@@ -121,6 +131,7 @@ test("an amber mark begins when the app's failure did, and a sender that failed 
     {
       state: "failing",
       since: open?.startedAt,
+      failures: [{ outageId: open?.id, endedAt: null, waited: 2, waiting: 2 }],
       rows: [
         { parts: [stripe], arrived: 1, waiting: 1, delivered: 0 },
         { parts: [shopify], arrived: 1, waiting: 1, delivered: 0 },
@@ -128,6 +139,7 @@ test("an amber mark begins when the app's failure did, and a sender that failed 
     },
     {
       ...WORKING,
+      failures: [],
       rows: [
         { parts: [], arrived: 1, delivered: 1, waiting: 0 },
         { parts: [], arrived: 1, delivered: 1, waiting: 0 },
@@ -219,9 +231,114 @@ test("an app that failed 6 times has 6 marks, each with the times that Home tell
   for (const { overAt, pausesEndedAt } of outages)
     expect(Number(pausesEndedAt) - Number(overAt)).toBeLessThan(2_000);
   expect(marks).toHaveLength(6);
-  expect((await owner.table()).apps).toMatchObject([
-    { ...WORKING, rows: [{ parts: marks, arrived: 6, delivered: 6 }] },
+  const [table] = (await owner.table()).apps;
+  expect(table).toMatchObject({
+    ...WORKING,
+    rows: [{ parts: marks, arrived: 6, delivered: 6 }],
+  });
+  expect(table?.failures).toEqual(
+    outages.map(({ id, startedAt, overAt }) => ({
+      outageId: id,
+      startedAt,
+      endedAt: overAt,
+      waited: 1,
+      delivered: 1,
+      waiting: 0,
+      stuck: 0,
+      stillStuck: 0,
+    })),
+  );
+}, 30_000);
+
+test("the label of a failure tells how many of its events are stuck, and whether they still need her", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openHome(app.url);
+  await runWorker({ ...QUICK, secondsBetweenTries: [1, 1, 1, 1] });
+  const state = async () => (await owner.routeTo(app.url)).state;
+  await owner.post("bad");
+  await expect.poll(state, POLL).toBe("paused");
+  await owner.post("good");
+  const failures = async () => (await owner.table()).apps[0]?.failures;
+  expect(await failures()).toMatchObject([
+    { endedAt: null, waited: 2, waiting: 2, delivered: 0, stuck: 0 },
   ]);
+
+  app.answer = ({ body }) => ({
+    status: body.toString() === "bad" ? 500 : 200,
+  });
+  const open = async () => (await owner.outagesOf(app.url)).open;
+  await until(async () => (await open())?.delivered === 1);
+  // A success between its failures keeps the route from being paused again.
+  while (await open()) {
+    await owner.post("good");
+    await sleep(200);
+  }
+  await owner.finished();
+  const over = { waited: 2, waiting: 0, delivered: 1, stuck: 1 };
+  expect(await failures()).toMatchObject([{ ...over, stillStuck: 1 }]);
+
+  app.answer = undefined;
+  app.switch = "working";
+  await owner.resendAll();
+  await owner.finished();
+  expect(await failures()).toMatchObject([{ ...over, stillStuck: 0 }]);
+}, 30_000);
+
+test("failures that were over before their pauses were kept get their marks from the tries", async () => {
+  const app = apps.add();
+  const owner = await openHome(app.url);
+  await runWorker(QUICK);
+  const route = () => owner.routeTo(app.url);
+  const isPaused = async (pauseNumber: number) => {
+    await expect
+      .poll(route, POLL)
+      .toMatchObject({ state: "paused", pauseNumber });
+  };
+  const recover = async () => {
+    app.switch = "working";
+    await owner.finished();
+    await expect
+      .poll(async () => (await owner.outagesOf(app.url)).open, POLL)
+      .toBeUndefined();
+  };
+  app.switch = "failing";
+  await owner.post();
+  await isPaused(1);
+  await recover();
+  app.switch = "failing";
+  await owner.post();
+  await isPaused(2);
+  await owner.resume();
+  await isPaused(3);
+  await recover();
+  const parts = async () => (await owner.table()).apps[0]?.rows[0]?.parts ?? [];
+  const kept = await parts();
+  expect(kept).toHaveLength(3);
+
+  // As it was before the table was there.
+  await pool.query('truncate "RoutePause"');
+  expect(await parts()).toEqual([]);
+  const migration = readFileSync(
+    new URL(
+      "../database/prisma/migrations/20261226190000_earlier_pauses/migration.sql",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  await pool.query(migration);
+  const found = await parts();
+  expect(found.map(({ kind }) => kind)).toEqual(kept.map(({ kind }) => kind));
+  // The try has the time of the reply, and the pause was saved moments after it.
+  for (const [index, { startedAt, endedAt }] of kept.entries()) {
+    const start = Number(found[index]?.startedAt) - Number(startedAt);
+    const end = Number(found[index]?.endedAt) - Number(endedAt);
+    expect(Math.abs(start)).toBeLessThan(1_000);
+    expect(Math.abs(end)).toBeLessThan(1_000);
+  }
+  // A pause that has its row does not get a second one.
+  await pool.query(migration);
+  expect(await parts()).toEqual(found);
 }, 30_000);
 
 test("each pause by the owner is a hatched part on every row of that app, the ones that ended and the one still on", async () => {
@@ -280,9 +397,11 @@ test("a pause by the owner in the middle of a failure ends the amber mark, as no
   expect(Number(pausedAt)).toBeGreaterThan(Number(failedAt));
   const failing = { kind: "failing", startedAt: failedAt, endedAt: pausedAt };
   const byOwner = { kind: "paused_by_owner", startedAt: pausedAt };
+  const failure = { startedAt: failedAt, waited: 1 };
   expect((await owner.table()).apps).toMatchObject([
     {
       state: "paused_by_owner",
+      failures: [{ ...failure, endedAt: pausedAt, waiting: 1 }],
       rows: [{ parts: [failing, { ...byOwner, endedAt: null }] }],
     },
   ]);
@@ -290,9 +409,11 @@ test("a pause by the owner in the middle of a failure ends the amber mark, as no
   app.switch = "working";
   await owner.resume();
   await owner.finished();
+  const [over] = (await owner.outagesOf(app.url)).last24Hours;
   expect((await owner.table()).apps).toMatchObject([
     {
       ...WORKING,
+      failures: [{ ...failure, endedAt: over?.overAt, delivered: 1 }],
       rows: [
         { parts: [failing, { ...byOwner, endedAt: expect.any(Date) as Date }] },
       ],
@@ -413,7 +534,7 @@ test("the counts are of the events that arrived in exactly the last 24 hours", a
   ).toMatchObject({ replyCode: 200 });
 });
 
-test("an event that got stuck longer ago is still in Stuck, as Home still says that it needs her", async () => {
+test("Stuck counts the last 24 hours like the other three, also while Home still says that an older event needs her", async () => {
   const app = apps.add();
   app.switch = "failing";
   const owner = await openHome(app.url);
@@ -423,14 +544,15 @@ test("an event that got stuck longer ago is still in Stuck, as Home still says t
   });
   await owner.post();
   await owner.finished();
-  const inThirtyHours = Date.now() + 30 * 60 * MINUTE;
-  const home = await at(inThirtyHours, () =>
+  const arrivedAt = Number((await owner.events())[0]?.receivedAt);
+  const stuckAt = async (time: number) =>
+    (await at(time, owner.table)).apps[0]?.rows[0]?.stuck;
+  expect(await stuckAt(arrivedAt + DAY)).toBe(1);
+  expect(await stuckAt(arrivedAt + DAY + 1)).toBe(0);
+  const home = await at(arrivedAt + DAY + 1, () =>
     findHome(prisma, owner.accountId, null),
   );
   expect(home.needsYou).toMatchObject([{ kind: "stuck", stuck: 1 }]);
-  expect((await at(inThirtyHours, owner.table)).apps).toMatchObject([
-    { rows: [{ arrived: 0, delivered: 0, waiting: 0, stuck: 1 }] },
-  ]);
 });
 
 test("a day of 28,780 deliveries after thousands of older ones is counted exactly, and in less than 2 seconds", async () => {
