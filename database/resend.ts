@@ -109,13 +109,21 @@ function resendStep(
         for no key update of route`;
       const routesOn = routes.filter(({ isOn }) => isOn).map(({ id }) => id);
 
+      // The outage it waited in keeps how it ended there. The new run may wait in another one.
+      await tx.$executeRaw`
+        insert into "WaitedRun" ("deliveryId", resend, "outageId", state, "finishedAt")
+        select id, coalesce(cardinality("resentAt"), 0), "outageId", state, "finishedAt"
+        from "Delivery"
+        where id = any(${deliveryIds}::uuid[]) and "routeId" = any(${routesOn}::uuid[]) and state <> 'waiting'
+          and "outageId" is not null`;
       const now = new Date();
       const queued = await tx.$queryRaw<
         { id: string; number: number; appId: string; jobId: string }[]
       >`
         update "Delivery"
         set state = 'waiting', "triesLeft" = ${rules.triesPerDelivery}, "nextTryAt" = ${now}, "finishedAt" = null,
-          "resentAt" = "resentAt" || ${now}::timestamptz(3), "jobId" = gen_random_uuid()
+          "resentAt" = "resentAt" || ${now}::timestamptz(3), "jobId" = gen_random_uuid(),
+          "outageId" = null
         where id = any(${deliveryIds}::uuid[]) and "routeId" = any(${routesOn}::uuid[]) and state <> 'waiting'
         returning id, number, "appId", "jobId"`;
       await boss.insert(

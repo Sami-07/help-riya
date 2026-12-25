@@ -55,7 +55,7 @@ test("the list holds the account's events, newest first, and never another accou
   expect(list.count).toBe(2);
   expect(list.events[0]).toMatchObject({
     receivedAt: expect.any(Date) as Date,
-    sender: { kind: "stripe", name: "A sender" },
+    sender: { kind: "stripe", name: "Stripe" },
     customerEmail: "asha@example.com",
     deliveries: [
       { state: "delivered", appId: riya.ordersId },

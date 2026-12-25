@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { findEvents, type EventFilters } from "database/events";
 import { openQueue } from "database/open-queue";
+import { findOutage } from "database/outage";
 import {
   countResendable,
   resendDeliveries,
@@ -157,7 +159,7 @@ test("300 events are re-sent in one step, and each app gets each of them exactly
     await Promise.all(Array.from({ length: 10 }, () => post()));
   await finished(30_000);
 
-  expect(await counts(accountId)).toEqual(Array(5).fill(["An app", 60]));
+  expect(await counts(accountId)).toEqual(Array(5).fill(["Orders app", 60]));
   const started = Date.now();
   expect(await askAndResend(accountId)).toBe(300);
   console.log(`Re-sending 300 took ${String(Date.now() - started)} ms`);
@@ -322,9 +324,125 @@ test("a Not sent event can be re-sent only while its route is on", async () => {
   expect(await resend(accountId, [delivery.id])).toBe(0);
   expect((await onlyDelivery()).delivery.state).toBe("not_sent");
   await turn(true);
-  expect(await counts(accountId)).toEqual([["An app", 1]]);
+  expect(await counts(accountId)).toEqual([["Orders app", 1]]);
   expect(await resend(accountId, [delivery.id])).toBe(1);
   await finished();
   expect(app.requests).toHaveLength(1);
   expect((await onlyDelivery()).delivery.state).toBe("delivered");
 });
+
+/** The event "bad" pauses its route, a check with "good" ends the pause, and then "bad" gets Stuck by itself. */
+async function getStuckInOutage({
+  post,
+  onlyRoute,
+  stateOfBad,
+}: {
+  post: (body: string) => Promise<void>;
+  onlyRoute: () => Promise<{ state: string }>;
+  stateOfBad: () => Promise<string | undefined>;
+}) {
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 1,
+  });
+  await post("bad");
+  await until(async () => (await onlyRoute()).state === "paused");
+  await post("good");
+  await until(async () => (await onlyRoute()).state === "sending");
+  // A success between its failures keeps the route from being paused again.
+  while ((await stateOfBad()) === "waiting") {
+    await post("good");
+    await sleep(200);
+  }
+  expect(await stateOfBad()).toBe("stuck");
+}
+
+test("a Stuck event that is re-sent and held in a later outage leaves the record of the old outage as it was", async () => {
+  const app = apps.add();
+  app.answer = ({ body }) => ({
+    status: body.toString() === "bad" ? 500 : 200,
+  });
+  const { accountId, post, events, finished, routeTo, outagesOf } =
+    await sendTo([app.url]);
+  const bad = async () => (await events())[0]?.deliveries[0];
+  await getStuckInOutage({
+    post,
+    onlyRoute: () => routeTo(app.url),
+    stateOfBad: async () => (await bad())?.state,
+  });
+  await finished();
+  await until(async () => (await outagesOf(app.url)).open === null);
+  const [old] = (await outagesOf(app.url)).last24Hours;
+  const { id: oldId = "", waited } = old ?? {};
+  const before = await findOutage(prisma, accountId, oldId);
+  expect(before).toMatchObject({ waited: 2, delivered: 1, stuck: 1 });
+  expect(waited).toBe(2);
+  expect(before?.steps[0]?.text).toContain("3 failed tries in a row");
+
+  expect(await resend(accountId, [(await bad())?.id ?? ""])).toBe(1);
+  expect(await findOutage(prisma, accountId, oldId)).toEqual(before);
+  await until(async () => (await outagesOf(app.url)).open !== null);
+  const { open: later } = await outagesOf(app.url);
+  const resentAt = Number((await bad())?.resentAt[0]);
+  expect(later).toMatchObject({ waited: 1, waiting: 1, stuck: 0 });
+  expect(Number(later?.startedAt)).toBeGreaterThanOrEqual(resentAt);
+  expect(Number(later?.steps[0]?.at)).toBeGreaterThanOrEqual(resentAt);
+  expect(await findOutage(prisma, accountId, oldId)).toEqual(before);
+
+  app.answer = undefined;
+  await finished();
+  await until(async () => (await outagesOf(app.url)).open === null);
+  expect((await outagesOf(app.url)).last24Hours).toMatchObject([
+    { id: later?.id, waited: 1, delivered: 1, stuck: 0 },
+    { id: oldId, waited: 2, delivered: 1, stuck: 1 },
+  ]);
+  expect(await findOutage(prisma, accountId, oldId)).toEqual(before);
+}, 30_000);
+
+test("a Stuck event that is re-sent and held again in the same open outage counts once in it", async () => {
+  const app = apps.add();
+  const failing = new Set(["bad", "from Shopify"]);
+  app.answer = ({ body }) => ({
+    status: failing.has(body.toString()) ? 500 : 200,
+  });
+  const { accountId, post, addPoster, events, finished, routesTo, outagesOf } =
+    await sendTo([app.url]);
+  const postFromShopify = await addPoster("shopify");
+  const stripeRoute = async () => {
+    const [route] = await routesTo(app.url);
+    if (!route) throw new Error("There is no route");
+    return route;
+  };
+  const bad = async () => (await events())[1]?.deliveries[0];
+  // Shopify's route is paused all along, which keeps the outage open.
+  await postFromShopify("from Shopify");
+  await getStuckInOutage({
+    post,
+    onlyRoute: stripeRoute,
+    stateOfBad: async () => (await bad())?.state,
+  });
+  const { open } = await outagesOf(app.url);
+  expect(open).toMatchObject({ waited: 3, waiting: 1, delivered: 1, stuck: 1 });
+
+  expect(await resend(accountId, [(await bad())?.id ?? ""])).toBe(1);
+  await until(async () => (await stripeRoute()).state === "paused");
+  const again = (await outagesOf(app.url)).open;
+  expect(again).toMatchObject({
+    id: open?.id,
+    waited: 3,
+    waiting: 2,
+    delivered: 1,
+    stuck: 0,
+  });
+  // Both times that "bad" paused its route are told.
+  expect(
+    again?.steps.filter(({ text }) => text.includes("We paused Stripe")),
+  ).toHaveLength(2);
+
+  failing.clear();
+  await finished();
+  await until(async () => (await outagesOf(app.url)).open === null);
+  expect((await outagesOf(app.url)).last24Hours).toMatchObject([
+    { id: open?.id, waited: 3, delivered: 3, stuck: 0 },
+  ]);
+}, 30_000);
