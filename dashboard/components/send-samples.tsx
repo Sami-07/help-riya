@@ -57,7 +57,7 @@ export function SendSamples({
   const [senderId, setSenderId] = useState(senders[0].id);
   const [sample, setSample] = useState<SampleEvent>();
   const [howMany, setHowMany] = useState<(typeof HOW_MANY)[number]>(1);
-  const [isAsking, setIsAsking] = useState(false);
+  const [asking, setAsking] = useState<"first" | "again">();
   // Not a transition: React would hold back what the page reads meanwhile until the send is over.
   const [press, setPress] = useState<{
     batchId: string;
@@ -79,12 +79,12 @@ export function SendSamples({
   const problem = isOfPress ? undefined : press?.problem;
   const isLastShown =
     !press || isOfPress || (press.isOver && last?.id !== press.before);
-  const isQuestionOpen = isAsking && ownApps.length > 0;
+  const isQuestionOpen = asking !== undefined && ownApps.length > 0;
 
   const send = async () => {
     if (!chosen) return;
     const started = { batchId: crypto.randomUUID(), before: last?.id };
-    setIsAsking(false);
+    setAsking(undefined);
     setPress({ ...started, isOver: false });
     let status: number | undefined;
     try {
@@ -108,7 +108,7 @@ export function SendSamples({
     setPress({ ...started, isOver: true, problem });
     startReading(() => {
       router.refresh();
-      setIsAsking(status === APPS_CHANGED);
+      if (status === APPS_CHANGED) setAsking("again");
     });
   };
 
@@ -169,14 +169,19 @@ export function SendSamples({
           isWorking={isSending || isReading || isUnderWay}
           workingText="Sending"
           onClick={() => {
-            if (ownApps.length > 0) setIsAsking(true);
+            if (ownApps.length > 0) setAsking("first");
             else void send();
           }}
         >
           Send
         </WorkingButton>
       </div>
-      <Dialog open={isQuestionOpen} onOpenChange={setIsAsking}>
+      <Dialog
+        open={isQuestionOpen}
+        onOpenChange={(isOpen) => {
+          if (!isOpen) setAsking(undefined);
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle className="pr-8 leading-snug break-words">
@@ -192,7 +197,7 @@ export function SendSamples({
               until it accepts one again.
             </DialogDescription>
           </DialogHeader>
-          {warning}
+          {asking === "again" && warning}
           <DialogFooter>
             <DialogClose render={<Button variant="outline" />}>
               Cancel
@@ -203,7 +208,7 @@ export function SendSamples({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      {!isQuestionOpen && warning}
+      {!(isQuestionOpen && asking === "again") && warning}
       {last && !problem && (
         <div className={cn(!isLastShown && "invisible")}>
           <Result
