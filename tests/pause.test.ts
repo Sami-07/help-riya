@@ -284,7 +284,10 @@ test("a late failure on a route that is sending again gives its event a fresh 5 
   await until(async () => (await routeTo(app.url)).state === "paused");
   app.answer = undefined;
   await until(async () => (await routeTo(app.url)).state === "sending");
-  expect(app.open).toBe(1);
+  // Not the app's open requests: the held events are going out again by now.
+  expect((await events())[0]?.deliveries[0]?.tries).toMatchObject([
+    { outcome: null },
+  ]);
   await finished();
 
   const [late] = (await events()).map(({ deliveries: [one] }) => one);
