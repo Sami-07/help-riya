@@ -61,7 +61,7 @@ export default keepLastGood(async function AppPage({
   // An app that is Working can still have events of its outage to send.
   const code =
     app.state !== "working" && openOutage
-      ? await findCodeLine(prisma, accountId, openOutage.id, "failingSince")
+      ? await findCodeLine(prisma, accountId, openOutage.id)
       : null;
   return (
     <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_20rem]">

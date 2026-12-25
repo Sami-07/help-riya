@@ -98,20 +98,19 @@ export async function unlinkRepository(
   });
 }
 
-/** What to show about the code merged before an outage of the account, counted back from the start that is shown with it. */
+/** What to show about the code merged before an outage of the account, counted back from its first failed try. */
 export async function findCodeLine(
   prisma: PrismaClient,
   accountId: string,
   outageId: string,
-  start: "startedAt" | "failingSince",
 ) {
   const outage = await prisma.outage.findUnique({
     where: { id: outageId, app: { accountId } },
     include: { app: { include: { repository: true } } },
   });
   if (!outage) return null;
-  const startedAt = outage[start];
-  const { repository } = outage.app;
+  const { startedAt, app } = outage;
+  const { repository } = app;
   if (!repository)
     return {
       ...tellCode(startedAt, null),
@@ -132,7 +131,7 @@ export async function findCodeLine(
   return tellCode(startedAt, { ...repository, merges });
 }
 
-/** The words for the merges of the 24 hours before a start, the newest first, or for an app that is not linked. */
+/** The words for the merges of the 24 hours before an outage, the newest first, or for an app that is not linked. */
 export function tellCode(
   startedAt: Date,
   repository: {
