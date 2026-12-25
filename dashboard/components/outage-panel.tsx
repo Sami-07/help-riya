@@ -1,6 +1,5 @@
 import type { findOutagePanel } from "database/outage-panel";
 import { cn } from "cn";
-import Link from "next/link";
 import type { ComponentProps } from "react";
 import { buttonVariants } from "@/components/ui/button";
 import {
@@ -13,7 +12,7 @@ import { SHOWN_AT_A_TIME } from "@/lib/events-address";
 import { homeHref } from "@/lib/home-address";
 import { when } from "@/lib/when";
 import { CodeNote } from "./code-note";
-import { LinkSpinner } from "./link-spinner";
+import { WaitingLink } from "./waiting-link";
 import { ResendSelected } from "./resend-selected";
 import { SidePanel } from "./side-panel";
 import { StateWord } from "./state-word";
@@ -127,11 +126,10 @@ export function OutagePanel({
           <ul className="divide-y border-y text-xs">
             {events.map((event) => (
               <li key={event.id}>
-                <Link
+                <WaitingLink
                   href={homeHref({ outage: id, show, event: event.id })}
-                  prefetch={false}
                   scroll={false}
-                  className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-0.5 py-1.5 hover:bg-muted/50 sm:grid-cols-[auto_minmax(0,1fr)_minmax(0,10rem)_auto]"
+                  className="relative grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-0.5 py-1.5 hover:bg-muted/50 sm:grid-cols-[auto_minmax(0,1fr)_minmax(0,10rem)_auto] [&>svg]:absolute [&>svg]:top-2 [&>svg]:-left-3.5"
                 >
                   <time
                     dateTime={event.receivedAt.toISOString()}
@@ -149,15 +147,14 @@ export function OutagePanel({
                       isSendingAgain={event.isSendingAgain}
                     />
                   </span>
-                </Link>
+                </WaitingLink>
               </li>
             ))}
           </ul>
           {left > 0 && (
-            <Link
+            <WaitingLink
               href={homeHref({ outage: id, show: show + SHOWN_AT_A_TIME })}
               replace
-              prefetch={false}
               scroll={false}
               className={cn(
                 buttonVariants({ variant: "outline", size: "sm" }),
@@ -167,8 +164,7 @@ export function OutagePanel({
               {left > SHOWN_AT_A_TIME
                 ? `Show ${String(SHOWN_AT_A_TIME)} older of the ${left.toLocaleString("en-IN")} left`
                 : `Show the ${String(left)} older`}
-              <LinkSpinner />
-            </Link>
+            </WaitingLink>
           )}
         </section>
       </div>

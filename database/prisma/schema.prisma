@@ -82,17 +82,18 @@ enum SampleEvent {
 }
 
 model Account {
-  id           String       @id @default(uuid(7)) @db.Uuid
-  clerkUserId  String       @unique
-  email        String
-  timeZone     String?
-  hasRealInbox Boolean
-  senders      Sender[]
-  apps         App[]
-  events       Event[]
-  messages     Message[]
-  testBatches  TestBatch[]
-  repositories Repository[]
+  id              String           @id @default(uuid(7)) @db.Uuid
+  clerkUserId     String           @unique
+  email           String
+  timeZone        String?
+  hasRealInbox    Boolean
+  senders         Sender[]
+  apps            App[]
+  events          Event[]
+  messages        Message[]
+  testBatches     TestBatch[]
+  repositories    Repository[]
+  resendQuestions ResendQuestion[]
 }
 
 model Sender {
@@ -429,6 +430,16 @@ model Merge {
 
   @@unique([repositoryId, githubDeliveryId])
   @@index([repositoryId, receivedAt(sort: Desc)])
+}
+
+/// What the question before a re-send counted, so that the press sends exactly these.
+model ResendQuestion {
+  id          String   @id @default(uuid(7)) @db.Uuid
+  accountId   String   @db.Uuid
+  account     Account  @relation(fields: [accountId], references: [id])
+  askedAt     DateTime @db.Timestamptz(3)
+  /// The oldest first.
+  deliveryIds String[] @db.Uuid
 }
 
 /// The index that finds the tries that are open is only in the migration, written by hand.

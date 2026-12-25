@@ -7,7 +7,6 @@ import * as controls from "database/controls";
 import { SlowSearch } from "database/events";
 import * as merge from "database/merge";
 import * as resend from "database/resend";
-import { rules } from "database/rules";
 import * as testApp from "database/test-app";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
@@ -61,6 +60,8 @@ const selection = z.strictObject({
     search: z.string().optional(),
   }),
   eventIds: z.array(z.uuid()).optional(),
+  exceptIds: z.array(z.uuid()).optional(),
+  toAppId: z.uuid().optional(),
 });
 
 /** Each form action gives back what is wrong with the form, or nothing. */
@@ -210,18 +211,32 @@ export async function countResendable(selected: resend.Selection) {
   }
 }
 
-/** With the time of the question it leaves out what was re-sent since. */
-export async function resendDeliveries(deliveryIds: string[], askedAt?: Date) {
+/** The press after the question. */
+export async function resendCounted(questionId: string) {
   const { id: accountId } = await getAccount();
-  const resent = await resend.resendDeliveries(
+  const resent = await resend.resendCounted(
     prisma,
     queue,
     accountId,
-    z.array(z.uuid()).max(rules.deliveriesPerResend).parse(deliveryIds),
-    z.date().optional().parse(askedAt),
+    z.uuid().parse(questionId),
   );
   revalidatePath("/", "layout");
   return resent;
+}
+
+export async function cancelResend(questionId: string) {
+  const { id: accountId } = await getAccount();
+  await resend.cancelResend(prisma, accountId, z.uuid().parse(questionId));
+}
+
+/** Whether it was re-sent. */
+export async function resendDelivery(deliveryId: string) {
+  const { id: accountId } = await getAccount();
+  const resent = await resend.resendDeliveries(prisma, queue, accountId, [
+    z.uuid().parse(deliveryId),
+  ]);
+  revalidatePath("/", "layout");
+  return resent === 1;
 }
 
 function firstProblem(error: z.ZodError) {

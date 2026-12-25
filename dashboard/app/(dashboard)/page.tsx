@@ -92,6 +92,9 @@ export default keepLastGood(async function Home({
           event={event}
           timeZone={timeZone}
           closeHref={homeHref({ outage: outage?.id, show })}
+          failureHref={
+            outage ? homeHref({ outage: outage.id, show }) : undefined
+          }
           newerHref={hrefTo(beside?.newer)}
           olderHref={hrefTo(beside?.older)}
           position={

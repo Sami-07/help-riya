@@ -1,26 +1,50 @@
 import { expect, test } from "vitest";
-import { numberTicked, setTicks, ticksOnScreen, type Ticks } from "./ticks";
+import {
+  isTicked,
+  numberThat,
+  numberTicked,
+  setTick,
+  type Ticks,
+} from "./ticks";
 
-test("an event stays ticked when newer events push it off the screen", () => {
-  let ticks: Ticks = setTicks([], ["c", "b", "a"], ["c", "b", "a"], true);
-  const afterTwoMore = ["e", "d", "c"];
-  expect(numberTicked(ticks, 5)).toBe(3);
-  expect(ticksOnScreen(ticks, afterTwoMore)).toEqual(["c"]);
+type Row = { id: string; goes: boolean };
+const [a, b, c, d]: [Row, Row, Row, Row] = [
+  { id: "a", goes: true },
+  { id: "b", goes: false },
+  { id: "c", goes: true },
+  { id: "d", goes: true },
+];
+const goes = (row: Row) => row.goes;
 
-  ticks = setTicks(ticks, afterTwoMore, ["e"], true);
-  expect(ticks).toEqual(["c", "b", "a", "e"]);
-  ticks = setTicks(ticks, afterTwoMore, ["c"], false);
-  expect(ticks).toEqual(["b", "a", "e"]);
-  // "Select every event shown" off and on again.
-  ticks = setTicks(ticks, afterTwoMore, afterTwoMore, false);
-  expect(ticks).toEqual(["b", "a"]);
-  ticks = setTicks(ticks, afterTwoMore, afterTwoMore, true);
-  expect(ticks).toEqual(["b", "a", "e", "d", "c"]);
+test("each ticked event counts, also when newer events push it off the screen", () => {
+  let ticks: Ticks<Row> = { isAll: false, rows: [] };
+  for (const row of [a, b, c]) ticks = setTick(ticks, row, true);
+  ticks = setTick(ticks, b, true);
+  expect(numberTicked(ticks, 118)).toBe(3);
+  expect(numberThat(ticks, goes, 100)).toBe(2);
+  expect([a, b, c, d].map(({ id }) => isTicked(ticks, id))).toEqual([
+    true,
+    true,
+    true,
+    false,
+  ]);
+  ticks = setTick(ticks, a, false);
+  expect(numberTicked(ticks, 118)).toBe(2);
+  expect(numberThat(ticks, goes, 100)).toBe(1);
 });
 
-test("every event that matches counts as ticked until one on the screen is unticked", () => {
-  const shown = ["c", "b"];
-  expect(numberTicked("all that match", 118)).toBe(118);
-  expect(ticksOnScreen("all that match", shown)).toEqual(shown);
-  expect(setTicks("all that match", shown, ["c"], false)).toEqual(["b"]);
+test("after Select all every event that matches is ticked but the ones that are unticked again", () => {
+  let ticks: Ticks<Row> = { isAll: true, rows: [] };
+  expect(numberTicked(ticks, 118)).toBe(118);
+  expect(numberThat(ticks, goes, 100)).toBe(100);
+  ticks = setTick(setTick(ticks, a, false), b, false);
+  expect(numberTicked(ticks, 118)).toBe(116);
+  expect(numberThat(ticks, goes, 100)).toBe(99);
+  expect([a, b, c].map(({ id }) => isTicked(ticks, id))).toEqual([
+    false,
+    false,
+    true,
+  ]);
+  ticks = setTick(ticks, a, true);
+  expect(numberTicked(ticks, 118)).toBe(117);
 });

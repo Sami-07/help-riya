@@ -141,7 +141,10 @@ function decompress(reply: IncomingMessage) {
   }
 }
 
-/** Reads no further than it has to, so an app that answers with a huge file or never ends its reply costs us little. */
+/**
+ * Reads no further than it has to, so an app that answers with a huge file or never ends its reply costs us little. Null
+ * when nothing of it could be read, and empty when the app sent nothing.
+ */
 async function readStart(body: AsyncIterable<Uint8Array>) {
   let text = "";
   try {
@@ -153,6 +156,7 @@ async function readStart(body: AsyncIterable<Uint8Array>) {
   } catch (error) {
     // The reply code has arrived, so the try is decided whatever happens to the text.
     console.error("The rest of a reply could not be read:", error);
+    if (text === "") return null;
   }
   // Postgres cannot store the character 0 in a text.
   return Array.from(text.replaceAll("\0", "\uFFFD"))

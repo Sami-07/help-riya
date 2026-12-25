@@ -11,7 +11,7 @@ import { findEventPanel } from "database/event-panel";
 import { openQueue } from "database/open-queue";
 import { findBesideInOutage } from "database/outage";
 import { findOutagePanel } from "database/outage-panel";
-import { countResendable, resendDeliveries } from "database/resend";
+import { countResendable, resendCounted } from "database/resend";
 import { rules } from "database/rules";
 import { afterAll, expect, test } from "vitest";
 import {
@@ -259,15 +259,11 @@ test("the panel knows which of the stuck events can still be re-sent", async () 
   await turnRouteOn(prisma, queue, owner.accountId, owner.appId, senderId);
   owner.app.answer = undefined;
   owner.app.switch = "working";
-  const { deliveryIds, askedAt } = await countResendable(
-    prisma,
-    owner.accountId,
-    {
-      filters: { state: "stuck", appId: owner.appId },
-      eventIds: [bad?.id ?? ""],
-    },
-  );
-  await resendDeliveries(prisma, queue, owner.accountId, deliveryIds, askedAt);
+  const { id } = await countResendable(prisma, owner.accountId, {
+    filters: { state: "stuck", appId: owner.appId },
+    eventIds: [bad?.id ?? ""],
+  });
+  await resendCounted(prisma, queue, owner.accountId, id);
   await owner.finished();
   const panel = await owner.panel();
   // The numbers stay those of the outage, and each event says how it is now.

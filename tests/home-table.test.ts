@@ -11,7 +11,7 @@ import {
 import { findHome } from "database/home";
 import { findHomeTable } from "database/home-table";
 import { openQueue } from "database/open-queue";
-import { countResendable, resendDeliveries } from "database/resend";
+import { countResendable, resendCounted } from "database/resend";
 import { afterAll, expect, test, vi } from "vitest";
 import { apps, pool, prisma, runWorker, sendTo, until } from "./event-path.ts";
 
@@ -65,12 +65,10 @@ async function openHome(...urls: string[]) {
     untick: (senderId: string) => turnRouteOff(...press, senderId),
     tick: (senderId: string) => turnRouteOn(...press, senderId),
     resendAll: async () => {
-      const { deliveryIds, askedAt } = await countResendable(
-        prisma,
-        accountId,
-        { filters: { state: "stuck", appId } },
-      );
-      await resendDeliveries(prisma, queue, accountId, deliveryIds, askedAt);
+      const { id } = await countResendable(prisma, accountId, {
+        filters: { state: "stuck", appId },
+      });
+      await resendCounted(prisma, queue, accountId, id);
     },
   };
 }
