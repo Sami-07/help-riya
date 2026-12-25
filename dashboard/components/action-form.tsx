@@ -1,5 +1,6 @@
 "use client";
 
+import { unstable_rethrow } from "next/navigation";
 import { startTransition, useActionState, type ReactNode } from "react";
 import { WorkingButton } from "./working-button";
 
@@ -15,7 +16,14 @@ export function ActionForm({
   children: ReactNode;
 }) {
   const [problem, submit, isWorking] = useActionState(
-    (_: string | undefined, form: FormData) => action(form),
+    async (_: string | undefined, form: FormData) => {
+      try {
+        return await action(form);
+      } catch (error) {
+        unstable_rethrow(error);
+        return "No answer came back, so this may not be saved. Check before you try again.";
+      }
+    },
     undefined,
   );
   return (

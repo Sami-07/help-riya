@@ -5,9 +5,11 @@ import { CopyButton } from "@/components/copy-button";
 import { NameField } from "@/components/text-field";
 import { getSendersAndApps } from "@/lib/account";
 import { renameSender } from "@/lib/actions";
+import { keepLastGood } from "@/lib/keep-last-good";
 import { lastEvent } from "@/lib/last-event";
+import { getReceiverUrl } from "@/lib/receiver-url";
 
-export default async function SenderPage({
+export default keepLastGood(async function SenderPage({
   params,
 }: {
   params: Promise<{ id: string }>;
@@ -16,9 +18,7 @@ export default async function SenderPage({
   const { senders } = await getSendersAndApps();
   const sender = senders.find((one) => one.id === id);
   if (!sender) notFound();
-  const { RECEIVER_URL } = process.env;
-  if (!RECEIVER_URL) throw new Error("RECEIVER_URL is not set");
-  const url = receivingUrl(RECEIVER_URL, sender);
+  const url = receivingUrl(getReceiverUrl(), sender);
   return (
     <div className="max-w-xl space-y-8">
       <div>
@@ -50,4 +50,4 @@ export default async function SenderPage({
       </ActionForm>
     </div>
   );
-}
+});

@@ -16,7 +16,7 @@ export function MenuLink({
       href={href}
       aria-current={isOpen ? "page" : undefined}
       className={cn(
-        "rounded-md px-2 py-1.5 hover:bg-muted",
+        "shrink-0 rounded-md px-2 py-1.5 whitespace-nowrap hover:bg-muted",
         isOpen && "bg-muted font-medium",
         className,
       )}

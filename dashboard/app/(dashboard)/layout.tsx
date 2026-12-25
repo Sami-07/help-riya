@@ -6,9 +6,10 @@ import { MenuLink } from "@/components/menu-link";
 import { SaveTimeZone } from "@/components/save-time-zone";
 import { SignOutButton } from "@/components/sign-out-button";
 import { getAccount, getSendersAndApps } from "@/lib/account";
+import { keepLastGood } from "@/lib/keep-last-good";
 import { lastEvent } from "@/lib/last-event";
 
-export default async function DashboardLayout({
+export default keepLastGood(async function DashboardLayout({
   children,
 }: {
   children: ReactNode;
@@ -23,14 +24,14 @@ export default async function DashboardLayout({
         <Link href="/" className="px-2">
           <Logo />
         </Link>
-        <nav className="order-last flex w-full gap-1 text-sm md:order-none md:flex-col">
+        <nav className="order-last flex w-full gap-1 overflow-x-auto text-sm md:order-none md:flex-col md:overflow-x-visible">
           <MenuLink href="/">Home</MenuLink>
           <MenuHeading>Apps</MenuHeading>
           {apps.map((app) => (
             <MenuLink
               key={app.id}
               href={`/apps/${app.id}`}
-              className="hidden truncate md:block"
+              className="max-w-48 truncate md:max-w-none"
             >
               {app.name}
             </MenuLink>
@@ -65,10 +66,10 @@ export default async function DashboardLayout({
           <SignOutButton />
         </div>
       </aside>
-      <main className="min-w-0 px-4 py-8 md:px-8">{children}</main>
+      <main className="min-w-0 p-4">{children}</main>
     </div>
   );
-}
+});
 
 function MenuHeading({ children }: { children: string }) {
   return (

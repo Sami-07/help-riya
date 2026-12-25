@@ -3,8 +3,9 @@ import { SenderKindAndName } from "@/components/sender-kind-and-name";
 import { TickList } from "@/components/tick-list";
 import { getSendersAndApps } from "@/lib/account";
 import { addSender } from "@/lib/actions";
+import { keepLastGood } from "@/lib/keep-last-good";
 
-export default async function AddSender() {
+export default keepLastGood(async function AddSender() {
   const { apps } = await getSendersAndApps();
   return (
     <div className="max-w-xl space-y-6">
@@ -15,4 +16,4 @@ export default async function AddSender() {
       </ActionForm>
     </div>
   );
-}
+});

@@ -3,8 +3,9 @@ import { NameField, UrlField } from "@/components/text-field";
 import { TickList } from "@/components/tick-list";
 import { getSendersAndApps } from "@/lib/account";
 import { addApp } from "@/lib/actions";
+import { keepLastGood } from "@/lib/keep-last-good";
 
-export default async function AddApp() {
+export default keepLastGood(async function AddApp() {
   const { senders } = await getSendersAndApps();
   return (
     <div className="max-w-xl space-y-6">
@@ -16,4 +17,4 @@ export default async function AddApp() {
       </ActionForm>
     </div>
   );
-}
+});

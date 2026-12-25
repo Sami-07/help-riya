@@ -3,8 +3,9 @@ import { ActionForm } from "@/components/action-form";
 import { NameField, UrlField } from "@/components/text-field";
 import { getSendersAndApps } from "@/lib/account";
 import { changeApp } from "@/lib/actions";
+import { keepLastGood } from "@/lib/keep-last-good";
 
-export default async function AppPage({
+export default keepLastGood(async function AppPage({
   params,
 }: {
   params: Promise<{ id: string }>;
@@ -33,4 +34,4 @@ export default async function AppPage({
       </ActionForm>
     </div>
   );
-}
+});

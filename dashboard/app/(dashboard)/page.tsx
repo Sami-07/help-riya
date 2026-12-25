@@ -2,9 +2,10 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 import { buttonVariants } from "@/components/ui/button";
 import { getSendersAndApps } from "@/lib/account";
+import { keepLastGood } from "@/lib/keep-last-good";
 import { lastEvent } from "@/lib/last-event";
 
-export default async function Home() {
+export default keepLastGood(async function Home() {
   const { senders, apps } = await getSendersAndApps();
   if (senders.length === 0 && apps.length === 0) return <NothingSetUp />;
   return (
@@ -38,11 +39,11 @@ export default async function Home() {
       </Group>
     </div>
   );
-}
+});
 
 function NothingSetUp() {
   return (
-    <div className="mx-auto max-w-xl py-12">
+    <div className="mx-auto max-w-xl px-1 py-16">
       <h1 className="text-3xl font-semibold tracking-tight">
         Nothing is set up yet.
       </h1>
