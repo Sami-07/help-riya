@@ -109,13 +109,13 @@ export async function sendTo(urls: string[], kind: SenderKind = "stripe") {
       return { event, delivery };
     },
     /** Waits until no delivery of the account is Waiting. */
-    finished: () =>
+    finished: (timeout?: number) =>
       until(async () => {
         const waiting = await prisma.delivery.count({
           where: { event: { accountId: account.id }, state: "waiting" },
         });
         return waiting === 0;
-      }),
+      }, timeout),
   };
 }
 

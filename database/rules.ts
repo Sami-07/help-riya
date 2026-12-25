@@ -7,6 +7,8 @@ export const rules = {
   secondsBetweenLaterChecks: 300,
   laterChecksAfterSeconds: 30 * 60,
   checkingStopsAfterSeconds: 3 * 24 * 60 * 60,
+  // Each step has to be saved well within the 5 seconds a save may take.
+  deliveriesPerCatchUpStep: 1_000,
   openTriesPerApp: 3,
   openTriesInTotal: 33,
 };

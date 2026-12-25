@@ -8,6 +8,7 @@ import {
 import { rules } from "database/rules";
 import { fromPrisma, type Job, type PgBoss } from "pg-boss";
 import {
+  catchUp,
   hold,
   lockRoute,
   pause,
@@ -85,7 +86,7 @@ function start(
   return prisma.$transaction(
     async (tx) =>
       "routeId" in data
-        ? startCheck(tx, boss, jobId, data.routeId)
+        ? startCheck(tx, boss, jobId, data)
         : startNormal(tx, jobId, data.deliveryId),
     TRANSACTION,
   );
@@ -153,10 +154,14 @@ async function startCheck(
   tx: Prisma.TransactionClient,
   boss: PgBoss,
   jobId: string,
-  routeId: string,
+  { routeId, catchUpAfter = 0 }: RouteJob,
 ) {
   const route = await lockRoute(tx, routeId);
   if (route.jobId !== jobId) return null;
+  if (route.state === "sending") {
+    await catchUp(tx, boss, route, catchUpAfter);
+    return null;
+  }
 
   if (secondsPaused(route) >= rules.checkingStopsAfterSeconds) {
     await tx.route.update({

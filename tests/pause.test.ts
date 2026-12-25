@@ -1,6 +1,13 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { expect, test } from "vitest";
-import { apps, openJobs, runWorker, sendTo, until } from "./event-path.ts";
+import {
+  apps,
+  openJobs,
+  pool,
+  runWorker,
+  sendTo,
+  until,
+} from "./event-path.ts";
 
 const bodies = (requests: { body: Buffer }[]) =>
   requests.map(({ body }) => body.toString());
@@ -152,3 +159,37 @@ test("an accepted check brings the route back, and every held event goes out old
   ]);
   expect(await openJobs()).toEqual([]);
 });
+
+test("a catch-up that needs longer than one save may take still gets everything out, oldest first", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const { post, finished, routeTo } = await sendTo([app.url]);
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 1,
+    openTriesPerApp: 1,
+    deliveriesPerCatchUpStep: 50,
+  });
+  await post("0");
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  for (let sent = 0; sent < 120; sent += 1) await post(String(sent + 1));
+  await until(async () => (await openJobs()).length === 1);
+  // 121 jobs take 6 seconds, and a save is cut off after 5.
+  await pool.query(`
+    create function slow() returns trigger language plpgsql as $$ begin perform pg_sleep(0.05); return new; end $$;
+    create trigger slow before insert on pgboss.job for each row execute function slow()`);
+  try {
+    app.switch = "working";
+    const before = app.requests.length;
+    await finished(40_000);
+
+    // The first is the check, with whichever delivery was next.
+    const sent = bodies(app.requests.slice(before)).map(Number);
+    expect(sent.slice(1)).toEqual(
+      sent.slice(1).toSorted((one, other) => one - other),
+    );
+    expect(sent).toHaveLength(121);
+  } finally {
+    await pool.query("drop function slow cascade");
+  }
+}, 60_000);

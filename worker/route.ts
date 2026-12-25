@@ -92,15 +92,35 @@ export async function queueCheck(
     secondsPaused(route) < rules.laterChecksAfterSeconds
       ? rules.secondsBetweenChecks
       : rules.secondsBetweenLaterChecks;
+  await queueRouteJob(
+    tx,
+    boss,
+    route,
+    {},
+    seconds - (Date.now() - lastAt.getTime()) / 1000,
+  );
+}
+
+async function queueRouteJob(
+  tx: Transaction,
+  boss: PgBoss,
+  route: Route,
+  step: Omit<RouteJob, "routeId">,
+  afterSeconds: number,
+) {
   const jobId = randomUUID();
   await tx.route.update({ where: { id: route.id }, data: { jobId } });
-  await boss.send(DELIVERY_QUEUE, { routeId: route.id } satisfies RouteJob, {
-    id: jobId,
-    group: { id: route.appId },
-    priority: AHEAD_OF_DELIVERIES,
-    startAfter: seconds - (Date.now() - lastAt.getTime()) / 1000,
-    db: fromPrisma(tx),
-  });
+  await boss.send(
+    DELIVERY_QUEUE,
+    { routeId: route.id, ...step } satisfies RouteJob,
+    {
+      id: jobId,
+      group: { id: route.appId },
+      priority: AHEAD_OF_DELIVERIES,
+      startAfter: afterSeconds,
+      db: fromPrisma(tx),
+    },
+  );
 }
 
 export async function resume(tx: Transaction, boss: PgBoss, route: Route) {
@@ -110,16 +130,23 @@ export async function resume(tx: Transaction, boss: PgBoss, route: Route) {
       state: "sending",
       failuresInARow: 0,
       pausedAt: null,
-      jobId: null,
       lastCheckedNumber: null,
       checkingStoppedAt: null,
     },
   });
-  await catchUp(tx, boss, route);
+  await catchUp(tx, boss, route, 0);
 }
 
-/** Gives every held delivery a job and a fresh 5 tries. */
-async function catchUp(tx: Transaction, boss: PgBoss, route: Route) {
+/**
+ * Gives the held deliveries after this number a job and a fresh 5 tries. When there are more than fit in one save, a
+ * job for the next step goes ahead of the ones that were made here.
+ */
+export async function catchUp(
+  tx: Transaction,
+  boss: PgBoss,
+  route: Route,
+  after: number,
+) {
   // One that was never tried and still has its job is left as it is. So is one that is on its way.
   const queued = await tx.$queryRaw<
     { id: string; number: number; jobId: string; oldJobId: string | null }[]
@@ -127,9 +154,11 @@ async function catchUp(tx: Transaction, boss: PgBoss, route: Route) {
     with held as (
       select id, "jobId" as "oldJobId", gen_random_uuid() as "newJobId"
       from "Delivery" delivery
-      where "routeId" = ${route.id}::uuid and state = 'waiting'
+      where "routeId" = ${route.id}::uuid and state = 'waiting' and number > ${after}
         and ("jobId" is null or "triesLeft" < ${rules.triesPerDelivery})
         and not exists (select from "Try" where "deliveryId" = delivery.id and outcome is null)
+      order by number
+      limit ${rules.deliveriesPerCatchUpStep}
     )
     update "Delivery" delivery
     set "jobId" = "newJobId", "triesLeft" = ${rules.triesPerDelivery}, "nextTryAt" = ${new Date()}
@@ -149,6 +178,13 @@ async function catchUp(tx: Transaction, boss: PgBoss, route: Route) {
     })),
     { db },
   );
+
+  if (queued.length < rules.deliveriesPerCatchUpStep) {
+    await tx.route.update({ where: { id: route.id }, data: { jobId: null } });
+    return;
+  }
+  const catchUpAfter = Math.max(...queued.map(({ number }) => number));
+  await queueRouteJob(tx, boss, route, { catchUpAfter }, 0);
 }
 
 export function secondsPaused({ pausedAt }: Route) {
