@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { expect, test } from "vitest";
+import { expect, onTestFinished, test } from "vitest";
 import {
   apps,
   CLOCK_SLACK_MS,
@@ -17,11 +17,12 @@ import { openGate } from "./gate.ts";
 const bodies = (requests: { body: Buffer }[]) =>
   requests.map(({ body }) => body.toString());
 
-/** Waits until the next check is saved. Returns how many seconds after that save it was set to go out. */
-async function nextCheckIsIn() {
+/** Waits until the next check of the route is saved. Returns how many seconds after that save it was set to go out. */
+async function nextCheckIsIn(routeId: string) {
   const waits = async () => {
     const { rows } = await pool.query<{ seconds: number }>(
-      "select extract(epoch from start_after - created_on)::float as seconds from pgboss.job where data ? 'routeId' and state = 'created'",
+      "select extract(epoch from start_after - created_on)::float as seconds from pgboss.job where data ->> 'routeId' = $1 and state = 'created'",
+      [routeId],
     );
     return rows.map(({ seconds }) => seconds);
   };
@@ -29,11 +30,29 @@ async function nextCheckIsIn() {
   return (await waits())[0];
 }
 
-/** Makes the next check due, whatever the clock of Postgres does. */
+/** Makes the next check of every route due, whatever the clock of Postgres does. */
 const makeCheckDue = () =>
   pool.query(
     "update pgboss.job set start_after = now() - interval '1 hour' where data ? 'routeId' and state = 'created'",
   );
+
+/** For the rest of the test, a job that is due at once stays due when the clock of Postgres jumps back. */
+async function keepDueJobsDue() {
+  await pool.query(`
+    create function due() returns trigger language plpgsql as $$
+      begin new.start_after := new.start_after - interval '1 hour'; return new; end $$;
+    create trigger due before insert on pgboss.job for each row when (new.start_after <= now()) execute function due()`);
+  onTestFinished(async () => {
+    await pool.query("drop function due cascade");
+  });
+}
+
+/** Something that is over once the test says so. */
+function openEnd() {
+  let end = () => {};
+  const over = new Promise<void>((resolve) => (end = resolve));
+  return { over, end };
+}
 
 test("three failed tries in a row pause the route, and nothing more goes to the app", async () => {
   const app = apps.add();
@@ -108,47 +127,94 @@ test("the checks of a paused route go round the held deliveries and use up none 
 });
 
 test("the checks come less often after a while, and then stop with no job left", async () => {
-  const app = apps.add();
-  app.switch = "failing";
-  const { post, routeTo } = await sendTo([app.url]);
+  const [earlier, later] = [apps.add(), apps.add()];
+  for (const app of [earlier, later]) app.switch = "failing";
+  const { post, routeTo } = await sendTo([earlier.url, later.url]);
   await runWorker({ secondsBetweenTries: [1, 1, 1, 1] });
   await post();
-  await until(async () => (await routeTo(app.url)).state === "paused");
+  const routes = () =>
+    Promise.all([earlier, later].map(({ url }) => routeTo(url)));
+  await until(async () =>
+    (await routes()).every(({ state }) => state === "paused"),
+  );
 
-  const pauseLasts = (minutes: number) =>
-    prisma.route.updateMany({
-      data: { pausedAt: new Date(Date.now() - minutes * 60_000) },
-    });
-  const waits = [await nextCheckIsIn()];
-  for (const minutes of [0, 29, 31, 3 * 24 * 60 - 1]) {
-    await pauseLasts(minutes);
-    const before = app.requests.length;
+  const ids = (await routes()).map(({ id }) => id);
+  const pauseStarts = async () =>
+    (await routes()).map(({ pausedAt }) => pausedAt);
+  const requests = () =>
+    [earlier, later].map(({ requests }) => requests.length);
+  const nextChecks = () => Promise.all(ids.map(nextCheckIsIn));
+  const waits = [await nextChecks()];
+  let starts = await pauseStarts();
+  /** Moves the start of both pauses. Only the test may do that: the worker leaves it as it was. */
+  const pausesLast = async (minutes: number[]) => {
+    expect(await pauseStarts()).toEqual(starts);
+    starts = minutes.map((one) => new Date(Date.now() - one * 60_000));
+    for (const [index, id] of ids.entries())
+      await prisma.route.update({
+        where: { id },
+        data: { pausedAt: starts[index] },
+      });
+  };
+  const DAYS_3 = 3 * 24 * 60;
+  for (const minutes of [
+    [0, 0],
+    [29, 1],
+    [31, 29],
+    [DAYS_3 - 1, 31],
+  ]) {
+    const before = requests();
+    await post();
+    await until(async () => (await openJobs()).length === ids.length);
+    // The worker is awake, and a check that is not due yet does not go out.
+    expect(requests()).toEqual(before);
+    await pausesLast(minutes);
     await makeCheckDue();
     // Its signal wakes the worker.
     await post();
-    await until(() => app.requests.length === before + 1);
-    waits.push(await nextCheckIsIn());
+    await until(() =>
+      requests().every((count, index) => count === (before[index] ?? 0) + 1),
+    );
+    waits.push(await nextChecks());
   }
   // From the start of one check to the next, so a little of each wait is over when it is saved.
-  for (const [index, set] of [60, 60, 60, 300, 300].entries()) {
-    expect(waits[index]).toBeLessThanOrEqual(set);
-    expect(waits[index]).toBeGreaterThan(set - 30);
-  }
+  for (const [index, set] of [
+    [60, 60],
+    [60, 60],
+    [60, 60],
+    [300, 60],
+    [300, 300],
+  ].entries())
+    for (const [route, seconds] of set.entries()) {
+      expect(waits[index]?.[route]).toBeLessThanOrEqual(seconds);
+      expect(waits[index]?.[route]).toBeGreaterThan(seconds - 15);
+    }
 
-  await pauseLasts(3 * 24 * 60 + 1);
+  const [sentToEarlier = 0, sentToLater = 0] = requests();
+  await pausesLast([DAYS_3 + 1, DAYS_3 - 1]);
   await makeCheckDue();
-  const sent = app.requests.length;
+  await post();
+  await until(() => later.requests.length === sentToLater + 1);
+  await nextCheckIsIn(ids[1] ?? "");
+  await until(async () => (await openJobs()).length === 1);
+  expect((await routes()).map((one) => one.checkingStoppedAt)).toEqual([
+    expect.any(Date),
+    null,
+  ]);
+  await pausesLast([DAYS_3 + 1, DAYS_3 + 1]);
+  await makeCheckDue();
   for (let after = 0; after < 2; after += 1) {
     await post();
     await until(async () => (await openJobs()).length === 0);
   }
-  expect(app.requests).toHaveLength(sent);
-  expect(await routeTo(app.url)).toMatchObject({
-    state: "paused",
-    checkingStoppedAt: expect.any(Date) as Date,
-    held: 7,
-  });
-});
+  expect(requests()).toEqual([sentToEarlier, sentToLater + 1]);
+  for (const route of await routes())
+    expect(route).toMatchObject({
+      state: "paused",
+      checkingStoppedAt: expect.any(Date) as Date,
+      held: 12,
+    });
+}, 35_000);
 
 test("an accepted check brings the route back, and every held event goes out oldest first with a fresh 5 tries", async () => {
   const app = apps.add();
@@ -156,26 +222,34 @@ test("an accepted check brings the route back, and every held event goes out old
   const { post, events, finished, routeTo } = await sendTo([app.url]);
   await runWorker({
     secondsBetweenTries: [1, 1, 1, 1],
-    secondsBetweenChecks: 1,
+    secondsBetweenChecks: 600,
     // Side by side, requests would reach the app in any order.
     openTriesPerApp: 1,
   });
   await post("1");
   await until(async () => (await routeTo(app.url)).state === "paused");
-  for (const body of ["2", "3", "4", "5", "6", "7", "8"]) await post(body);
+  await makeCheckDue();
+  for (const body of ["2", "3", "4", "5", "6", "7"]) await post(body);
   // The three tries that paused the route and one check, with event 1.
   await until(() => app.requests.length === 4);
+  await nextCheckIsIn((await routeTo(app.url)).id);
+  // Every event has given up its first job, so the catch-up makes the ones that count here.
+  await until(async () => (await openJobs()).length === 1);
   // pg-boss takes the oldest job first among those of one priority. Here a job looks older the later it was made.
   await pool.query(`
     create sequence made;
     create function look_older() returns trigger language plpgsql as $$
       begin new.created_on := new.created_on - nextval('made') * interval '1 second'; return new; end $$;
     create trigger look_older before insert on pgboss.job for each row execute function look_older()`);
+  onTestFinished(async () => {
+    await pool.query("drop function look_older cascade; drop sequence made");
+  });
   app.answer = () => ({ status: 200, afterMs: 200 });
+  await makeCheckDue();
+  await post("8");
   await until(() => app.requests.length >= 7);
   await post("new");
   await finished();
-  await pool.query("drop function look_older cascade; drop sequence made");
 
   expect(bodies(app.requests.slice(4))).toEqual([
     "2",
@@ -297,6 +371,77 @@ test("an event that arrives while the check's reply is being saved goes out afte
   }
 });
 
+test("sending or holding an event reads only a few deliveries, however many are saved, held or due", async () => {
+  const [working, failing] = [apps.add(), apps.add()];
+  failing.switch = "failing";
+  const toWorking = await sendTo([working.url]);
+  const toFailing = await sendTo([failing.url]);
+  const rules = {
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 600,
+  };
+  const first = await runWorker(rules);
+  await toFailing.post();
+  await until(
+    async () => (await toFailing.routeTo(failing.url)).state === "paused",
+  );
+  await first.stop();
+
+  const MANY = 10_000;
+  const save = (state: "delivered" | "waiting", route: "sending" | "paused") =>
+    pool.query(`
+      with route as (select * from "Route" where state = '${route}'), event as (
+        insert into "Event" (id, "accountId", "senderId", "receivedAt", body, headers)
+        select gen_random_uuid(), "accountId", sender.id, now(), 'old', '[]'
+        from route join "Sender" sender on sender.id = "senderId", generate_series(1, ${String(MANY)})
+        returning id
+      )
+      insert into "Delivery" (id, "eventId", "routeId", "appId", state, "triesLeft", "resentAt", "outageId")
+      select gen_random_uuid(), event.id, route.id, "appId", '${state}', 5, '{}', "outageId" from event, route`);
+  const deliveriesRead = async () => {
+    const { rows } = await pool.query<{ read: number }>(
+      `select (seq_tup_read + idx_tup_fetch)::int as read from pg_stat_user_tables where relname = 'Delivery'`,
+    );
+    return rows[0]?.read ?? Infinity;
+  };
+  /** How many deliveries a new worker reads until these events are sent or held, and only the next check is left. */
+  const readFor = async (posts: (() => Promise<void>)[]) => {
+    const before = await deliveriesRead();
+    const running = await runWorker(rules);
+    for (const post of posts) {
+      await post();
+      await until(async () => (await openJobs()).length === 1);
+    }
+    // A connection that closes reports what it has read.
+    await running.stop();
+    return (await deliveriesRead()) - before;
+  };
+  await save("delivered", "sending");
+  await save("waiting", "paused");
+  await save("waiting", "sending");
+  await pool.query('analyze "Delivery"');
+  const few = MANY / 20;
+  expect(await readFor([toWorking.post, toFailing.post])).toBeLessThan(few);
+
+  // The catch-up has just made them all due, and Postgres has not counted them again yet.
+  const ofWorking = `where state = 'waiting' and "routeId" = (select id from "Route" where state = 'sending')`;
+  // The connection reports what this update has read at once, so that it is not taken for the worker's.
+  await pool.query(
+    `update "Delivery" set "nextTryAt" = now(), "jobId" = gen_random_uuid() ${ofWorking}; select pg_stat_force_next_flush()`,
+  );
+  expect(await readFor([() => toWorking.post("new")])).toBeLessThan(few);
+  // Now they are counted, and lie in the order they were saved in, as without the update of this test.
+  await pool.query(
+    'cluster "Delivery" using "Delivery_number_key"; analyze "Delivery"; select pg_stat_force_next_flush()',
+  );
+  expect(await readFor([() => toWorking.post("new")])).toBeLessThan(few);
+  expect(bodies(working.requests)).toEqual(["{}", "old", "old"]);
+  // Their jobs were never made, so nothing would ever send the rest.
+  await pool.query(
+    `update "Delivery" set state = 'delivered', "jobId" = null, "nextTryAt" = null ${ofWorking}`,
+  );
+}, 45_000);
+
 test("a catch-up that needs longer than one save may take still gets everything out, oldest first", async () => {
   const app = apps.add();
   app.switch = "failing";
@@ -333,14 +478,14 @@ test("a catch-up that needs longer than one save may take still gets everything 
 
 test("replies that come after the pause are saved on their tries and change nothing about the route", async () => {
   const app = apps.add();
+  const { over: after, end: answerTheLate } = openEnd();
   app.answer = ({ body }) => {
-    if (body.toString() === "late success")
-      return { status: 200, afterMs: 2_000 };
-    if (body.toString() === "late failure")
-      return { status: 500, afterMs: 2_000 };
+    if (body.toString() === "late success") return { status: 200, after };
+    if (body.toString() === "late failure") return { status: 500, after };
     return { status: 500 };
   };
   const { post, events, routeTo } = await sendTo([app.url]);
+  await keepDueJobsDue();
   await runWorker({ secondsBetweenChecks: 600, openTriesPerApp: 5 });
   for (const body of ["late success", "late failure"]) await post(body);
   await until(() => app.open === 2);
@@ -348,6 +493,7 @@ test("replies that come after the pause are saved on their tries and change noth
   await until(async () => (await routeTo(app.url)).state === "paused");
   expect(app.open).toBe(2);
   const atThePause = await routeTo(app.url);
+  answerTheLate();
   await until(async () =>
     (await events())
       .slice(0, 2)
@@ -378,13 +524,15 @@ test("replies that come after the pause are saved on their tries and change noth
 
 test("a late failure on a route that is sending again gives its event a fresh 5 tries", async () => {
   const app = apps.add();
+  const { over: after, end: answerTheLate } = openEnd();
   app.answer = ({ body }) =>
     body.toString() === "late" && app.requests.length === 1
-      ? { status: 500, afterMs: 4_000 }
+      ? { status: 500, after }
       : { status: 500 };
   const { post, onlyDelivery, events, finished, routeTo } = await sendTo([
     app.url,
   ]);
+  await keepDueJobsDue();
   await runWorker({
     secondsBetweenTries: [600, 600, 600, 600],
     secondsBetweenChecks: 1,
@@ -396,12 +544,12 @@ test("a late failure on a route that is sending again gives its event a fresh 5 
   for (const body of ["1", "2", "3"]) await post(body);
   await until(async () => (await routeTo(app.url)).state === "paused");
   app.answer = undefined;
-  await makeCheckDue();
   await until(async () => (await routeTo(app.url)).state === "sending");
   // Not the app's open requests: the held events are going out again by now.
   expect((await events())[0]?.deliveries[0]?.tries).toMatchObject([
     { outcome: null },
   ]);
+  answerTheLate();
   await finished();
 
   const [late] = (await events()).map(({ deliveries: [one] }) => one);
@@ -529,27 +677,36 @@ test("a pause during a long catch-up takes the job of the catch-up's next step w
 
 test("a fifth failed try that is also the third failure in a row leaves the event held, not Stuck", async () => {
   const app = apps.add();
-  app.answer = ({ body }) => ({
-    status: body.toString() === "bad" ? 500 : 200,
-  });
+  const { over: goodIsIn, end: answerTheThird } = openEnd();
+  const triesOfBad = () =>
+    bodies(app.requests).filter((body) => body === "bad").length;
+  app.answer = ({ body }) => {
+    if (body.toString() !== "bad") return { status: 200 };
+    return { status: 500, after: triesOfBad() === 3 ? goodIsIn : undefined };
+  };
   const { post, events, finished, routeTo } = await sendTo([app.url]);
   await runWorker({
     secondsBetweenTries: [1, 1, 1, 1],
-    secondsBetweenChecks: 2,
+    secondsBetweenChecks: 600,
   });
   await post("bad");
   await until(async () => (await routeTo(app.url)).failuresInARow === 2);
   await post("good");
+  await until(async () => (await routeTo(app.url)).failuresInARow === 0);
+  answerTheThird();
   await until(async () => (await routeTo(app.url)).state === "paused");
 
   const bad = async () => (await events())[0]?.deliveries[0];
-  expect(bodies(app.requests).filter((body) => body === "bad")).toHaveLength(5);
+  expect(triesOfBad()).toBe(5);
   expect(await bad()).toMatchObject({
     state: "waiting",
     triesLeft: 0,
     finishedAt: null,
   });
   app.answer = undefined;
+  await makeCheckDue();
+  // Its signal wakes the worker.
+  await post("good");
   await finished();
   expect(await bad()).toMatchObject({ state: "delivered" });
 });
@@ -558,21 +715,16 @@ test("an app that is failing and paused does not delay or fail the same events a
   const [failing, working] = [apps.add(), apps.add()];
   failing.switch = "failing";
   const { post, events, routeTo } = await sendTo([failing.url, working.url]);
+  await keepDueJobsDue();
   await runWorker({
     secondsBetweenTries: [1, 1, 1, 1],
     secondsBetweenChecks: 1,
   });
-  // A job that is due at once stays due when the clock of Postgres jumps back.
-  await pool.query(`
-    create function due() returns trigger language plpgsql as $$
-      begin new.start_after := new.start_after - interval '1 hour'; return new; end $$;
-    create trigger due before insert on pgboss.job for each row when (new.start_after <= now()) execute function due()`);
   for (let sent = 0; sent < 20; sent += 1) {
     await post();
     await sleep(150);
   }
   await until(() => working.requests.length === 20);
-  await pool.query("drop function due cascade");
 
   expect((await routeTo(failing.url)).state).toBe("paused");
   expect(await routeTo(working.url)).toMatchObject({

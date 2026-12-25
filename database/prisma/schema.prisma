@@ -152,6 +152,7 @@ model Event {
   @@index([senderId, receivedAt(sort: Desc)])
 }
 
+/// The index of the ones that have a time to go out is only in the migration, written by hand.
 model Delivery {
   id         String        @id @default(uuid(7)) @db.Uuid
   /// Rises with every delivery saved. The lowest is the oldest.

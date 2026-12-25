@@ -32,17 +32,21 @@ export async function giveJobToOldest(
   routeId: string,
   jobId: string,
 ) {
+  // With "nextTryAt" in the look for `newer`, or one route and `order by number`, Postgres may read far too many rows.
   await tx.$executeRaw`
+    with newer as materialized (
+      select id, number, "jobId", "nextTryAt" from "Delivery" where "jobId" = ${jobId}::uuid and state = 'waiting'
+    )
     update "Delivery" delivery
     set "jobId" = case delivery.id when newer.id then oldest."jobId" else newer."jobId" end
-    from "Delivery" newer, lateral (
+    from newer, lateral (
       select id, "jobId" from "Delivery"
-      where "routeId" = ${routeId}::uuid and state = 'waiting' and number < newer.number and "nextTryAt" <= ${new Date()}
-      order by number
+      where "routeId" between ${routeId}::uuid and ${routeId}::uuid and state = 'waiting'
+        and number < newer.number and "nextTryAt" <= ${new Date()}
+      order by "routeId", number
       limit 1
     ) oldest
-    where newer."jobId" = ${jobId}::uuid and newer.state = 'waiting' and newer."nextTryAt" is not null
-      and delivery.id in (newer.id, oldest.id)`;
+    where newer."nextTryAt" is not null and delivery.id in (newer.id, oldest.id)`;
 }
 
 export async function queueDelivery(
