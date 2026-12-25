@@ -1,137 +1,25 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
-import { addApp, addSender, createAccount } from "database/account";
-import { createPrisma, type SenderKind } from "database/client";
-import { findEvent } from "database/event";
-import type { rules } from "database/rules";
-import pg from "pg";
-import { createReceiver } from "receiver/receive";
-import { serve } from "receiver/serve";
+import { gzipSync } from "node:zlib";
+import type { SenderKind } from "database/client";
+import { expect, test } from "vitest";
 import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  expect,
-  test,
-} from "vitest";
-import { checkNothingDisagrees } from "./check-nothing-disagrees.ts";
+  apps,
+  CLOCK_SLACK_MS,
+  databaseUrl,
+  openJobs,
+  pool,
+  prisma,
+  runWorker,
+  secondShortest,
+  sendTo,
+  until,
+  worker,
+} from "./event-path.ts";
 import { openGate } from "./gate.ts";
-import { createOwnDatabase } from "./own-database.ts";
 import { playApps } from "./play-apps.ts";
-import { startWorker } from "./start-worker.ts";
-
-const databaseUrl = await createOwnDatabase();
-const pool = new pg.Pool({ connectionString: databaseUrl });
-const prisma = createPrisma(pool);
-const receiver = createReceiver(databaseUrl);
-let served: Awaited<ReturnType<typeof serve>>;
-let apps: Awaited<ReturnType<typeof playApps>>;
-let worker: Awaited<ReturnType<typeof startWorker>> | undefined;
-
-beforeAll(async () => {
-  served = await serve(receiver.fetch);
-});
-
-beforeEach(async () => {
-  apps = await playApps();
-});
-
-afterEach(async () => {
-  await worker?.stop();
-  worker = undefined;
-  try {
-    await checkNothingDisagrees(prisma, pool, apps);
-  } finally {
-    await apps.close();
-    await pool.query('truncate "Account" cascade; delete from pgboss.job');
-  }
-});
-
-afterAll(async () => {
-  await served.close();
-  await receiver.close();
-  await prisma.$disconnect();
-  await pool.end();
-});
-
-/** An account with one sender whose events go to each of the given URLs. */
-async function sendTo(urls: string[], kind: SenderKind = "stripe") {
-  const account = await createAccount(prisma, {
-    clerkUserId: `user_${randomUUID()}`,
-    email: "riya@shop.in",
-    hasRealInbox: true,
-  });
-  const sender = await addSender(prisma, {
-    accountId: account.id,
-    kind,
-    name: "A sender",
-  });
-  for (const url of urls)
-    await addApp(prisma, { accountId: account.id, name: "An app", url });
-
-  const post = async (
-    body: string | Uint8Array<ArrayBuffer> = "{}",
-    headers: Record<string, string> = {},
-  ) => {
-    const reply = await fetch(`${served.url}/${kind}/${sender.token}`, {
-      method: "POST",
-      body,
-      headers,
-    });
-    expect(reply.status).toBe(200);
-  };
-  const events = async () => {
-    const saved = await prisma.event.findMany({
-      where: { accountId: account.id },
-      orderBy: { id: "asc" },
-      select: { id: true },
-    });
-    return Promise.all(
-      saved.map(async ({ id }) => {
-        const event = await findEvent(prisma, account.id, id);
-        if (!event) throw new Error("The event is gone");
-        return event;
-      }),
-    );
-  };
-  return {
-    post,
-    events,
-    /** The only delivery of the only event. */
-    onlyDelivery: async () => {
-      const [event] = await events();
-      const [delivery] = event?.deliveries ?? [];
-      if (!event || !delivery) throw new Error("There is no delivery");
-      return { event, delivery };
-    },
-    /** Waits until no delivery of the account is Waiting. */
-    finished: () =>
-      until(async () => {
-        const waiting = await prisma.delivery.count({
-          where: { event: { accountId: account.id }, state: "waiting" },
-        });
-        return waiting === 0;
-      }),
-  };
-}
-
-async function runWorker(changedRules: Partial<typeof rules> = {}) {
-  worker = await startWorker(databaseUrl, changedRules);
-  return worker;
-}
-
-const until = (isTrue: () => boolean | Promise<boolean>, timeout = 12_000) =>
-  expect.poll(isTrue, { timeout, interval: 50 }).toBe(true);
-
-const openJobs = async () => {
-  const { rows } = await pool.query<{ id: string }>(
-    "select id from pgboss.job where state < 'completed'",
-  );
-  return rows;
-};
 
 test("an event reaches its app in one request and is then Delivered", async () => {
   const app = apps.add();
@@ -261,6 +149,7 @@ test("the app gets the sender's headers and ours, and none of the connection's o
     "content-length": "9999",
     connection: "close",
     "transfer-encoding": "chunked",
+    trailer: "X-Checksum",
     expect: "100-continue",
     "keep-alive": "timeout=5",
     upgrade: "h2c",
@@ -300,9 +189,9 @@ test("the app gets the sender's headers and ours, and none of the connection's o
     expect(received).not.toContain(`${name}: ${value}`);
 });
 
-test("an event that keeps failing gets 5 tries at the set gaps and is Stuck, and the others get through", async () => {
+test("an event that keeps failing gets 5 tries at the set gaps and is Stuck, the others get through and the route is never paused", async () => {
   const app = apps.add();
-  const { post, events, finished } = await sendTo([app.url]);
+  const { post, events, finished, routeTo } = await sendTo([app.url]);
   const secondsBetweenTries = [1, 2, 3, 4];
   await runWorker({ secondsBetweenTries });
   app.answer = ({ body }) =>
@@ -310,7 +199,7 @@ test("an event that keeps failing gets 5 tries at the set gaps and is Stuck, and
       ? { status: 429, headers: { "Retry-After": "0" } }
       : undefined;
   await post("bad");
-  for (let number = 0; number < 5; number += 1) {
+  for (let number = 0; number < 20; number += 1) {
     await post(`good ${String(number)}`);
     await sleep(500);
   }
@@ -319,12 +208,12 @@ test("an event that keeps failing gets 5 tries at the set gaps and is Stuck, and
 
   const requests = app.requests.filter(({ body }) => body.toString() === "bad");
   expect(requests).toHaveLength(5);
-  secondsBetweenTries.forEach((gap, index) => {
-    const waited = (requests[index + 1]?.at ?? 0) - (requests[index]?.at ?? 0);
-    // Postgres times the gap, and its clock in Docker jumps by up to 200 ms against the clock of this machine.
-    expect(waited).toBeGreaterThanOrEqual(gap * 1000 - 250);
-    expect(waited).toBeLessThan(gap * 1000 + 700);
-  });
+  const lateBy = secondsBetweenTries.map(
+    (gap, index) =>
+      (requests[index + 1]?.at ?? 0) - (requests[index]?.at ?? 0) - gap * 1000,
+  );
+  expect(Math.min(...lateBy)).toBeGreaterThanOrEqual(-250);
+  expect(secondShortest(lateBy)).toBeLessThan(500);
   const [bad, ...good] = (await events()).map(
     ({ deliveries }) => deliveries[0],
   );
@@ -337,7 +226,11 @@ test("an event that keeps failing gets 5 tries at the set gaps and is Stuck, and
   expect(
     bad?.tries.map(({ outcome, replyCode }) => [outcome, replyCode]),
   ).toEqual(Array(5).fill(["failure", 429]));
-  expect(good).toHaveLength(5);
+  expect(await routeTo(app.url)).toMatchObject({
+    state: "sending",
+    pauseNumber: 0,
+  });
+  expect(good).toHaveLength(20);
   for (const delivery of good) {
     expect(delivery?.state).toBe("delivered");
     expect(delivery?.tries).toHaveLength(1);
@@ -369,19 +262,70 @@ test("a redirect is a failure and is not followed", async () => {
   const app = apps.add();
   const elsewhere = apps.add();
   app.answer = () => ({ status: 307, headers: { Location: elsewhere.url } });
-  const { post, onlyDelivery, finished } = await sendTo([app.url]);
-  await runWorker({ secondsBetweenTries: [1, 1, 1, 1] });
+  const { post, onlyDelivery } = await sendTo([app.url]);
+  await runWorker({ secondsBetweenTries: [600, 600, 600, 600] });
   await post();
-  await finished();
+  await until(
+    async () => (await onlyDelivery()).delivery.tries[0]?.outcome === "failure",
+  );
 
   expect(elsewhere.requests).toHaveLength(0);
-  const { delivery } = await onlyDelivery();
-  expect(delivery.state).toBe("stuck");
-  expect(delivery.tries[0]).toMatchObject({
-    outcome: "failure",
-    replyCode: 307,
-    reason: null,
-  });
+  expect((await onlyDelivery()).delivery.tries).toMatchObject([
+    { replyCode: 307, reason: null },
+  ]);
+});
+
+test("answers of 421 and 407 are each one request, recorded with their code and text", async () => {
+  const [misdirected, proxy] = [apps.add(), apps.add()];
+  misdirected.answer = () => ({ status: 421, body: "Wrong server" });
+  proxy.answer = () => ({ status: 407, body: "Log in to the proxy" });
+  const { post, events } = await sendTo([misdirected.url, proxy.url]);
+  await runWorker({ secondsBetweenTries: [600, 600, 600, 600] });
+  await post();
+  const tries = async () =>
+    (await events()).flatMap(({ deliveries }) =>
+      deliveries.map((delivery) => delivery.tries[0]),
+    );
+  await until(async () =>
+    (await tries()).every((one) => one?.outcome === "failure"),
+  );
+
+  expect([misdirected.requests.length, proxy.requests.length]).toEqual([1, 1]);
+  expect(await tries()).toMatchObject([
+    { replyCode: 421, reason: null, replyText: "Wrong server" },
+    { replyCode: 407, reason: null, replyText: "Log in to the proxy" },
+  ]);
+});
+
+test("apps that answer 101 and change the protocol get one request per try, and hold up nobody", async () => {
+  const changing = Array.from({ length: 11 }, () => apps.add());
+  for (const app of changing)
+    app.answer = () => ({
+      status: 101,
+      headers: { Connection: "Upgrade", Upgrade: "websocket" },
+    });
+  const healthy = apps.add();
+  const toChanging = await sendTo(changing.map(({ url }) => url));
+  const toHealthy = await sendTo([healthy.url]);
+  // Together they take all 33 places.
+  for (let sent = 0; sent < 3; sent += 1) await toChanging.post();
+  await runWorker({ secondsBetweenTries: [600, 600, 600, 600] });
+  await until(() => changing.every(({ requests }) => requests.length === 3));
+  await toHealthy.post();
+  await toHealthy.finished(5_000);
+
+  expect(healthy.requests).toHaveLength(1);
+  const tries = (await toChanging.events()).flatMap(({ deliveries }) =>
+    deliveries.flatMap((delivery) => delivery.tries),
+  );
+  expect(tries).toHaveLength(33);
+  for (const one of tries)
+    expect(one).toMatchObject({
+      outcome: "failure",
+      replyCode: null,
+      reason:
+        "the request ended without an answer, as with a WebSocket address",
+    });
 });
 
 test("an app that cannot be reached is a failure with its reason in words", async () => {
@@ -397,15 +341,11 @@ test("an app that cannot be reached is a failure with its reason in words", asyn
   const port =
     address !== null && typeof address === "object" ? address.port : 0;
 
-  const proxy = apps.add();
-  proxy.answer = () => ({ status: 407 });
-
   const { post, events } = await sendTo([
     refused,
     `http://127.0.0.1:${String(port)}/`,
     "http://no-such-host.invalid/",
     "not a URL",
-    proxy.url,
   ]);
   await runWorker({ secondsBetweenTries: [600, 600, 600, 600] });
   await post();
@@ -416,7 +356,7 @@ test("an app that cannot be reached is a failure with its reason in words", asyn
   await until(
     async () =>
       (await tries()).filter(({ outcome }) => outcome === "failure").length ===
-      5,
+      4,
   );
   hangingUp.close();
 
@@ -428,7 +368,6 @@ test("an app that cannot be reached is a failure with its reason in words", asyn
     "the connection was closed before an answer",
     "the address was not found",
     "the request failed: Invalid URL",
-    "the request failed, and no reason was given. An answer with code 407 does this.",
   ]);
 });
 
@@ -441,16 +380,27 @@ test("the first 2,000 characters of a reply are kept, and no more of it is waite
   });
   const zero = apps.add();
   zero.answer = () => ({ status: 200, body: "a\0b" });
-  const { post, events, finished } = await sendTo([long.url, zero.url]);
+  const compressed = apps.add();
+  compressed.answer = () => ({
+    status: 200,
+    headers: { "Content-Encoding": "gzip" },
+    body: gzipSync("Thank you"),
+  });
+  const { post, events, finished } = await sendTo([
+    long.url,
+    zero.url,
+    compressed.url,
+  ]);
   await runWorker();
   await post();
   await finished();
 
   const [event] = await events();
-  const [first, second] = event?.deliveries ?? [];
+  const [first, second, third] = event?.deliveries ?? [];
   expect(first?.tries[0]?.replyText).toBe("\u20b9".repeat(1_999) + "\u{1F600}");
   expect(first?.tries[0]).toMatchObject({ outcome: "success" });
   expect(second?.tries[0]?.replyText).toBe("a\uFFFDb");
+  expect(third?.tries[0]?.replyText).toBe("Thank you");
   await until(() => long.open === 0);
 });
 
@@ -490,8 +440,8 @@ test("a worker killed before it saved the reply leaves the event to be sent agai
   expect(after?.eventId).toBe(before?.eventId);
   const waited = (after?.at ?? 0) - (before?.at ?? 0);
   console.log(`Sent again after ${String(waited)} ms`);
-  expect(waited).toBeGreaterThanOrEqual(19_900);
-  expect(waited).toBeLessThan(25_500);
+  expect(waited).toBeGreaterThanOrEqual(20_000 - CLOCK_SLACK_MS);
+  expect(waited).toBeLessThan(25_000 + CLOCK_SLACK_MS);
   const { delivery } = await onlyDelivery();
   expect(delivery).toMatchObject({
     state: "delivered",
@@ -589,6 +539,27 @@ test("a try that the database refuses to start is started again without a rush",
   });
 });
 
+test("a try whose start was saved without the worker hearing so is still sent, and none is used up", async () => {
+  const app = apps.add();
+  const { post, onlyDelivery, finished } = await sendTo([app.url]);
+  await post();
+  await prisma.delivery.updateMany({ data: { triesLeft: 1 } });
+  const gate = await openGate(databaseUrl);
+  gate.loseAnswerToCommitAfter('INSERT INTO "public"."Try"');
+  const running = await runWorker({}, gate.url);
+  await finished();
+  expect(running.errors()).toContain("A try was not started");
+  await running.stop();
+  await gate.close();
+
+  expect(app.requests).toHaveLength(1);
+  expect((await onlyDelivery()).delivery).toMatchObject({
+    state: "delivered",
+    triesLeft: 0,
+    tries: [{ outcome: "success" }],
+  });
+});
+
 test("a reply is still saved when the database was away for longer than the 20 seconds of a job", async () => {
   const [app, lastTry] = [apps.add(), apps.add()];
   const { post, events, finished } = await sendTo([app.url, lastTry.url]);
@@ -604,7 +575,7 @@ test("a reply is still saved when the database was away for longer than the 20 s
   const gate = await openGate(databaseUrl);
   const answer = { status: 200, afterMs: 500 };
   app.answer = lastTry.answer = () => answer;
-  worker = await startWorker(gate.url);
+  const running = await runWorker({}, gate.url);
   try {
     await until(() => app.open + lastTry.open === 2);
     gate.shut();
@@ -622,7 +593,7 @@ test("a reply is still saved when the database was away for longer than the 20 s
   }
   await finished();
   await until(async () => (await openJobs()).length === 0);
-  await worker.stop();
+  await running.stop();
   await gate.close();
 
   expect([app.requests.length, lastTry.requests.length]).toEqual([1, 1]);
@@ -643,7 +614,7 @@ test("a reply is saved although the connection that was saving it went silent", 
     gate.silenceNextThatSends('"Delivery"');
     return undefined;
   };
-  worker = await startWorker(gate.url);
+  const running = await runWorker({}, gate.url);
   await post();
   await until(async () => {
     const { rows } = await pool.query(
@@ -656,7 +627,7 @@ test("a reply is saved although the connection that was saving it went silent", 
     25_000,
   );
   await finished();
-  await worker.stop();
+  await running.stop();
   await gate.close();
 
   expect(app.requests).toHaveLength(1);
@@ -670,13 +641,13 @@ test("a stop signal right after a long time without the database still saves the
     gate.shut();
     return undefined;
   };
-  worker = await startWorker(gate.url);
+  const running = await runWorker({}, gate.url);
   await post();
   await until(() => app.requests.length === 1);
   await sleep(22_000);
   gate.open();
-  worker.signalStop();
-  expect(await worker.exited).toBe(0);
+  running.signalStop();
+  expect(await running.exited).toBe(0);
   await gate.close();
 
   expect((await onlyDelivery()).delivery).toMatchObject({
@@ -766,7 +737,7 @@ test("a slow app with 100 events waiting does not hold up a healthy one", async 
       receivedAt.getTime(),
   );
   console.log(`Healthy app, longest wait ${String(Math.max(...waits))} ms`);
-  expect(Math.max(...waits)).toBeLessThan(500);
+  expect(Math.max(...waits)).toBeLessThan(500 + CLOCK_SLACK_MS);
 
   await toSlow.finished();
   expect(slow.requests).toHaveLength(100);

@@ -17,19 +17,42 @@ export async function checkNothingDisagrees(
   queueSchema = "pgboss",
 ) {
   const deliveries = await prisma.delivery.findMany({
-    include: { app: true, tries: { orderBy: { startedAt: "asc" } } },
+    include: {
+      app: true,
+      route: true,
+      tries: { orderBy: { startedAt: "asc" } },
+    },
   });
-  const { rows: jobs } = await pool.query<{ id: string; deliveryId: string }>(
-    `select id, data ->> 'deliveryId' as "deliveryId" from ${queueSchema}.job where state in ('created', 'retry', 'active')`,
+  const { rows: jobs } = await pool.query<{
+    id: string;
+    deliveryId: string | null;
+    routeId: string | null;
+  }>(
+    `select id, data ->> 'deliveryId' as "deliveryId", data ->> 'routeId' as "routeId" from ${queueSchema}.job where state in ('created', 'retry', 'active')`,
   );
   const disagreements: string[] = [];
   const unmatched = new Set(apps.all().flatMap((app) => app.requests));
 
-  for (const { id, state, jobId, app, eventId, tries } of deliveries) {
+  for (const route of await prisma.route.findMany()) {
+    const itsJobs = jobs.filter((job) => job.routeId === route.id);
+    if (itsJobs.some((job) => job.id !== route.jobId))
+      disagreements.push(`Route ${route.id} has a job it does not expect`);
+    if (route.jobId !== null && itsJobs.length === 0)
+      disagreements.push(`Route ${route.id} expects a job that is not there`);
+    if (
+      route.state === "paused" &&
+      (route.jobId === null) !== (route.checkingStoppedAt !== null)
+    )
+      disagreements.push(`Route ${route.id} is Paused and never checked again`);
+  }
+
+  for (const { id, state, jobId, app, route, eventId, tries } of deliveries) {
     const requests = apps
       .byUrl(app.url)
       ?.requests.filter((request) => request.eventId === eventId);
-    for (const { startedAt, finishedAt, replyCode, outcome } of tries) {
+    for (const { startedAt, finishedAt, replyCode, outcome, reason } of tries) {
+      // Then a request in its time belongs to no try, or to a later one.
+      if (reason?.startsWith("Not sent.")) continue;
       const from = startedAt.getTime() - SLACK_MS;
       const to = (finishedAt?.getTime() ?? Infinity) + SLACK_MS;
       const request = requests?.find(
@@ -42,7 +65,14 @@ export async function checkNothingDisagrees(
     }
 
     const itsJobs = jobs.filter((job) => job.deliveryId === id);
-    if (state === "waiting" && !itsJobs.some((job) => job.id === jobId))
+    // A held delivery waits for its route: for the next check, the rest of the catch-up or the owner.
+    const isHeld =
+      jobId === null && (route.state === "paused" || route.jobId !== null);
+    if (
+      state === "waiting" &&
+      !isHeld &&
+      !itsJobs.some((job) => job.id === jobId)
+    )
       disagreements.push(`${id} is Waiting and nothing will ever send it`);
     if (state !== "waiting" && itsJobs.length > 0)
       disagreements.push(`${id} is ${state} and still has a job`);

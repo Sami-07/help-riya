@@ -1,0 +1,168 @@
+import { randomUUID } from "node:crypto";
+import { addApp, addSender, createAccount } from "database/account";
+import { createPrisma, type SenderKind } from "database/client";
+import { findApp } from "database/app";
+import { findEvent } from "database/event";
+import type { rules } from "database/rules";
+import pg from "pg";
+import { createReceiver } from "receiver/receive";
+import { serve } from "receiver/serve";
+import { afterAll, afterEach, beforeAll, beforeEach, expect } from "vitest";
+import { checkNothingDisagrees } from "./check-nothing-disagrees.ts";
+import { createOwnDatabase } from "./own-database.ts";
+import { playApps } from "./play-apps.ts";
+import { startWorker } from "./start-worker.ts";
+
+// What every test of the event's path needs. Each test file that imports this gets its own database.
+export const databaseUrl = await createOwnDatabase();
+export const pool = new pg.Pool({ connectionString: databaseUrl });
+export const prisma = createPrisma(pool);
+const receiver = createReceiver(databaseUrl);
+let served: Awaited<ReturnType<typeof serve>>;
+export let apps: Awaited<ReturnType<typeof playApps>>;
+export let worker: Awaited<ReturnType<typeof startWorker>> | undefined;
+
+beforeAll(async () => {
+  served = await serve(receiver.fetch);
+  // Nothing is ever deleted from our tables. A delete fails here, in every test.
+  await pool.query(`
+    create function refuse_delete() returns trigger language plpgsql as $$ begin raise 'a row was deleted'; end $$;
+    ${["Account", "Sender", "App", "Route", "Event", "Delivery", "Try"]
+      .map(
+        (table) =>
+          `create trigger refuse_delete before delete on "${table}" for each row execute function refuse_delete();`,
+      )
+      .join("\n")}`);
+});
+
+beforeEach(async () => {
+  apps = await playApps();
+});
+
+afterEach(async () => {
+  await worker?.stop();
+  worker = undefined;
+  try {
+    await checkNothingDisagrees(prisma, pool, apps);
+  } finally {
+    await apps.close();
+    await pool.query('truncate "Account" cascade; delete from pgboss.job');
+  }
+});
+
+afterAll(async () => {
+  await served.close();
+  await receiver.close();
+  await prisma.$disconnect();
+  await pool.end();
+});
+
+// Postgres times the gaps. On Docker for Windows its clock runs fast and jumps back by up to 900 ms every 29 seconds.
+export const CLOCK_SLACK_MS = 1_000;
+
+/**
+ * Shows the pace of a few jobs. One of them may be late by a jump of that clock, and another by up to 5 seconds,
+ * when pg-boss missed the signal and its backup look finds the job.
+ */
+export const secondShortest = (waits: number[]) =>
+  waits.toSorted((one, other) => one - other)[1];
+
+/** An account with one sender whose events go to each of the given URLs. */
+export async function sendTo(urls: string[], kind: SenderKind = "stripe") {
+  const account = await createAccount(prisma, {
+    clerkUserId: `user_${randomUUID()}`,
+    email: "riya@shop.in",
+    hasRealInbox: true,
+  });
+  const addPoster = async (kind: SenderKind) => {
+    const { token } = await addSender(prisma, {
+      accountId: account.id,
+      kind,
+      name: "A sender",
+    });
+    return async (
+      body: string | Uint8Array<ArrayBuffer> = "{}",
+      headers: Record<string, string> = {},
+    ) => {
+      const reply = await fetch(`${served.url}/${kind}/${token}`, {
+        method: "POST",
+        body,
+        headers,
+      });
+      expect(reply.status).toBe(200);
+    };
+  };
+  const post = await addPoster(kind);
+  for (const url of urls)
+    await addApp(prisma, { accountId: account.id, name: "An app", url });
+
+  const events = async () => {
+    const saved = await prisma.event.findMany({
+      where: { accountId: account.id },
+      orderBy: { id: "asc" },
+      select: { id: true },
+    });
+    return Promise.all(
+      saved.map(async ({ id }) => {
+        const event = await findEvent(prisma, account.id, id);
+        if (!event) throw new Error("The event is gone");
+        return event;
+      }),
+    );
+  };
+  /** The routes to the app with this URL, as the app's page will show them. */
+  const routesTo = async (url: string) => {
+    const { id } = await prisma.app.findFirstOrThrow({
+      where: { accountId: account.id, url },
+    });
+    return (await findApp(prisma, account.id, id))?.routes ?? [];
+  };
+  return {
+    post,
+    events,
+    /** Adds a second sender, which goes to the same apps, and returns what posts its events. */
+    addPoster,
+    routesTo,
+    /** The only route to the app with this URL. */
+    routeTo: async (url: string) => {
+      const [route] = await routesTo(url);
+      if (!route) throw new Error("There is no route");
+      return route;
+    },
+    /** The only delivery of the only event. */
+    onlyDelivery: async () => {
+      const [event] = await events();
+      const [delivery] = event?.deliveries ?? [];
+      if (!event || !delivery) throw new Error("There is no delivery");
+      return { event, delivery };
+    },
+    /** Waits until no delivery of the account is Waiting. */
+    finished: (timeout?: number) =>
+      until(async () => {
+        const waiting = await prisma.delivery.count({
+          where: { event: { accountId: account.id }, state: "waiting" },
+        });
+        return waiting === 0;
+      }, timeout),
+  };
+}
+
+export async function runWorker(
+  changedRules: Partial<typeof rules> = {},
+  url = databaseUrl,
+) {
+  worker = await startWorker(url, changedRules);
+  return worker;
+}
+
+export const until = (
+  isTrue: () => boolean | Promise<boolean>,
+  timeout = 12_000,
+) => expect.poll(isTrue, { timeout, interval: 50 }).toBe(true);
+
+export const openJobs = async () => {
+  const { rows } = await pool.query<{ id: string }>(
+    "select id from pgboss.job where state < 'completed'",
+  );
+  return rows;
+};

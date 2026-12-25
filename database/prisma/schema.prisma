@@ -26,6 +26,11 @@ enum TestAppSwitch {
   failing
 }
 
+enum RouteState {
+  sending
+  paused
+}
+
 enum DeliveryState {
   waiting
   delivered
@@ -82,14 +87,26 @@ model App {
 }
 
 model Route {
-  id          String     @id @default(uuid(7)) @db.Uuid
-  senderId    String     @db.Uuid
-  sender      Sender     @relation(fields: [senderId], references: [id])
-  appId       String     @db.Uuid
-  app         App        @relation(fields: [appId], references: [id])
-  isOn        Boolean    @default(true)
-  turnedOffAt DateTime?  @db.Timestamptz(3)
-  deliveries  Delivery[]
+  id                String     @id @default(uuid(7)) @db.Uuid
+  senderId          String     @db.Uuid
+  sender            Sender     @relation(fields: [senderId], references: [id])
+  appId             String     @db.Uuid
+  app               App        @relation(fields: [appId], references: [id])
+  isOn              Boolean    @default(true)
+  turnedOffAt       DateTime?  @db.Timestamptz(3)
+  /// Paused by us. A pause by the owner is on the app.
+  state             RouteState @default(sending)
+  failuresInARow    Int        @default(0)
+  pausedAt          DateTime?  @db.Timestamptz(3)
+  /// Goes up at every pause.
+  pauseNumber       Int        @default(0)
+  /// The one pg-boss job that may act on this route next: its next check, or the rest of its catch-up.
+  jobId             String?    @db.Uuid
+  /// The number of the held delivery that was checked last.
+  lastCheckedNumber Int?
+  /// Checking stops when a pause has lasted too long.
+  checkingStoppedAt DateTime?  @db.Timestamptz(3)
+  deliveries        Delivery[]
 
   @@unique([senderId, appId])
 }
@@ -131,6 +148,7 @@ model Delivery {
   tries      Try[]
 
   @@unique([eventId, routeId])
+  @@index([routeId, state, number])
 }
 
 model Try {
@@ -140,7 +158,7 @@ model Try {
   kind        TryKind
   /// Which re-send it belongs to. 0 is the first run.
   resend      Int
-  /// The route's pause number when the try started. 0 until a route can be paused.
+  /// The route's pause number when the try started. A reply that comes after another pause is told apart by it.
   pauseNumber Int         @default(0)
   /// When the request went out, so the time since the event arrived is ours and the time until finishedAt is the app's.
   startedAt   DateTime    @db.Timestamptz(3)
