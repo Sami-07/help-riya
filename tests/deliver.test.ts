@@ -13,6 +13,7 @@ import {
   pool,
   prisma,
   runWorker,
+  secondShortest,
   sendTo,
   until,
   worker,
@@ -207,11 +208,12 @@ test("an event that keeps failing gets 5 tries at the set gaps and is Stuck, the
 
   const requests = app.requests.filter(({ body }) => body.toString() === "bad");
   expect(requests).toHaveLength(5);
-  secondsBetweenTries.forEach((gap, index) => {
-    const waited = (requests[index + 1]?.at ?? 0) - (requests[index]?.at ?? 0);
-    expect(waited).toBeGreaterThanOrEqual(gap * 1000 - 250);
-    expect(waited).toBeLessThan(gap * 1000 + 500 + CLOCK_SLACK_MS);
-  });
+  const lateBy = secondsBetweenTries.map(
+    (gap, index) =>
+      (requests[index + 1]?.at ?? 0) - (requests[index]?.at ?? 0) - gap * 1000,
+  );
+  expect(Math.min(...lateBy)).toBeGreaterThanOrEqual(-250);
+  expect(secondShortest(lateBy)).toBeLessThan(500);
   const [bad, ...good] = (await events()).map(
     ({ deliveries }) => deliveries[0],
   );
@@ -293,6 +295,37 @@ test("answers of 421 and 407 are each one request, recorded with their code and 
     { replyCode: 421, reason: null, replyText: "Wrong server" },
     { replyCode: 407, reason: null, replyText: "Log in to the proxy" },
   ]);
+});
+
+test("apps that answer 101 and change the protocol get one request per try, and hold up nobody", async () => {
+  const changing = Array.from({ length: 11 }, () => apps.add());
+  for (const app of changing)
+    app.answer = () => ({
+      status: 101,
+      headers: { Connection: "Upgrade", Upgrade: "websocket" },
+    });
+  const healthy = apps.add();
+  const toChanging = await sendTo(changing.map(({ url }) => url));
+  const toHealthy = await sendTo([healthy.url]);
+  // Together they take all 33 places.
+  for (let sent = 0; sent < 3; sent += 1) await toChanging.post();
+  await runWorker({ secondsBetweenTries: [600, 600, 600, 600] });
+  await until(() => changing.every(({ requests }) => requests.length === 3));
+  await toHealthy.post();
+  await toHealthy.finished(5_000);
+
+  expect(healthy.requests).toHaveLength(1);
+  const tries = (await toChanging.events()).flatMap(({ deliveries }) =>
+    deliveries.flatMap((delivery) => delivery.tries),
+  );
+  expect(tries).toHaveLength(33);
+  for (const one of tries)
+    expect(one).toMatchObject({
+      outcome: "failure",
+      replyCode: null,
+      reason:
+        "the request ended without an answer, as with a WebSocket address",
+    });
 });
 
 test("an app that cannot be reached is a failure with its reason in words", async () => {

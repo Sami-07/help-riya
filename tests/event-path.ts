@@ -24,6 +24,15 @@ export let worker: Awaited<ReturnType<typeof startWorker>> | undefined;
 
 beforeAll(async () => {
   served = await serve(receiver.fetch);
+  // Nothing is ever deleted from our tables. A delete fails here, in every test.
+  await pool.query(`
+    create function refuse_delete() returns trigger language plpgsql as $$ begin raise 'a row was deleted'; end $$;
+    ${["Account", "Sender", "App", "Route", "Event", "Delivery", "Try"]
+      .map(
+        (table) =>
+          `create trigger refuse_delete before delete on "${table}" for each row execute function refuse_delete();`,
+      )
+      .join("\n")}`);
 });
 
 beforeEach(async () => {
@@ -48,8 +57,15 @@ afterAll(async () => {
   await pool.end();
 });
 
-// Postgres times the gaps. On Docker for Windows its clock runs fast and jumps back by up to 800 ms every 29 seconds.
-export const CLOCK_SLACK_MS = 800;
+// Postgres times the gaps. On Docker for Windows its clock runs fast and jumps back by up to 900 ms every 29 seconds.
+export const CLOCK_SLACK_MS = 1_000;
+
+/**
+ * Shows the pace of a few jobs. One of them may be late by a jump of that clock, and another by up to 5 seconds,
+ * when pg-boss missed the signal and its backup look finds the job.
+ */
+export const secondShortest = (waits: number[]) =>
+  waits.toSorted((one, other) => one - other)[1];
 
 /** An account with one sender whose events go to each of the given URLs. */
 export async function sendTo(urls: string[], kind: SenderKind = "stripe") {

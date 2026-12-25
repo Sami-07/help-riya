@@ -50,7 +50,9 @@ export async function checkNothingDisagrees(
     const requests = apps
       .byUrl(app.url)
       ?.requests.filter((request) => request.eventId === eventId);
-    for (const { startedAt, finishedAt, replyCode, outcome } of tries) {
+    for (const { startedAt, finishedAt, replyCode, outcome, reason } of tries) {
+      // Then a request in its time belongs to no try, or to a later one.
+      if (reason?.startsWith("Not sent.")) continue;
       const from = startedAt.getTime() - SLACK_MS;
       const to = (finishedAt?.getTime() ?? Infinity) + SLACK_MS;
       const request = requests?.find(
