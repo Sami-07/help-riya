@@ -604,7 +604,7 @@ test("replies that come after the pause are saved on their tries and change noth
   const { lastReply, ...route } = await routeTo(app.url);
   expect(route).toMatchObject({ state: "paused", failuresInARow: 3, held: 4 });
   // One of the 5 that were held is Delivered by now.
-  expect(atThePause).toMatchObject({ ...route, held: 5 });
+  expect(atThePause).toMatchObject({ ...route, waiting: 5, held: 5 });
   expect(lastReply?.finishedAt).toEqual(
     [success, failure]
       .map((one) => one?.tries[0]?.finishedAt)

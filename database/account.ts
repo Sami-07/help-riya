@@ -1,4 +1,5 @@
 import { randomInt } from "node:crypto";
+import { assertUrl } from "./app-url.ts";
 import type { Prisma, PrismaClient, SenderKind } from "./generated/client.ts";
 
 const LETTERS_AND_DIGITS =
@@ -92,11 +93,6 @@ export function receivingUrl(
   return new URL(`/${kind}/${token}`, receiverUrl).href;
 }
 
-/** Whether the URL is on the receiver's own host. As an app's URL it would send each event back to us. */
-export function isOnReceiver(receiverUrl: string, url: string) {
-  return new URL(url).host === new URL(receiverUrl).host;
-}
-
 /** The sender goes to every app of the account except the unticked ones. */
 export function addSender(
   prisma: PrismaClient,
@@ -154,11 +150,12 @@ export function addTestApp(
   );
 }
 
-function createApp(
+async function createApp(
   prisma: PrismaClient,
   app: Omit<Prisma.AppUncheckedCreateInput, "routes">,
   untickedSenderIds: string[],
 ) {
+  assertUrl(app.url);
   return prisma.$transaction(async (tx) => {
     await lockAccount(tx, app.accountId);
     const senders = await tx.sender.findMany({
@@ -190,20 +187,11 @@ export async function renameSender(
   });
 }
 
-export async function changeApp(
-  prisma: PrismaClient,
+/** Without this, a sender and an app added at the same moment would not see each other and get no route. */
+export async function lockAccount(
+  tx: Prisma.TransactionClient,
   accountId: string,
-  appId: string,
-  { name, url }: { name: string; url?: string | undefined },
 ) {
-  await prisma.app.update({
-    where: { id: appId, accountId },
-    data: { name, url },
-  });
-}
-
-// Without this, a sender and an app added at the same moment would not see each other and get no route.
-async function lockAccount(tx: Prisma.TransactionClient, accountId: string) {
   await tx.$queryRaw`select id from "Account" where id = ${accountId}::uuid for no key update`;
 }
 

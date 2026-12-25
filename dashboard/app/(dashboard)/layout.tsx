@@ -18,7 +18,6 @@ export default keepLastGood(async function DashboardLayout({
   const { senders, apps } = await getSendersAndApps();
   return (
     <div className="min-h-screen md:grid md:grid-cols-[13rem_minmax(0,1fr)]">
-      <KeepReading />
       <SaveTimeZone />
       <aside className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b bg-muted/40 p-3 md:sticky md:top-0 md:h-screen md:flex-col md:flex-nowrap md:overflow-y-auto md:items-stretch md:border-r md:border-b-0">
         <Link href="/" className="px-2">
@@ -66,7 +65,9 @@ export default keepLastGood(async function DashboardLayout({
           <SignOutButton />
         </div>
       </aside>
-      <main className="min-w-0 p-4">{children}</main>
+      <main className="min-w-0 p-4">
+        <KeepReading>{children}</KeepReading>
+      </main>
     </div>
   );
 });

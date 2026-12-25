@@ -1,13 +1,25 @@
+import { findApp } from "database/app";
+import { MINUTES_BEFORE_FAILING_MESSAGE } from "database/controls";
+import { findOutages } from "database/outage";
 import { listReceipts } from "database/test-app";
+import { cn } from "cn";
 import { notFound } from "next/navigation";
+import { STATUS_CODES } from "node:http";
 import { z } from "zod";
+import { ActionButton } from "@/components/action-button";
 import { ActionForm } from "@/components/action-form";
+import { StatusDot, StatusWord, type Status } from "@/components/status-word";
 import { TestAppSwitch } from "@/components/test-app-switch";
 import { NameField, UrlField } from "@/components/text-field";
+import { TickList } from "@/components/tick-list";
+import { TryNowButton } from "@/components/try-now-button";
 import { SHOWN_AT_A_TIME, WhatCameIn } from "@/components/what-came-in";
+import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
+import { WaitPicker } from "@/components/wait-picker";
 import { getAccount, getSendersAndApps, prisma } from "@/lib/account";
-import { changeApp } from "@/lib/actions";
+import { changeApp, pauseApp, resumeApp, tryAppNow } from "@/lib/actions";
 import { keepLastGood } from "@/lib/keep-last-good";
+import { count, fromTo, howLong, timeSince, when } from "@/lib/time";
 
 // Whatever cannot be read in the address is left out.
 const shown = z.coerce
@@ -26,58 +38,357 @@ export default keepLastGood(async function AppPage({
 }) {
   const { id } = await params;
   const limit = shown.parse((await searchParams).show);
-  const { id: accountId } = await getAccount();
-  const { apps } = await getSendersAndApps();
-  const app = apps.find((one) => one.id === id);
+  const { id: accountId, timeZone } = await getAccount();
+  const app = await findApp(prisma, accountId, id);
   if (!app) notFound();
+  const { senders } = await getSendersAndApps();
+  const routes = senders.map((sender) => ({
+    sender,
+    route: app.routes.find(({ senderId }) => senderId === sender.id),
+  }));
+  const { last24Hours: outages } = await findOutages(prisma, accountId, app.id);
   // Read here and not in a component below, where `keepLastGood` would not see it fail.
   const receipts =
     app.testAppSwitch && (await listReceipts(prisma, accountId, app.id, limit));
   return (
-    <div className="max-w-xl space-y-8">
-      <div>
-        <h1 className="text-3xl font-semibold tracking-tight break-words">
-          {app.name}
-        </h1>
-        <p className="mt-1 font-mono text-xs break-all text-muted-foreground">
-          {app.url}
-        </p>
+    <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_20rem]">
+      <div className="min-w-0 space-y-4">
+        <div>
+          <h1 className="flex gap-2 text-xl font-semibold">
+            <StatusDot
+              status={
+                hasStoppedTrying(app) ? "Stopped trying" : STATUS_OF[app.state]
+              }
+              className="mt-2.25 size-2.5"
+            />
+            <span className="min-w-0 break-words">{app.name}</span>
+          </h1>
+          <p className="font-mono text-xs break-all text-muted-foreground">
+            {app.url}
+          </p>
+          {app.testAppSwitch && (
+            <p className="text-sm text-muted-foreground">Test app</p>
+          )}
+        </div>
+        <Status
+          app={app}
+          workingSince={outages[0]?.endedAt}
+          timeZone={timeZone}
+        />
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <Stat label="Arrived, 24 hours" value={app.last24Hours.arrived} />
+          <Stat label="Delivered" value={app.last24Hours.delivered} />
+          <Stat label="Waiting" value={app.waiting} tone="text-warn" />
+          <Stat label="Stuck" value={app.stuck} tone="text-trouble" />
+        </div>
+        <section className="space-y-2">
+          <h2 className="text-sm font-semibold">What sends to it</h2>
+          <ul className="divide-y rounded-lg border text-sm">
+            {routes.map(({ sender, route }) => {
+              const { status, text } = describeRoute(app, route, timeZone);
+              return (
+                <li
+                  key={sender.id}
+                  className="grid gap-x-4 gap-y-1 px-3 py-2.5 sm:grid-cols-[8rem_1fr]"
+                >
+                  <StatusWord status={status} />
+                  <div className="min-w-0">
+                    <p className="font-medium break-words">
+                      {sender.name} → {app.name}
+                    </p>
+                    {text && <p className="text-muted-foreground">{text}</p>}
+                  </div>
+                </li>
+              );
+            })}
+            {routes.length === 0 && (
+              <li className="px-3 py-2.5 text-muted-foreground">
+                No senders yet. Add one, and its events come here.
+              </li>
+            )}
+          </ul>
+        </section>
+        {outages.length > 0 && (
+          <section className="space-y-2">
+            <h2 className="text-sm font-semibold">
+              When it failed, last 24 hours
+            </h2>
+            <div className="rounded-lg border">
+              <Table>
+                <TableBody>
+                  {outages.map((outage) => (
+                    <TableRow key={outage.id}>
+                      <TableCell className="px-3 py-1.5 font-mono text-xs whitespace-normal">
+                        {fromTo(outage.startedAt, outage.endedAt, timeZone)}
+                      </TableCell>
+                      <TableCell className="px-3 py-1.5 whitespace-normal">
+                        {howLong(outage.lastedMs)}
+                      </TableCell>
+                      <TableCell className="px-3 py-1.5 text-right tabular-nums">
+                        {inFull(outage.waited)} waited
+                      </TableCell>
+                      <TableCell className="px-3 py-1.5 text-right tabular-nums">
+                        {inFull(outage.stuck)} stuck
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          </section>
+        )}
         {app.testAppSwitch && (
-          <p className="mt-1 text-sm text-muted-foreground">Test app</p>
+          <>
+            <section className="space-y-2">
+              <h2 className="text-sm font-semibold">Switch</h2>
+              <TestAppSwitch appId={app.id} position={app.testAppSwitch} />
+            </section>
+            {receipts && <WhatCameIn appId={app.id} {...receipts} />}
+          </>
         )}
       </div>
-      {app.testAppSwitch && (
-        <>
-          <section className="space-y-3">
-            <h2 className="text-base font-semibold">Switch</h2>
-            <TestAppSwitch appId={app.id} position={app.testAppSwitch} />
-          </section>
-          {receipts && <WhatCameIn appId={app.id} {...receipts} />}
-          <section className="space-y-1 text-sm">
-            <h2 className="text-base font-semibold">
-              Message me after the app has been failing for
-            </h2>
-            <p>{minutes(app.minutesBeforeFailingMessage)}</p>
-            <p className="text-muted-foreground">
-              Test apps start at 1 minute so you can see it quickly. Your own
-              apps start at 30.
+      <div className="min-w-0 space-y-4 text-sm">
+        <section className="space-y-5 rounded-lg border p-3">
+          <div>
+            <h2 className="mb-3 font-semibold">Settings</h2>
+            <WaitPicker
+              appId={app.id}
+              minutes={app.minutesBeforeFailingMessage}
+              choices={MINUTES_BEFORE_FAILING_MESSAGE}
+            />
+            {app.testAppSwitch && (
+              <p className="mt-1.5 text-muted-foreground">
+                Test apps start at 1 minute so you can see it quickly. Your own
+                apps start at 30.
+              </p>
+            )}
+          </div>
+          <ActionForm
+            action={changeApp.bind(null, app.id)}
+            button="Save"
+            workingText="Saving"
+          >
+            <NameField key={app.name} defaultValue={app.name} />
+            {!app.testAppSwitch && (
+              <UrlField key={app.url} defaultValue={app.url} />
+            )}
+            {senders.length > 0 && (
+              <div className="space-y-3">
+                <TickList
+                  key={routes.map(({ route }) => route?.isOn).join()}
+                  title="Senders it gets events from"
+                  items={routes.map(({ sender, route }) => ({
+                    id: sender.id,
+                    name: sender.name,
+                    isTicked: route?.isOn ?? false,
+                  }))}
+                />
+                <p className="text-muted-foreground">
+                  When you untick a sender, its events that are still waiting
+                  for this app become Not sent.
+                </p>
+              </div>
+            )}
+          </ActionForm>
+        </section>
+        {!app.testAppSwitch && (
+          <section className="space-y-2 rounded-lg border p-3">
+            <h2 className="font-semibold">For your developer</h2>
+            <p>
+              Your app may get the same event twice. Ignore an event whose ID
+              you have already handled.
+            </p>
+            <p>
+              If your app checks Stripe&apos;s signature, raise its age limit to
+              30 days.
             </p>
           </section>
-        </>
-      )}
-      <ActionForm
-        action={changeApp.bind(null, app.id)}
-        button="Save"
-        workingText="Saving"
-      >
-        <NameField key={app.name} defaultValue={app.name} />
-        {!app.testAppSwitch && (
-          <UrlField key={app.url} defaultValue={app.url} />
         )}
-      </ActionForm>
+      </div>
     </div>
   );
 });
 
-const minutes = (number: number) =>
-  `${String(number)} ${number === 1 ? "minute" : "minutes"}`;
+type App = NonNullable<Awaited<ReturnType<typeof findApp>>>;
+type Route = App["routes"][number];
+
+const STATUS_OF = {
+  working: "Working",
+  failing: "Failing",
+  paused_by_owner: "Paused by you",
+} as const;
+
+function Stat({
+  label,
+  value,
+  tone,
+}: {
+  label: string;
+  value: number;
+  tone?: string;
+}) {
+  return (
+    <div className="rounded-md border px-3 py-2">
+      <div className="text-xs text-muted-foreground">{label}</div>
+      <div
+        className={cn("text-lg font-semibold tabular-nums", value > 0 && tone)}
+      >
+        {inFull(value)}
+      </div>
+    </div>
+  );
+}
+
+function Status({
+  app,
+  workingSince,
+  timeZone,
+}: {
+  app: App;
+  workingSince: Date | null | undefined;
+  timeZone: string | null;
+}) {
+  const { state, since, waiting, lastReply } = app;
+  const failing = app.routes.filter((route) => route.state === "paused");
+  const isPaused = state === "paused_by_owner";
+  const hasStopped = hasStoppedTrying(app);
+  return (
+    <section className="rounded-lg border p-3 text-sm">
+      <h2 className="font-medium">
+        {state === "working" ? (
+          <Working app={app} since={workingSince} timeZone={timeZone} />
+        ) : (
+          <>
+            {STATUS_OF[state]}
+            {since && ` since ${when(since, timeZone)}`}.{" "}
+            {!isPaused && tryAgain(sharedPace(failing))}
+          </>
+        )}
+      </h2>
+      <div className="mt-1 space-y-1">
+        {hasStopped && since && (
+          <p>
+            {app.name} has failed for {timeSince(since)} and we have stopped
+            trying. {areSaved(waiting)}
+          </p>
+        )}
+        {isPaused && (
+          <p>
+            We send it nothing until you press Resume. New events are saved.
+          </p>
+        )}
+        {lastReply?.finishedAt && (
+          <p className="break-words">
+            {lastReply.replyCode === null
+              ? "Last try: "
+              : "Last reply from the app: "}
+            {lastReply.reason ??
+              [lastReply.replyCode, STATUS_CODES[lastReply.replyCode ?? 0]]
+                .join(" ")
+                .trim()}
+            , {when(lastReply.finishedAt, timeZone, true)}.
+          </p>
+        )}
+      </div>
+      <div className="mt-3 flex flex-wrap gap-2">
+        {state === "failing" && (
+          <TryNowButton
+            action={tryAppNow.bind(null, app.id)}
+            isBeingTried={failing.some((route) => route.isBeingChecked)}
+            lastReplyAt={failing
+              .map((route) => route.lastReply?.finishedAt?.toISOString())
+              .join()}
+            variant={hasStopped ? "outline" : "default"}
+          />
+        )}
+        {state !== "working" && (
+          <ActionButton
+            variant={state === "failing" && !hasStopped ? "outline" : "default"}
+            action={resumeApp.bind(null, app.id)}
+            workingText="Resuming"
+          >
+            {isPaused && waiting > 0
+              ? `Resume and send ${inFull(waiting)}`
+              : "Resume"}
+          </ActionButton>
+        )}
+        {!isPaused && (
+          <ActionButton
+            variant="outline"
+            action={pauseApp.bind(null, app.id)}
+            workingText="Pausing"
+          >
+            Pause
+          </ActionButton>
+        )}
+      </div>
+      {state === "failing" && (
+        <p className="mt-3 text-muted-foreground">
+          Try now sends one waiting event
+          {failing.length > 1 && " from each failing sender"} to see if the app
+          works again. Resume sends them all.
+        </p>
+      )}
+    </section>
+  );
+}
+
+/** When we still try one of its senders, it is Failing. */
+const hasStoppedTrying = ({ state, routes }: App) =>
+  state === "failing" &&
+  routes.every((route) => route.state === "sending" || route.checkingStoppedAt);
+
+function Working({
+  app: { routes, last24Hours },
+  since,
+  timeZone,
+}: {
+  app: App;
+  since: Date | null | undefined;
+  timeZone: string | null;
+}) {
+  if (routes.some(({ isSendingAgain }) => isSendingAgain))
+    return <StatusWord status="Sending again" />;
+  if (since) return `Working since ${when(since, timeZone)}.`;
+  if (last24Hours.hasFailedTry) return "Working.";
+  return "Working. No failed delivery in the last 24 hours.";
+}
+
+/** How often each of these is tried, or null when that is not the same for all of them. */
+function sharedPace(failing: Route[]) {
+  const [pace = null, ...others] = new Set(
+    failing.map(({ secondsBetweenChecks }) => secondsBetweenChecks),
+  );
+  return others.length === 0 ? pace : null;
+}
+
+function tryAgain(seconds: number | null) {
+  if (seconds === null) return undefined;
+  const minutes = seconds / 60;
+  return `We try again every ${minutes === 1 ? "minute" : count(minutes, "minute")}.`;
+}
+
+function describeRoute(
+  app: App,
+  route: Route | undefined,
+  timeZone: string | null,
+): { status: Status; text?: string | undefined } {
+  if (!route?.isOn)
+    return {
+      status: "Off",
+      ...(route?.turnedOffAt && {
+        text: `Off since ${when(route.turnedOffAt, timeZone)}.`,
+      }),
+    };
+  if (app.pausedByOwnerAt) return { status: "Paused by you" };
+  if (route.checkingStoppedAt)
+    return { status: "Stopped trying", text: areSaved(route.waiting) };
+  if (route.state === "paused")
+    return { status: "Failing", text: tryAgain(route.secondsBetweenChecks) };
+  return { status: route.isSendingAgain ? "Sending again" : "Working" };
+}
+
+const areSaved = (events: number) =>
+  `${count(events, "event")} ${events === 1 ? "is" : "are"} saved. Press Resume when the app is fixed.`;
+
+const inFull = (number: number) => number.toLocaleString("en-IN");

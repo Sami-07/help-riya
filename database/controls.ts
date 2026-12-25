@@ -1,0 +1,280 @@
+import { fromPrisma, type PgBoss } from "pg-boss";
+import { lockAccount } from "./account.ts";
+import { assertUrl } from "./app-url.ts";
+import type { App, Prisma, PrismaClient, Route } from "./generated/client.ts";
+import { DELIVERY_QUEUE } from "./queue.ts";
+import {
+  clearStep,
+  endPause,
+  findOpenCheck,
+  lockRoute,
+  queueRouteJob,
+  resume,
+  secondsChecked,
+} from "./route.ts";
+import { rules } from "./rules.ts";
+
+type Transaction = Prisma.TransactionClient;
+
+// A route can be locked for as long as the receiver may take to save an event.
+const TRANSACTION = { maxWait: 5_000, timeout: 10_000 };
+
+/** The app gets no request any more, checks included, until its owner resumes it. */
+export function pauseApp(
+  prisma: PrismaClient,
+  boss: PgBoss,
+  accountId: string,
+  appId: string,
+) {
+  return onApp(prisma, boss, accountId, appId, async (tx, app, routes) => {
+    if (app.pausedByOwnerAt) return;
+    const startedAt = new Date();
+    await tx.app.update({
+      where: { id: appId },
+      data: {
+        pausedByOwnerAt: startedAt,
+        ownerPauses: { create: { startedAt } },
+      },
+    });
+    for (const route of routes) {
+      await dropJob(tx, boss, route);
+      // Deliveries that still have a job are held when their job comes up.
+      await tx.route.update({
+        where: { id: route.id },
+        data: { jobId: null, pauseNumber: { increment: 1 } },
+      });
+    }
+  });
+}
+
+/** Ends the owner's pause and ours. What was held goes out as after an accepted check. */
+export function resumeApp(
+  prisma: PrismaClient,
+  boss: PgBoss,
+  accountId: string,
+  appId: string,
+) {
+  return onApp(prisma, boss, accountId, appId, async (tx, app, routes) => {
+    await tx.app.update({
+      where: { id: appId },
+      data: { pausedByOwnerAt: null },
+    });
+    const at = new Date();
+    await tx.ownerPause.updateMany({
+      where: { appId, endedAt: null },
+      data: { endedAt: at },
+    });
+    let isResumed = app.pausedByOwnerAt !== null;
+    for (const route of routes) {
+      if (!app.pausedByOwnerAt && route.state === "sending") continue;
+      isResumed = true;
+      await dropJob(tx, boss, route);
+      await resume(tx, boss, route.id);
+    }
+    if (isResumed)
+      await tx.ownerRestart.create({ data: { appId, button: "resume", at } });
+  });
+}
+
+/** Sends a check at once on each route that we paused, also on one whose checking had stopped. */
+export function tryAppNow(
+  prisma: PrismaClient,
+  boss: PgBoss,
+  accountId: string,
+  appId: string,
+) {
+  return onApp(prisma, boss, accountId, appId, async (tx, app, routes) => {
+    if (app.pausedByOwnerAt) return;
+    const at = new Date();
+    let isTried = false;
+    for (const route of routes) {
+      if (route.state === "sending" || (await findOpenCheck(tx, route)))
+        continue;
+      isTried = true;
+      await dropJob(tx, boss, route);
+      if (
+        route.checkingStoppedAt ||
+        secondsChecked(route) >= rules.checkingStopsAfterSeconds
+      )
+        await tx.route.update({
+          where: { id: route.id },
+          data: { checkingStoppedAt: null, checkingSince: at },
+        });
+      await queueRouteJob(tx, boss, route, {}, 0);
+    }
+    if (isTried)
+      await tx.ownerRestart.create({ data: { appId, button: "try_now", at } });
+  });
+}
+
+export const MINUTES_BEFORE_FAILING_MESSAGE = [1, 5, 15, 30, 60];
+
+export async function updateApp(
+  prisma: PrismaClient,
+  accountId: string,
+  appId: string,
+  settings: {
+    name?: string;
+    url?: string;
+    minutesBeforeFailingMessage?: number;
+  },
+) {
+  const { name, url, minutesBeforeFailingMessage: minutes } = settings;
+  if (name?.trim() === "") throw new Error("An app needs a name");
+  if (url !== undefined) assertUrl(url);
+  if (
+    minutes !== undefined &&
+    !MINUTES_BEFORE_FAILING_MESSAGE.includes(minutes)
+  )
+    throw new Error("The wait can be 1, 5, 15, 30 or 60 minutes");
+  const { count } = await prisma.app.updateMany({
+    where: {
+      id: appId,
+      accountId,
+      // We host a test app, so its URL is ours.
+      ...(url !== undefined && { kind: "own_url" }),
+    },
+    data: { name, url, minutesBeforeFailingMessage: minutes },
+  });
+  if (count === 0) throw new Error("The account has no such app");
+}
+
+/** No new delivery is made for the route, and the waiting ones become Not sent. One that is on its way may still get through. */
+export async function turnRouteOff(
+  prisma: PrismaClient,
+  boss: PgBoss,
+  accountId: string,
+  appId: string,
+  senderId: string,
+) {
+  await boss.start();
+  let isCleared = false;
+  while (!isCleared)
+    isCleared = await inShortSave(prisma, async (tx) => {
+      const where = {
+        senderId_appId: { senderId, appId },
+        app: { accountId },
+      };
+      const found = await tx.route.findUnique({ where, select: { id: true } });
+      if (!found) throw new Error("The account has no such route");
+      // The receiver shares a lock on the route while it saves an event, and this one waits for it.
+      await tx.$queryRaw`select id from "Route" where id = ${found.id}::uuid for update`;
+      const { app, ...route } = await tx.route.findUniqueOrThrow({
+        where,
+        include: { app: { select: { pausedByOwnerAt: true } } },
+      });
+      if (!route.isOn) return clearStep(tx, boss, route);
+
+      // Off from the first save on, so that a break before the last one leaves no sender that looks ticked.
+      await dropJob(tx, boss, route);
+      const isPaused = route.state === "paused" || app.pausedByOwnerAt !== null;
+      const { heldUpTo } = await endPause(tx, route.id);
+      const off = await tx.route.update({
+        where: { id: route.id },
+        data: {
+          isOn: false,
+          turnedOffAt: new Date(),
+          jobId: null,
+          heldUpTo: isPaused ? heldUpTo : route.heldUpTo,
+        },
+      });
+      const isDone = await clearStep(tx, boss, off);
+      // The worker does the rest if this program stops before it has.
+      if (!isDone)
+        await queueRouteJob(tx, boss, off, {}, rules.secondsBeforeWorkerClears);
+      return isDone;
+    });
+}
+
+/** Only events that arrive from now on are delivered. A sender that was left unticked from the start has no route yet. */
+export async function turnRouteOn(
+  prisma: PrismaClient,
+  boss: PgBoss,
+  accountId: string,
+  appId: string,
+  senderId: string,
+) {
+  await boss.start();
+  let isOn = false;
+  while (!isOn)
+    isOn = await inShortSave(prisma, async (tx) => {
+      await lockAccount(tx, accountId);
+      const app = await tx.app.findUnique({ where: { id: appId, accountId } });
+      const sender = await tx.sender.findUnique({
+        where: { id: senderId, accountId },
+      });
+      if (!app || !sender)
+        throw new Error("The account has no such app or sender");
+      const where = { senderId_appId: { senderId, appId } };
+      const found = await tx.route.findUnique({ where, select: { id: true } });
+      if (found) {
+        const route = await lockRoute(tx, found.id);
+        // Its events from before must not go out, also when turning it off broke off half way.
+        if (!route.isOn && !(await clearStep(tx, boss, route))) return false;
+      }
+      await tx.route.upsert({
+        where,
+        create: { senderId, appId },
+        update: { isOn: true },
+      });
+      return true;
+    });
+}
+
+async function onApp(
+  prisma: PrismaClient,
+  boss: PgBoss,
+  accountId: string,
+  appId: string,
+  change: (tx: Transaction, app: App, routes: Route[]) => Promise<void>,
+) {
+  await boss.start();
+  await inShortSave(prisma, async (tx) => {
+    // The app gets no new route while this goes on, and no second press gets in between.
+    await lockAccount(tx, accountId);
+    const app = await tx.app.findUnique({
+      where: { id: appId, accountId },
+      include: {
+        routes: {
+          where: { isOn: true },
+          orderBy: { id: "asc" },
+          select: { id: true },
+        },
+      },
+    });
+    if (!app) throw new Error("The account has no such app");
+    // All of them first: a worker that has one locked may be waiting for the app's outage, which a change can lock.
+    const routes: Route[] = [];
+    for (const { id } of app.routes) routes.push(await lockRoute(tx, id));
+    await change(tx, app, routes);
+  });
+}
+
+/**
+ * The receiver and the worker wait for the locks taken here. When this program stops or hangs in the middle, Postgres
+ * lets go of them soon enough for the receiver to still save its event.
+ */
+function inShortSave<Result>(
+  prisma: PrismaClient,
+  change: (tx: Transaction) => Promise<Result>,
+) {
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`
+      select set_config('idle_in_transaction_session_timeout', '1s', true), set_config('statement_timeout', '3s', true)`;
+    return change(tx);
+  }, TRANSACTION);
+}
+
+/** Takes away the job of a route that is about to get another one, or none. */
+async function dropJob(tx: Transaction, boss: PgBoss, route: Route) {
+  if (route.jobId === null) return;
+  const openCheck = await findOpenCheck(tx, route);
+  // A check that is out goes on as the job of its delivery, which is sent again if the worker dies with it.
+  if (openCheck)
+    await tx.delivery.update({
+      where: { id: openCheck.deliveryId },
+      data: { jobId: route.jobId },
+    });
+  else
+    await boss.deleteJob(DELIVERY_QUEUE, route.jobId, { db: fromPrisma(tx) });
+}

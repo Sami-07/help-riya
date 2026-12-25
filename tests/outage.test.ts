@@ -1,7 +1,12 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { expect, test, vi } from "vitest";
+import { afterAll, expect, test, vi } from "vitest";
+import { pauseApp, turnRouteOff } from "database/controls";
+import { openQueue } from "database/open-queue";
 import { endOutageIfOver, findOutage, findOutages } from "database/outage";
 import { apps, pool, prisma, runWorker, sendTo, until } from "./event-path.ts";
+
+const queue = openQueue(pool, "pgboss");
+afterAll(() => queue.stop());
 
 const payment = (email?: string) =>
   JSON.stringify({ data: { object: { receipt_email: email } } });
@@ -649,7 +654,7 @@ const pick = (
 test("turning a sender off for a failing app, which makes its waiting events Not sent, ends the outage", async () => {
   const app = apps.add();
   app.switch = "failing";
-  const { post, routeTo, outagesOf } = await sendTo([app.url]);
+  const { accountId, post, routeTo, outagesOf } = await sendTo([app.url]);
   const running = await runWorker({
     secondsBetweenTries: [1, 1, 1, 1],
     secondsBetweenChecks: 600,
@@ -659,9 +664,30 @@ test("turning a sender off for a failing app, which makes its waiting events Not
   await post("2");
   await until(async () => (await outagesOf(app.url)).open?.waited === 2);
   await running.stop();
-  const { id: routeId, outageId } = await routeTo(app.url);
 
-  // The owner's checkbox comes with the app's page. Until then the test writes what it will write, one part at a time.
+  const { appId, senderId } = await routeTo(app.url);
+  await turnRouteOff(prisma, queue, accountId, appId, senderId);
+  expect(await outagesOf(app.url)).toMatchObject({
+    open: null,
+    last24Hours: [{ waited: 2, waiting: 0, delivered: 0, stuck: 0 }],
+  });
+});
+
+test("an outage stays open while its route is in it, also when none of its events waits any more", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const { accountId, post, routeTo, outagesOf } = await sendTo([app.url]);
+  const running = await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 600,
+  });
+  await post("1");
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  await post("2");
+  await until(async () => (await outagesOf(app.url)).open?.waited === 2);
+  await running.stop();
+  const { id: routeId, appId, senderId, outageId } = await routeTo(app.url);
+
   for (const { id } of await prisma.delivery.findMany({ where: { routeId } })) {
     expect((await outagesOf(app.url)).open).not.toBeNull();
     await prisma.$transaction(async (tx) => {
@@ -673,27 +699,23 @@ test("turning a sender off for a failing app, which makes its waiting events Not
     });
   }
   expect((await outagesOf(app.url)).open).toMatchObject({ waiting: 0 });
-  await prisma.$transaction(async (tx) => {
-    await tx.route.update({ where: { id: routeId }, data: { isOn: false } });
-    await endOutageIfOver(tx, outageId);
+  await turnRouteOff(prisma, queue, accountId, appId, senderId);
+  expect(await outagesOf(app.url)).toMatchObject({
+    open: null,
+    last24Hours: [{ waited: 2, waiting: 0, delivered: 0, stuck: 0 }],
   });
-  expect((await outagesOf(app.url)).open).toBeNull();
-  expect((await outagesOf(app.url)).last24Hours).toMatchObject([
-    { waited: 2, waiting: 0, delivered: 0, stuck: 0 },
-  ]);
 });
 
 test("a pause the owner made by hand opens no outage", async () => {
   const app = apps.add();
-  const { post, finished, outagesOf } = await sendTo([app.url]);
-  // The owner's button comes with the app's page. Until then the test writes what it will write.
-  await prisma.app.updateMany({
-    where: { url: app.url },
-    data: { pausedByOwnerAt: new Date() },
-  });
+  const { accountId, post, onlyDelivery, routeTo, outagesOf } = await sendTo([
+    app.url,
+  ]);
+  const { appId } = await routeTo(app.url);
+  await pauseApp(prisma, queue, accountId, appId);
   await runWorker();
   await post();
-  await finished();
+  await until(async () => (await onlyDelivery()).delivery.jobId === null);
   expect(await outagesOf(app.url)).toEqual({ open: null, last24Hours: [] });
 });
 
