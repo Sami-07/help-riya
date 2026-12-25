@@ -84,6 +84,7 @@ model App {
   pausedByOwnerAt             DateTime?      @db.Timestamptz(3)
   routes                      Route[]
   deliveries                  Delivery[]
+  outages                     Outage[]
 }
 
 model Route {
@@ -97,6 +98,8 @@ model Route {
   /// Paused by us. A pause by the owner is on the app.
   state             RouteState @default(sending)
   failuresInARow    Int        @default(0)
+  /// When the first of the failures in a row was sent.
+  firstFailedAt     DateTime?  @db.Timestamptz(3)
   pausedAt          DateTime?  @db.Timestamptz(3)
   /// Goes up at every pause.
   pauseNumber       Int        @default(0)
@@ -106,6 +109,9 @@ model Route {
   lastCheckedNumber Int?
   /// Checking stops when a pause has lasted too long.
   checkingStoppedAt DateTime?  @db.Timestamptz(3)
+  /// The open outage it belongs to: from its pause until everything it held has a job again.
+  outageId          String?    @db.Uuid
+  outage            Outage?    @relation(fields: [outageId], references: [id])
   deliveries        Delivery[]
 
   @@unique([senderId, appId])
@@ -147,10 +153,29 @@ model Delivery {
   /// The one pg-boss job that may send this delivery next.
   jobId      String?       @db.Uuid
   finishedAt DateTime?     @db.Timestamptz(3)
+  /// The outage it waited in.
+  outageId   String?       @db.Uuid
+  outage     Outage?       @relation(fields: [outageId], references: [id])
   tries      Try[]
 
   @@unique([eventId, routeId])
   @@index([routeId, state, number])
+  @@index([outageId, state])
+}
+
+/// At most one per app is open. The unique index for that is only in the migration, written by hand.
+model Outage {
+  id         String     @id @default(uuid(7)) @db.Uuid
+  appId      String     @db.Uuid
+  app        App        @relation(fields: [appId], references: [id])
+  /// When the first of the failures that led to the pause was sent.
+  startedAt  DateTime   @db.Timestamptz(3)
+  pausedAt   DateTime   @db.Timestamptz(3)
+  endedAt    DateTime?  @db.Timestamptz(3)
+  routes     Route[]
+  deliveries Delivery[]
+
+  @@index([appId])
 }
 
 model Try {
@@ -172,6 +197,8 @@ model Try {
   reason      String?
   /// The first 2,000 characters.
   replyText   String?
+  /// This failure was the last of those in a row that made us pause the route.
+  pausedRoute Boolean     @default(false)
 
   @@index([deliveryId])
 }

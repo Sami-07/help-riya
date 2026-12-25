@@ -5,6 +5,7 @@ import {
   type DeliveryJob,
   type RouteJob,
 } from "database/queue";
+import { endOutageIfOver } from "database/outage";
 import { rules } from "database/rules";
 import { fromPrisma, type PgBoss } from "pg-boss";
 
@@ -52,36 +53,55 @@ export async function queueDelivery(
   );
 }
 
-/** A held delivery has no job. The catch-up gives it one. */
-export async function hold(tx: Transaction, deliveryId: string) {
+/** A held delivery has no job. The catch-up gives it one. From here on it is one that waited in the route's outage. */
+export async function hold(
+  tx: Transaction,
+  deliveryId: string,
+  { outageId }: Route,
+) {
   await tx.delivery.update({
     where: { id: deliveryId },
-    data: { jobId: null, nextTryAt: null },
+    data: { jobId: null, nextTryAt: null, outageId },
   });
 }
 
-/** Deliveries that still have a job are held when their job comes up, however many there are. */
+/**
+ * Opens an outage of the app, or joins the open one. Deliveries that still have a job are held when their job comes up,
+ * however many there are.
+ */
 export async function pause(
   tx: Transaction,
   boss: PgBoss,
   route: Route,
   failuresInARow: number,
+  firstFailedAt: Date,
 ) {
   // The next step of a catch-up that this pause ends.
   if (route.jobId)
     await boss.deleteJob(DELIVERY_QUEUE, route.jobId, { db: fromPrisma(tx) });
   const pausedAt = new Date();
+  // Two routes of an app can be paused at the same moment. The second waits here for the outage that the first opens.
+  await tx.$executeRaw`
+    insert into "Outage" (id, "appId", "startedAt", "pausedAt")
+    values (gen_random_uuid(), ${route.appId}::uuid, ${firstFailedAt}, ${pausedAt})
+    on conflict ("appId") where "endedAt" is null do update set "appId" = excluded."appId"`;
+  const outage = await tx.outage.findFirstOrThrow({
+    where: { appId: route.appId, endedAt: null },
+  });
   const paused = await tx.route.update({
     where: { id: route.id },
     data: {
       state: "paused",
       failuresInARow,
+      firstFailedAt,
+      outageId: outage.id,
       pausedAt,
       pauseNumber: { increment: 1 },
       lastCheckedNumber: null,
     },
   });
   await queueCheck(tx, boss, paused, pausedAt);
+  return paused;
 }
 
 /** The time to the next check is counted from the start of the last one, not from its reply. */
@@ -132,43 +152,51 @@ export async function resume(tx: Transaction, boss: PgBoss, route: Route) {
     data: {
       state: "sending",
       failuresInARow: 0,
+      firstFailedAt: null,
       pausedAt: null,
       lastCheckedNumber: null,
       checkingStoppedAt: null,
     },
   });
-  await catchUp(tx, boss, route, 0);
+  const { _max: newest } = await tx.delivery.aggregate({
+    where: { routeId: route.id, state: "waiting" },
+    _max: { number: true },
+  });
+  await catchUp(tx, boss, route, 0, newest.number ?? 0);
 }
 
 /**
- * Gives the held deliveries after this number a job and a fresh 5 tries. When there are more than fit in one save, a
- * job for the next step goes ahead of the ones that were made here.
+ * Gives the held deliveries after one number, up to another, a job and a fresh 5 tries. When there are more than fit in
+ * one save, a job for the next step goes ahead of the ones that were made here.
  */
 export async function catchUp(
   tx: Transaction,
   boss: PgBoss,
   route: Route,
   after: number,
+  to: number,
 ) {
-  // One that was never tried and still has its job is left as it is. So is one that is on its way.
-  const queued = await tx.$queryRaw<
+  // One that was never tried and still has its job keeps that job. One that is on its way is left as it is.
+  const held = await tx.$queryRaw<
     { id: string; number: number; jobId: string; oldJobId: string | null }[]
   >`
     with held as (
-      select id, "jobId" as "oldJobId", gen_random_uuid() as "newJobId"
+      select id, "jobId" as "oldJobId",
+        case when "triesLeft" = ${rules.triesPerDelivery} then "jobId" end as "keptJobId"
       from "Delivery" delivery
-      where "routeId" = ${route.id}::uuid and state = 'waiting' and number > ${after}
-        and ("jobId" is null or "triesLeft" < ${rules.triesPerDelivery})
+      where "routeId" = ${route.id}::uuid and state = 'waiting' and number > ${after} and number <= ${to}
         and not exists (select from "Try" where "deliveryId" = delivery.id and outcome is null)
       order by number
       limit ${rules.deliveriesPerCatchUpStep}
     )
     update "Delivery" delivery
-    set "jobId" = "newJobId", "triesLeft" = ${rules.triesPerDelivery}, "nextTryAt" = ${new Date()}
+    set "jobId" = coalesce("keptJobId", gen_random_uuid()), "triesLeft" = ${rules.triesPerDelivery},
+      "nextTryAt" = ${new Date()}, "outageId" = ${route.outageId}::uuid
     from held where delivery.id = held.id
     returning delivery.id, delivery.number, delivery."jobId", "oldJobId"`;
 
   const db = fromPrisma(tx);
+  const queued = held.filter(({ jobId, oldJobId }) => jobId !== oldJobId);
   const oldJobs = queued.flatMap(({ oldJobId }) => oldJobId ?? []);
   if (oldJobs.length > 0) await boss.deleteJob(DELIVERY_QUEUE, oldJobs, { db });
   await boss.insert(
@@ -182,12 +210,16 @@ export async function catchUp(
     { db },
   );
 
-  if (queued.length < rules.deliveriesPerCatchUpStep) {
-    await tx.route.update({ where: { id: route.id }, data: { jobId: null } });
+  if (held.length < rules.deliveriesPerCatchUpStep) {
+    await tx.route.update({
+      where: { id: route.id },
+      data: { jobId: null, outageId: null },
+    });
+    await endOutageIfOver(tx, route.outageId);
     return;
   }
-  const catchUpAfter = Math.max(...queued.map(({ number }) => number));
-  await queueRouteJob(tx, boss, route, { catchUpAfter }, 0);
+  const catchUpAfter = Math.max(...held.map(({ number }) => number));
+  await queueRouteJob(tx, boss, route, { catchUpAfter, catchUpTo: to }, 0);
 }
 
 export function secondsPaused({ pausedAt }: Route) {
