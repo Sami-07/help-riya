@@ -7,6 +7,7 @@ import {
   findOutages,
   findResendable,
 } from "./outage.ts";
+import { findCodeLine } from "./merge.ts";
 import { outageMessageId } from "./message.ts";
 import { findNextMessage } from "./outage-message.ts";
 import { rules } from "./rules.ts";
@@ -359,6 +360,7 @@ async function findStates(
       const down = found.routes.filter(({ state }) => state === "paused");
       const stopped = down.filter((route) => route.checkingStoppedAt);
       const failing = down.filter((route) => !route.checkingStoppedAt);
+      const code = await findCodeLine(prisma, app.accountId, outage.id);
       const saved = countWaiting(stopped);
       const stoppedRows =
         stopped.length === 0
@@ -373,6 +375,8 @@ async function findStates(
                   `We have stopped trying${failing.length > 0 ? ` ${tellSenders(stopped)}` : ""}. ${saved === 1 ? "1 event is" : `${saved === 0 ? "No events" : count(saved, "event")} are`} saved. Press Resume when the app is fixed.`,
                   tellLastReply(stopped),
                 ].filter(Boolean),
+                // Once for each app: the failing row has it when there is one.
+                code: failing.length > 0 ? null : code,
                 outageId: outage.id,
               },
             ];
@@ -400,6 +404,7 @@ async function findStates(
               .filter(Boolean)
               .join(" "),
           ],
+          code,
           outageId: outage.id,
           isBeingTried: failing.some((route) => route.isBeingChecked),
           /** Changes with each reply that comes while it fails. */

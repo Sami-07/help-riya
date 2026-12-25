@@ -1,5 +1,6 @@
 import { findApp } from "database/app";
 import { MINUTES_BEFORE_FAILING_MESSAGE } from "database/controls";
+import { findCodeLine, findRepositories } from "database/merge";
 import { findFailingMessage } from "database/message";
 import { findOutages } from "database/outage";
 import { listReceipts } from "database/test-app";
@@ -8,6 +9,8 @@ import { notFound } from "next/navigation";
 import { STATUS_CODES } from "node:http";
 import { ActionButton } from "@/components/action-button";
 import { ActionForm } from "@/components/action-form";
+import { CodeNote } from "@/components/code-note";
+import { RepositoryPicker } from "@/components/repository-picker";
 import { readShown, type ShowParams } from "@/components/show-older";
 import { StatusDot, StatusWord, type Status } from "@/components/status-word";
 import { TestAppSwitch } from "@/components/test-app-switch";
@@ -53,6 +56,13 @@ export default keepLastGood(async function AppPage({
   const receipts =
     app.testAppSwitch && (await listReceipts(prisma, accountId, app.id, limit));
   const failingMessage = await findFailingMessage(prisma, accountId, app.id);
+  const repositories = await findRepositories(prisma, accountId);
+  const [openOutage] = app.outages;
+  // An app that is Working can still have events of its outage to send.
+  const code =
+    app.state !== "working" && openOutage
+      ? await findCodeLine(prisma, accountId, openOutage.id)
+      : null;
   return (
     <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_20rem]">
       <div className="min-w-0 space-y-4">
@@ -77,6 +87,7 @@ export default keepLastGood(async function AppPage({
           app={app}
           lastOutage={outages[0]}
           message={failingMessage}
+          code={code}
           timeZone={timeZone}
         />
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -167,6 +178,23 @@ export default keepLastGood(async function AppPage({
               </p>
             )}
           </div>
+          <div className="space-y-1.5">
+            <h3 id="repository">Code for this app lives in</h3>
+            {repositories.length > 0 ? (
+              <RepositoryPicker
+                appId={app.id}
+                labelledBy="repository"
+                repositoryId={app.repositoryId}
+                repositories={repositories}
+                canRemove
+              />
+            ) : (
+              <p className="text-muted-foreground">
+                Nothing to pick yet. Add GitHub as a sender, and each repository
+                shows here from its first event.
+              </p>
+            )}
+          </div>
           <ActionForm
             action={changeApp.bind(null, app.id)}
             button="Save"
@@ -249,11 +277,13 @@ function Status({
   app,
   lastOutage,
   message,
+  code,
   timeZone,
 }: {
   app: App;
   lastOutage: Outage | undefined;
   message: FailingMessage;
+  code: Awaited<ReturnType<typeof findCodeLine>>;
   timeZone: string | null;
 }) {
   const { state, since, waiting, lastReply } = app;
@@ -300,6 +330,7 @@ function Status({
             , {when(lastReply.finishedAt, timeZone, true)}.
           </p>
         )}
+        <CodeNote appId={app.id} code={code} />
       </div>
       <div className="mt-3 flex flex-wrap gap-2">
         {state === "failing" && (

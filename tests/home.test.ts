@@ -95,6 +95,13 @@ async function openHome(...urls: string[]) {
 }
 
 const DAY_MS = 86_400_000;
+// Its owner has no sender that tells about code.
+const NOT_LINKED = {
+  form: "not_linked",
+  line: "Link this app to its code to see what shipped before this",
+  earlier: [],
+  repositories: [],
+};
 const QUIET = { needsYou: [], happeningNow: [], handled: [] };
 
 test("with nothing wrong Home says that nothing needs her and counts the events of the last 24 hours", async () => {
@@ -503,6 +510,7 @@ test("an app that we stopped checking needs her until she resumes it", async () 
         "We have stopped trying. 2 events are saved. Press Resume when the app is fixed.",
         "Last reply: 500 Internal Server Error.",
       ],
+      code: NOT_LINKED,
       waiting: 2,
       outageId: (await owner.outagesOf(app.url)).open?.id,
     },
@@ -544,10 +552,11 @@ test("a sender we stopped trying needs her, also while we still try another one 
           "We have stopped trying Stripe. 1 event is saved. Press Resume when the app is fixed.",
           "Last reply: 500 Internal Server Error.",
         ],
+        code: null,
         waiting: 1,
       },
     ],
-    happeningNow: [{ kind: "failing", waiting: 1 }],
+    happeningNow: [{ kind: "failing", code: NOT_LINKED, waiting: 1 }],
   });
   expect(line).toMatchObject({
     tone: "trouble",
@@ -582,6 +591,7 @@ test("a failing app says since when, how often we try and when the message goes 
           `Failing since ${since}. We try again every minute. If it is still failing at ${dueAt}, we will email you.`,
           "2 events waiting. Last reply: 500 Internal Server Error.",
         ],
+        code: NOT_LINKED,
         waiting: 2,
         outageId: open?.id,
         isTold: false,
