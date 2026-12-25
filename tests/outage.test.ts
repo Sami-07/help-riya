@@ -3,6 +3,7 @@ import { afterAll, expect, test, vi } from "vitest";
 import { pauseApp, turnRouteOff } from "database/controls";
 import { openQueue } from "database/open-queue";
 import { endOutageIfOver, findOutage, findOutages } from "database/outage";
+import { resendDeliveries } from "database/resend";
 import { apps, pool, prisma, runWorker, sendTo, until } from "./event-path.ts";
 
 const queue = openQueue(pool, "pgboss");
@@ -362,6 +363,63 @@ test("an event that fails for its own reason while the app answers others is not
     await until(async () => (await outagesOf(app.url)).open === null);
   }
 }, 30_000);
+
+test("the app worked when it took an event, also when that event is re-sent before the outage", async () => {
+  const app = apps.add();
+  let isDown = false;
+  app.answer = ({ body }) => ({
+    status: isDown || body.toString() === "bad" ? 500 : 200,
+  });
+  const { accountId, post, addPoster, events, routesTo, outagesOf } =
+    await sendTo([app.url]);
+  const postFromShopify = await addPoster("shopify");
+  await runWorker({
+    secondsBetweenTries: [600, 1, 1, 1],
+    secondsBetweenChecks: 1,
+    failuresInARowBeforePause: 2,
+  });
+  await post("bad");
+  await until(async () => (await routesTo(app.url))[0]?.failuresInARow === 1);
+  await postFromShopify("good");
+  const good = async () => (await events())[1]?.deliveries[0];
+  await until(async () => (await good())?.state === "delivered");
+
+  isDown = true;
+  await resendDeliveries(prisma, queue, accountId, [(await good())?.id ?? ""]);
+  await until(async () => (await routesTo(app.url))[1]?.failuresInARow === 1);
+  await postFromShopify();
+  await until(async () => (await outagesOf(app.url)).open !== null);
+  expect((await outagesOf(app.url)).open?.startedAt).toEqual(
+    (await good())?.tries[1]?.startedAt,
+  );
+}, 20_000);
+
+test("an event that got Stuck before the app failed is not the start of the outage when it is re-sent either", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const { accountId, post, addPoster, events, routesTo, outagesOf } =
+    await sendTo([app.url]);
+  const postFromShopify = await addPoster("shopify");
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    secondsBetweenChecks: 600,
+    failuresInARowBeforePause: 6,
+  });
+  await post("bad");
+  const bad = async () => (await events())[0]?.deliveries[0];
+  await until(async () => (await bad())?.state === "stuck");
+  app.answer = ({ body }) =>
+    body.toString() === "bad" ? { status: 200, afterMs: 5_000 } : undefined;
+  await resendDeliveries(prisma, queue, accountId, [(await bad())?.id ?? ""]);
+  await until(() => app.open === 1);
+  for (const body of ["1", "2"]) await postFromShopify(body);
+  await until(async () => (await outagesOf(app.url)).open !== null);
+  expect((await bad())?.state).toBe("waiting");
+  expect((await routesTo(app.url))[0]).toMatchObject({ failuresInARow: 5 });
+  expect((await outagesOf(app.url)).open?.startedAt).toEqual(
+    (await events())[1]?.deliveries[0]?.tries[0]?.startedAt,
+  );
+}, 20_000);
 
 test("an outage starts after the one before it ended, also when its route was failing before that", async () => {
   const app = apps.add();
