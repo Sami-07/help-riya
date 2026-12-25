@@ -388,7 +388,9 @@ model Repository {
   id          String   @id @default(uuid(7)) @db.Uuid
   accountId   String   @db.Uuid
   account     Account  @relation(fields: [accountId], references: [id])
-  /// Such as `riya-shop/orders`.
+  /// GitHub's own ID of the repository. It stays when the repository is renamed.
+  githubId    BigInt
+  /// Such as `riya-shop/orders`, as the last event about it had it.
   fullName    String
   /// As it was when first seen. Whether a push is a merge is told by the main branch named in that push.
   mainBranch  String
@@ -396,7 +398,7 @@ model Repository {
   apps        App[]
   merges      Merge[]
 
-  @@unique([accountId, fullName])
+  @@unique([accountId, githubId])
 }
 
 model Merge {

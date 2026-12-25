@@ -7,6 +7,7 @@ const LOOK_BACK_MS = 24 * HOUR_MS;
 const MOST_MERGES_SHOWN = 3;
 
 type SeenRepository = {
+  githubId: number;
   fullName: string;
   mainBranch: string;
   merge: Pick<Merge, "author" | "message" | "githubDeliveryId"> | null;
@@ -16,19 +17,27 @@ type SeenRepository = {
 export async function saveRepository(
   tx: Prisma.TransactionClient,
   event: { id: string; accountId: string; receivedAt: Date },
-  { fullName, mainBranch, merge }: SeenRepository,
+  { githubId, fullName, mainBranch, merge }: SeenRepository,
 ) {
   const { accountId, receivedAt } = event;
-  const where = { accountId_fullName: { accountId, fullName } };
+  const where = { accountId_githubId: { accountId, githubId } };
   // Not an upsert: its lock would make all events of a repository wait for each other.
   let repository = await tx.repository.findUnique({ where });
   if (!repository) {
     await tx.repository.createMany({
-      data: { accountId, fullName, mainBranch, firstSeenAt: receivedAt },
+      data: {
+        accountId,
+        githubId,
+        fullName,
+        mainBranch,
+        firstSeenAt: receivedAt,
+      },
       skipDuplicates: true,
     });
     repository = await tx.repository.findUniqueOrThrow({ where });
   }
+  if (repository.fullName !== fullName)
+    await tx.repository.update({ where, data: { fullName } });
   if (merge)
     await tx.merge.createMany({
       data: {
@@ -73,19 +82,21 @@ export async function unlinkRepository(
   });
 }
 
-/** What to show about the code merged before an outage of the account. */
+/** What to show about the code merged before an outage of the account, counted back from the start that is shown with it. */
 export async function findCodeLine(
   prisma: PrismaClient,
   accountId: string,
   outageId: string,
+  start: "startedAt" | "failingSince",
 ) {
   const outage = await prisma.outage.findUnique({
     where: { id: outageId, app: { accountId } },
-    select: { startedAt: true, app: { select: { repositoryId: true } } },
+    include: { app: { include: { repository: true } } },
   });
   if (!outage) return null;
-  const { startedAt, app } = outage;
-  if (app.repositoryId === null)
+  const startedAt = outage[start];
+  const { repository } = outage.app;
+  if (!repository)
     return {
       ...tellCode(startedAt, null),
       /** To pick from. */
@@ -93,7 +104,7 @@ export async function findCodeLine(
     };
   const merges = await prisma.merge.findMany({
     where: {
-      repositoryId: app.repositoryId,
+      repositoryId: repository.id,
       receivedAt: {
         gte: new Date(startedAt.getTime() - LOOK_BACK_MS),
         lte: startedAt,
@@ -102,29 +113,40 @@ export async function findCodeLine(
     orderBy: { receivedAt: "desc" },
     take: MOST_MERGES_SHOWN,
   });
-  return tellCode(startedAt, merges);
+  return tellCode(startedAt, { ...repository, merges });
 }
 
-/** The words for the merges of the 24 hours before an outage, the newest first, or for an app that is not linked. */
+/** The words for the merges of the 24 hours before a start, the newest first, or for an app that is not linked. */
 export function tellCode(
-  outageStartedAt: Date,
-  merges: Pick<Merge, "author" | "message" | "receivedAt">[] | null,
+  startedAt: Date,
+  repository: {
+    firstSeenAt: Date;
+    merges: Pick<Merge, "author" | "message" | "receivedAt">[];
+  } | null,
 ) {
-  if (merges === null)
+  if (repository === null)
     return {
       form: "not_linked" as const,
       line: "Link this app to its code to see what shipped before this",
       earlier: [],
     };
+  const { firstSeenAt, merges } = repository;
   const [newest, ...others] = merges.map(({ author, message, receivedAt }) => {
     const title = firstLine(message).replace(/^(.{100}).+$/su, "$1…");
     const by = `by ${firstLine(author)}`;
     return {
-      msBefore: outageStartedAt.getTime() - receivedAt.getTime(),
+      msBefore: startedAt.getTime() - receivedAt.getTime(),
       title,
       titleAndAuthor: title ? `'${title}' ${by}` : by,
     };
   });
+  const knownForMs = startedAt.getTime() - firstSeenAt.getTime();
+  if (!newest && knownForMs < LOOK_BACK_MS)
+    return {
+      form: "not_known" as const,
+      line: `GitHub first told us about this repository ${knownForMs < 0 ? "after this started, so we don't know what was merged before." : `${span(knownForMs)} before this started. No code was merged in between.`}`,
+      earlier: [],
+    };
   if (!newest)
     return {
       form: "none" as const,

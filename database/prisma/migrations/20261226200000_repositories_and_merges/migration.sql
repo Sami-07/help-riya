@@ -5,6 +5,7 @@ ALTER TABLE "App" ADD COLUMN     "repositoryId" UUID;
 CREATE TABLE "Repository" (
     "id" UUID NOT NULL,
     "accountId" UUID NOT NULL,
+    "githubId" BIGINT NOT NULL,
     "fullName" TEXT NOT NULL,
     "mainBranch" TEXT NOT NULL,
     "firstSeenAt" TIMESTAMPTZ(3) NOT NULL,
@@ -26,7 +27,7 @@ CREATE TABLE "Merge" (
 );
 
 -- CreateIndex
-CREATE UNIQUE INDEX "Repository_accountId_fullName_key" ON "Repository"("accountId", "fullName");
+CREATE UNIQUE INDEX "Repository_accountId_githubId_key" ON "Repository"("accountId", "githubId");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "Merge_eventId_key" ON "Merge"("eventId");

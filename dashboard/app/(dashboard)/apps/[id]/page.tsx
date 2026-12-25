@@ -61,7 +61,7 @@ export default keepLastGood(async function AppPage({
   // An app that is Working can still have events of its outage to send.
   const code =
     app.state !== "working" && openOutage
-      ? await findCodeLine(prisma, accountId, openOutage.id)
+      ? await findCodeLine(prisma, accountId, openOutage.id, "failingSince")
       : null;
   return (
     <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_20rem]">
@@ -190,8 +190,10 @@ export default keepLastGood(async function AppPage({
               />
             ) : (
               <p className="text-muted-foreground">
-                Nothing to pick yet. Add GitHub as a sender, and each repository
-                shows here from its first event.
+                Nothing to pick yet.{" "}
+                {senders.some(({ kind }) => kind === "github")
+                  ? "Each GitHub repository shows here from its first event. In GitHub, the webhook's content type must be application/json."
+                  : "Add GitHub as a sender, and each repository shows here from its first event."}
               </p>
             )}
           </div>

@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { addApp } from "database/account";
 import { findApp } from "database/app";
+import { pauseApp, resumeApp } from "database/controls";
 import { findHome } from "database/home";
 import {
   findCodeLine,
@@ -9,8 +10,9 @@ import {
   tellCode,
   unlinkRepository,
 } from "database/merge";
+import { openQueue } from "database/open-queue";
 import { findOutagePanel } from "database/outage-panel";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterAll, afterEach, expect, test, vi } from "vitest";
 import {
   apps,
   pool,
@@ -24,12 +26,22 @@ import { lookForMessagesAt } from "./look-for-messages.ts";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+
+// As the dashboard has it.
+const queue = openQueue(pool, "pgboss");
+afterAll(() => queue.stop());
 
 afterEach(() => {
   vi.useRealTimers();
 });
 
 const newHash = () => randomBytes(20).toString("hex");
+
+const GITHUB_IDS: Record<string, number> = {
+  "riya-shop/orders": 900_000_001,
+  "riya-shop/analytics": 900_000_002,
+};
 
 /** The body of GitHub's `push` event, with the fields its schema `webhook-push` requires. */
 function pushBody({
@@ -61,7 +73,7 @@ function pushBody({
     commits: [commit],
     head_commit: commit,
     repository: {
-      id: 900_000_001,
+      id: GITHUB_IDS[repository] ?? 900_000_003,
       name: repository.split("/")[1],
       full_name: repository,
       private: true,
@@ -89,6 +101,10 @@ function postEvent(post: Post, body: unknown, type = "push", id?: string) {
 const repositoriesOf = async (accountId: string) =>
   (await findRepositories(prisma, accountId)).map(({ fullName }) => fullName);
 
+/** GitHub tells about the repository for the first time. */
+const hearOf = (post: Post, repository = pushBody().repository) =>
+  postEvent(post, { zen: "Design for failure.", repository }, "ping");
+
 /** An app that gets the events of GitHub and has started failing. */
 async function failingApp() {
   const app = apps.add();
@@ -110,7 +126,7 @@ async function failingApp() {
     events,
     post,
     messages,
-    codeLine: () => findCodeLine(prisma, accountId, outage.id),
+    codeLine: () => findCodeLine(prisma, accountId, outage.id, "failingSince"),
     link: async (fullName = "riya-shop/orders") => {
       const repository = (await findRepositories(prisma, accountId)).find(
         (one) => one.fullName === fullName,
@@ -162,6 +178,8 @@ const FORMS = {
 
 test("only a push to the main branch is a merge", async () => {
   const { post, codeLine, link, moveClockTo } = await failingApp();
+  moveClockTo(3 * DAY_MS);
+  await hearOf(post);
   moveClockTo(5 * MINUTE_MS);
   const push = pushBody({ mainBranch: "trunk" });
   await postEvent(post, { ...push, ref: "refs/heads/main" });
@@ -210,21 +228,28 @@ test("a GitHub event of an unexpected shape is saved and passed on like any othe
       { ...push, repository: undefined },
       { ...push, repository: null },
       { ...push, repository: "riya-shop/orders" },
-      { ...push, repository: { full_name: 7, default_branch: "main" } },
-      { ...push, repository: { full_name: "riya-shop/orders" } },
-      { ...push, repository: { full_name: "", default_branch: "main" } },
-      { ...push, repository: { full_name: "a\0b", default_branch: "main" } },
+      { ...push, repository: { ...push.repository, id: undefined } },
+      { ...push, repository: { ...push.repository, id: "900000001" } },
+      { ...push, repository: { ...push.repository, id: 1.5 } },
+      { ...push, repository: { ...push.repository, id: 1e300 } },
+      { ...push, repository: { ...push.repository, full_name: 7 } },
+      {
+        ...push,
+        repository: { ...push.repository, default_branch: undefined },
+      },
+      { ...push, repository: { ...push.repository, full_name: "" } },
+      { ...push, repository: { ...push.repository, full_name: "a\0b" } },
       {
         ...push,
         repository: {
+          ...push.repository,
           full_name: randomBytes(5_000).toString("hex"),
-          default_branch: "main",
         },
       },
       {
         ...push,
         repository: {
-          full_name: "riya-shop/orders",
+          ...push.repository,
           default_branch: "m".repeat(5_000),
         },
       },
@@ -240,6 +265,8 @@ test("a GitHub event of an unexpected shape is saved and passed on like any othe
 
 test("a push whose other fields have an unexpected shape is saved, and what can be read of it is shown", async () => {
   const { post, codeLine, link, moveClockTo, events } = await failingApp();
+  moveClockTo(3 * DAY_MS);
+  await hearOf(post);
   const before = (await events()).length;
   moveClockTo(9 * MINUTE_MS);
   const push = pushBody();
@@ -323,7 +350,8 @@ test("accounts do not share a repository of the same name, and cannot link or re
     repositories: [],
   });
 
-  await postEvent(riya.post, { ...pushBody(), ref: "refs/heads/fix" });
+  riya.moveClockTo(3 * DAY_MS);
+  await hearOf(riya.post);
   await riya.link();
   expect(await riya.codeLine()).toEqual(FORMS.none);
   const [hers] = await findRepositories(prisma, riya.accountId);
@@ -337,7 +365,7 @@ test("accounts do not share a repository of the same name, and cannot link or re
   ).rejects.toThrow();
   expect(await riya.codeLine()).toEqual(FORMS.none);
   expect(
-    await findCodeLine(prisma, other.accountId, riya.outage.id),
+    await findCodeLine(prisma, other.accountId, riya.outage.id, "failingSince"),
   ).toBeNull();
 });
 
@@ -384,7 +412,8 @@ test("the time rule holds to the millisecond, counted back from the first failed
   const [first] = await events();
   expect(outage.startedAt).toEqual(first?.deliveries[0]?.tries[0]?.startedAt);
 
-  await postEvent(post, { ...pushBody(), ref: "refs/heads/fix" });
+  moveClockTo(3 * DAY_MS);
+  await hearOf(post);
   await link();
   const mergedAt = async (msBefore: number) => {
     moveClockTo(msBefore);
@@ -417,6 +446,91 @@ test("the time rule holds to the millisecond, counted back from the first failed
     line: "Code merged less than a minute before this started: 'fix refund rounding' by arjun-dev. It may be related.",
   });
 });
+
+test("when GitHub told us about the repository only shortly before, or after, the line does not say that nothing was merged", async () => {
+  const { post, codeLine, link, moveClockTo } = await failingApp();
+  const { repository } = pushBody({ repository: "riya-shop/analytics" });
+  moveClockTo(3 * HOUR_MS);
+  await hearOf(post, repository);
+  moveClockTo(-10 * MINUTE_MS);
+  await hearOf(post);
+
+  await link("riya-shop/orders");
+  expect(await codeLine()).toEqual({
+    form: "not_known",
+    line: "GitHub first told us about this repository after this started, so we don't know what was merged before.",
+    earlier: [],
+  });
+  await link("riya-shop/analytics");
+  expect(await codeLine()).toEqual({
+    form: "not_known",
+    line: "GitHub first told us about this repository 3 hours before this started. No code was merged in between.",
+    earlier: [],
+  });
+});
+
+test("a repository that is renamed on GitHub stays the one the app is linked to, also when another one takes its old name", async () => {
+  const { accountId, post, codeLine, link, moveClockTo } = await failingApp();
+  moveClockTo(3 * DAY_MS);
+  await hearOf(post);
+  await link();
+  const { repository } = pushBody();
+  const renamed = { ...repository, full_name: "riya-shop/orders-api" };
+  moveClockTo(5 * MINUTE_MS);
+  await postEvent(post, { ...pushBody(), repository: renamed });
+  expect(await repositoriesOf(accountId)).toEqual(["riya-shop/orders-api"]);
+  expect(await codeLine()).toMatchObject({ form: "may_be_related" });
+
+  moveClockTo(MINUTE_MS);
+  await postEvent(post, {
+    ...pushBody({ message: "another one" }),
+    repository: { ...repository, id: 900_000_009 },
+  });
+  expect(await repositoriesOf(accountId)).toEqual([
+    "riya-shop/orders",
+    "riya-shop/orders-api",
+  ]);
+  expect((await codeLine())?.line).toContain("5 minutes before this started");
+});
+
+test("when an app fails again after a Resume, Home and the message count from then, and the outage's panel from its start", async () => {
+  const { accountId, appId, outage, post, link, moveClockTo, messages } =
+    await failingApp();
+  moveClockTo(2 * MINUTE_MS);
+  await postEvent(post, pushBody({ message: "before the outage" }));
+  await link();
+  vi.useRealTimers();
+  await pauseApp(prisma, queue, accountId, appId);
+  await resumeApp(prisma, queue, accountId, appId);
+  await postEvent(post, pushBody({ message: "after the Resume" }));
+  const read = () =>
+    prisma.outage.findUniqueOrThrow({ where: { id: outage.id } });
+  const worker = await runWorker();
+  await until(async () => (await read()).failingSince > outage.startedAt);
+  await worker.stop();
+  const { failingSince, endedAt } = await read();
+  expect(endedAt).toBeNull();
+
+  const line =
+    "Code merged less than a minute before this started: 'after the Resume' by arjun-dev. It may be related.";
+  expect(
+    (await findHome(prisma, accountId, "Asia/Kolkata")).happeningNow,
+  ).toMatchObject([{ kind: "failing", code: { line } }]);
+  const panel = await findOutagePanel(
+    prisma,
+    accountId,
+    outage.id,
+    "Asia/Kolkata",
+    50,
+  );
+  expect(panel?.code?.line).toBe(
+    "Code merged 2 minutes before this started: 'before the outage' by arjun-dev. It may be related.",
+  );
+  await lookForMessagesAt(failingSince.getTime() + HOUR_MS);
+  const [failing] = await messages();
+  expect(failing?.kind).toBe("failing");
+  expect(failing?.body).toContain(line);
+}, 30_000);
 
 test("of 4 merges in the 30 minutes before, the newest 3 are shown", async () => {
   const { post, codeLine, link, moveClockTo } = await failingApp();
@@ -511,6 +625,12 @@ test.each([
 );
 
 const START = new Date("2026-12-24T02:00:00Z");
+/** The words for these merges into a repository that we have known for long, or only since so long before the start. */
+const tell = (merges: Parameters<typeof merged>[], knownForMs = 3 * DAY_MS) =>
+  tellCode(START, {
+    firstSeenAt: new Date(START.getTime() - knownForMs),
+    merges: merges.map((merge) => merged(...merge)),
+  });
 const merged = (msBefore: number, message = "fix", author = "arjun-dev") => ({
   receivedAt: new Date(START.getTime() - msBefore),
   message,
@@ -549,7 +669,7 @@ test.each([
   [6 * HOUR_MS, "Last code merged: 6 hours before this started."],
   [24 * HOUR_MS, "Last code merged: 24 hours before this started."],
 ])("a merge %i ms before reads: %s", (msBefore, line) => {
-  expect(tellCode(START, [merged(msBefore)])).toMatchObject({
+  expect(tell([[msBefore]])).toMatchObject({
     line,
     earlier: [],
   });
@@ -567,23 +687,43 @@ test.each([
   ["😀".repeat(101), `started: '${"😀".repeat(100)}…' by`],
   ["<b>it's</b>", "started: '<b>it's</b>' by"],
 ])("a merge with the message %j reads: %s", (message, words) => {
-  expect(tellCode(START, [merged(2 * MINUTE_MS, message)]).line).toBe(
+  expect(tell([[2 * MINUTE_MS, message]]).line).toBe(
     `Code merged 2 minutes before this ${words} arjun-dev. It may be related.`,
   );
 });
 
+test.each([
+  [DAY_MS + 1, "No code merged in the 24 hours before this."],
+  [DAY_MS, "No code merged in the 24 hours before this."],
+  [
+    DAY_MS - 1,
+    "GitHub first told us about this repository 23 hours before this started. No code was merged in between.",
+  ],
+  [
+    0,
+    "GitHub first told us about this repository less than a minute before this started. No code was merged in between.",
+  ],
+  [
+    -1,
+    "GitHub first told us about this repository after this started, so we don't know what was merged before.",
+  ],
+])(
+  "no merge in a repository known since %i ms before reads: %s",
+  (knownForMs, line) => {
+    expect(tell([], knownForMs)).toMatchObject({ line, earlier: [] });
+  },
+);
+
 test("only the merges of the 30 minutes before are told after the newest one", () => {
   const half = 30 * MINUTE_MS;
   expect(
-    tellCode(START, [
-      merged(MINUTE_MS, "third"),
-      merged(half, "", "meera"),
-      merged(half + 1, "first"),
+    tell([
+      [MINUTE_MS, "third"],
+      [half, "", "meera"],
+      [half + 1, "first"],
     ]).earlier,
   ).toEqual(["Earlier: by meera, 30 minutes before."]);
-  expect(
-    tellCode(START, [merged(half + 1), merged(2 * HOUR_MS)]).earlier,
-  ).toEqual([]);
+  expect(tell([[half + 1], [2 * HOUR_MS]]).earlier).toEqual([]);
 });
 
 test("a repository can be picked from its first GitHub event of any type, once", async () => {

@@ -65,16 +65,19 @@ export function readRepository({
   const json = readJson(bodyText);
   const fullName = short(at(json, "repository.full_name"));
   const mainBranch = short(at(json, "repository.default_branch"));
-  if (!fullName || !mainBranch) return null;
+  const githubId = at(json, "repository.id");
+  if (!fullName || !mainBranch || !isWhole(githubId)) return null;
 
   const author = short(at(json, "pusher.name"));
   const isMerge =
     type === "push" &&
     at(json, "ref") === `refs/heads/${mainBranch}` &&
     at(json, "deleted") !== true;
-  if (!isMerge || !author) return { fullName, mainBranch, merge: null };
+  if (!isMerge || !author)
+    return { githubId, fullName, mainBranch, merge: null };
   const message = filled(at(json, "head_commit.message")) ?? "";
   return {
+    githubId,
     fullName,
     mainBranch,
     merge: {
@@ -84,6 +87,9 @@ export function readRepository({
     },
   };
 }
+
+const isWhole = (value: unknown): value is number =>
+  Number.isSafeInteger(value);
 
 function readText(body: Uint8Array) {
   try {
