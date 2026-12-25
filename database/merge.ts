@@ -85,7 +85,12 @@ export async function findCodeLine(
   });
   if (!outage) return null;
   const { startedAt, app } = outage;
-  if (app.repositoryId === null) return tellCode(startedAt, null);
+  if (app.repositoryId === null)
+    return {
+      ...tellCode(startedAt, null),
+      /** To pick from. */
+      repositories: await findRepositories(prisma, accountId),
+    };
   const merges = await prisma.merge.findMany({
     where: {
       repositoryId: app.repositoryId,
@@ -112,12 +117,12 @@ export function tellCode(
       earlier: [],
     };
   const [newest, ...others] = merges.map(({ author, message, receivedAt }) => {
-    const [firstLine = ""] = message.trim().split(/[\r\n]/);
-    const title = firstLine.replace(/^(.{100}).+$/su, "$1…");
+    const title = firstLine(message).replace(/^(.{100}).+$/su, "$1…");
+    const by = `by ${firstLine(author)}`;
     return {
       msBefore: outageStartedAt.getTime() - receivedAt.getTime(),
       title,
-      titleAndAuthor: title ? `'${title}' by ${author}` : `by ${author}`,
+      titleAndAuthor: title ? `'${title}' ${by}` : by,
     };
   });
   if (!newest)
@@ -143,6 +148,8 @@ export function tellCode(
       ),
   };
 }
+
+const firstLine = (text: string) => text.trim().split(/[\r\n]/)[0] ?? "";
 
 function span(ms: number) {
   const minutes = Math.floor(ms / MINUTE_MS);

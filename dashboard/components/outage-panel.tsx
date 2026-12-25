@@ -12,6 +12,7 @@ import { tryAppNow } from "@/lib/actions";
 import { SHOWN_AT_A_TIME } from "@/lib/events-address";
 import { homeHref } from "@/lib/home-address";
 import { when } from "@/lib/when";
+import { CodeNote } from "./code-note";
 import { LinkSpinner } from "./link-spinner";
 import { ResendSelected } from "./resend-selected";
 import { SidePanel } from "./side-panel";
@@ -81,6 +82,7 @@ export function OutagePanel({
           {outage.lastReply && (
             <p>Last reply from the app: {outage.lastReply}.</p>
           )}
+          <CodeNote appId={app.id} code={outage.code} />
         </div>
         <div className="flex flex-wrap gap-2 empty:hidden">
           {resendable.length > 0 && (

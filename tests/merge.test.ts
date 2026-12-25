@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { addApp } from "database/account";
 import { findApp } from "database/app";
+import { findHome } from "database/home";
 import {
   findCodeLine,
   findRepositories,
@@ -8,8 +9,18 @@ import {
   tellCode,
   unlinkRepository,
 } from "database/merge";
+import { findOutagePanel } from "database/outage-panel";
 import { afterEach, expect, test, vi } from "vitest";
-import { apps, pool, prisma, runWorker, sendTo, until } from "./event-path.ts";
+import {
+  apps,
+  pool,
+  prisma,
+  resend,
+  runWorker,
+  sendTo,
+  until,
+} from "./event-path.ts";
+import { lookForMessagesAt } from "./look-for-messages.ts";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -82,7 +93,7 @@ const repositoriesOf = async (accountId: string) =>
 async function failingApp() {
   const app = apps.add();
   app.switch = "failing";
-  const { accountId, post, events, outagesOf } = await sendTo(
+  const { accountId, post, events, outagesOf, messages } = await sendTo(
     [app.url],
     "github",
   );
@@ -98,6 +109,7 @@ async function failingApp() {
     outage,
     events,
     post,
+    messages,
     codeLine: () => findCodeLine(prisma, accountId, outage.id),
     link: async (fullName = "riya-shop/orders") => {
       const repository = (await findRepositories(prisma, accountId)).find(
@@ -121,7 +133,12 @@ test("a merge 2 minutes before the outage is shown with its message and author a
   moveClockTo(2 * MINUTE_MS);
   await postEvent(post, pushBody());
 
-  expect(await codeLine()).toEqual(FORMS.not_linked);
+  expect(await codeLine()).toEqual({
+    ...FORMS.not_linked,
+    repositories: [
+      { id: expect.any(String) as string, fullName: "riya-shop/orders" },
+    ],
+  });
   await link();
   expect(await codeLine()).toEqual({
     form: "may_be_related",
@@ -301,7 +318,10 @@ test("accounts do not share a repository of the same name, and cannot link or re
   await expect(
     linkRepository(prisma, riya.accountId, riya.appId, theirs.id),
   ).rejects.toThrow();
-  expect(await riya.codeLine()).toEqual(FORMS.not_linked);
+  expect(await riya.codeLine()).toEqual({
+    ...FORMS.not_linked,
+    repositories: [],
+  });
 
   await postEvent(riya.post, { ...pushBody(), ref: "refs/heads/fix" });
   await riya.link();
@@ -354,7 +374,7 @@ test("an app has one repository, which can be changed and removed, and several a
   ]);
 
   await unlinkRepository(prisma, accountId, appId);
-  expect(await codeLine()).toEqual(FORMS.not_linked);
+  expect(await codeLine()).toMatchObject(FORMS.not_linked);
   expect(await linked(analytics.id)).toBe(orders?.id);
 });
 
@@ -414,6 +434,81 @@ test("of 4 merges in the 30 minutes before, the newest 3 are shown", async () =>
     ],
   });
 });
+
+test("Home shows the newest merge and the outage's panel the newest 3, or the repositories to pick from", async () => {
+  const { accountId, outage, post, link, moveClockTo } = await failingApp();
+  for (const minutes of [25, 14, 9, 2]) {
+    moveClockTo(minutes * MINUTE_MS);
+    await postEvent(post, pushBody({ message: `change ${String(minutes)}` }));
+  }
+  vi.useRealTimers();
+  const home = () => findHome(prisma, accountId, "Asia/Kolkata");
+  const panel = () =>
+    findOutagePanel(prisma, accountId, outage.id, "Asia/Kolkata", 50);
+
+  const code = {
+    ...FORMS.not_linked,
+    repositories: await findRepositories(prisma, accountId),
+  };
+  expect(code.repositories).toHaveLength(1);
+  expect((await home()).happeningNow).toMatchObject([
+    { kind: "failing", code },
+  ]);
+  expect(await panel()).toMatchObject({ code });
+
+  await link();
+  const line =
+    "Code merged 2 minutes before this started: 'change 2' by arjun-dev. It may be related.";
+  expect((await home()).happeningNow).toMatchObject([
+    { kind: "failing", outageId: outage.id, code: { line } },
+  ]);
+  expect((await panel())?.code).toEqual({
+    form: "may_be_related",
+    line,
+    earlier: [
+      "Earlier: 'change 9' by arjun-dev, 9 minutes before.",
+      "Earlier: 'change 14' by arjun-dev, 14 minutes before.",
+    ],
+  });
+});
+
+test.each([
+  ["a linked app", "2 minutes before", 2 * MINUTE_MS, "tells it"],
+  ["a linked app", "30 minutes before", 30 * MINUTE_MS, "tells it"],
+  ["a linked app", "31 minutes before", 31 * MINUTE_MS, "stays as it was"],
+  ["a linked app", "2 days before", 48 * HOUR_MS, "stays as it was"],
+  ["an unlinked app", "2 minutes before", 2 * MINUTE_MS, "stays as it was"],
+])(
+  "the failing message of %s with a merge %s (%i ms) %s",
+  async (app, when, msBefore, what) => {
+    const isTold = what === "tells it";
+    const { post, link, moveClockTo, outage, messages } = await failingApp();
+    moveClockTo(msBefore);
+    await postEvent(post, pushBody({ message: "don't round <b>refunds</b>" }));
+    if (app === "a linked app") await link();
+    vi.useRealTimers();
+    await lookForMessagesAt(outage.startedAt.getTime() + HOUR_MS);
+
+    const [failing, ...others] = await messages();
+    expect(failing?.kind).toBe("failing");
+    expect(others).toEqual([]);
+    const line = `Code merged ${when} this started: 'don't round <b>refunds</b>' by arjun-dev. It may be related.`;
+    const paragraphs = failing?.body.split("\n\n") ?? [];
+    expect(paragraphs[1]?.split("\n")).toEqual([
+      expect.stringMatching(/^\d events are waiting: \d from GitHub\.$/),
+      expect.stringMatching(/^Last reply from the app: 500 /),
+      ...(isTold ? [line] : []),
+    ]);
+    expect(paragraphs[2]).toMatch(/^We are still trying every /);
+
+    const [ask] = resend.asks;
+    if (!ask) throw new Error("No email was sent");
+    const { text, html } = ask.email;
+    expect(text.includes(line)).toBe(isTold);
+    expect(html.includes("by arjun-dev. It may be related.")).toBe(isTold);
+    expect(html).not.toContain("<b>refunds");
+  },
+);
 
 const START = new Date("2026-12-24T02:00:00Z");
 const merged = (msBefore: number, message = "fix", author = "arjun-dev") => ({
