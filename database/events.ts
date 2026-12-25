@@ -164,10 +164,12 @@ export async function inTime<Result>(
     }
   } catch (error) {
     if (
-      error instanceof Error &&
-      // Postgres's code for a query that was stopped, and Prisma's for a transaction that ran or waited too long.
-      (error.message.includes("`57014`") ||
-        ("code" in error && error.code === "P2028"))
+      // Then Postgres may also have closed the connection.
+      msLeft() === 0 ||
+      (error instanceof Error &&
+        // Postgres's code for a query that was stopped, and Prisma's for a transaction that ran or waited too long.
+        (error.message.includes("`57014`") ||
+          ("code" in error && error.code === "P2028")))
     )
       throw new SlowSearch(hasRun, notFiled);
     throw error;

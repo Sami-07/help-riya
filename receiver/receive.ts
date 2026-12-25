@@ -20,8 +20,8 @@ const ANSWER_WITHIN_MS = 4_500;
 const COMMIT_WITHIN_MS = 4_000;
 // The database refuses to look for an ID that is not one, and the event would not be saved.
 const UUID = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i;
-// In characters. To put a text of several MB in the index of the search takes too long for the sender to wait.
-const LONGEST_FILED_AT_ONCE = 256 * 1024;
+// In characters. The index of the search is written inside the save, and a longer text could make that too slow.
+export const LONGEST_FILED_AT_ONCE = 64 * 1024;
 // A query config, so that only this query gets the short limit.
 const PING = { text: "select 1", query_timeout: 1_000 };
 

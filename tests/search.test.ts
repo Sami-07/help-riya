@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import { globSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -16,6 +16,7 @@ import {
 import { findSearchProblem } from "database/event-text";
 import { openQueue } from "database/open-queue";
 import { countResendable, resendDeliveries } from "database/resend";
+import { LONGEST_FILED_AT_ONCE } from "receiver/receive";
 import { afterAll, expect, test } from "vitest";
 import {
   apps,
@@ -410,6 +411,34 @@ test("text in the last bytes of the largest event is found at once, while no wor
   const panel = await findEventPanel(prisma, accountId, id, "UTC");
   expect(panel?.payload).toContain('"last": "Vikram@example.com"\n}');
 });
+
+const words = (one: (index: number) => string) =>
+  Array.from({ length: LONGEST_FILED_AT_ONCE }, (_, index) => one(index));
+test.each([
+  ["words", words((index) => `${index.toString(36).padStart(5, "0")} `)],
+  // The most work for the index: nearly every three signs in a row are new, and each sign is 3 bytes.
+  [
+    "Chinese signs",
+    words(() => String.fromCharCode(0x4e00 + randomInt(20_000))),
+  ],
+])(
+  "an event with the longest text that goes into the index while it is saved is accepted and found, and so is a longer one before and after it is in there, all different %s",
+  async (_, signs) => {
+    const { postFromOther, events, search } = await setUp();
+    const text = `${signs.join("").slice(0, LONGEST_FILED_AT_ONCE - 1)}.`;
+    await postFromOther(text);
+    await postFromOther(`${text}.`);
+    expect(await filed(events)).toEqual([true, false]);
+    const areFound = async () => {
+      expect((await search(text.slice(0, 60))).count).toBe(2);
+      expect((await search(text.slice(-60))).count).toBe(2);
+    };
+    await areFound();
+    await runWorker();
+    await until(async () => !(await filed(events)).includes(false));
+    await areFound();
+  },
+);
 
 test("a worker that dies while it files a large event leaves the work to the next one, and the event is found all along", async () => {
   const { postFromOther, events, search } = await setUp();
@@ -809,7 +838,7 @@ test("a search that gets no turn, because others take all of them, says that and
   expect((await search("asha")).count).toBe(1);
 });
 
-test("a dashboard that freezes in the middle of a search loses its turn when the time is over", async () => {
+test("a dashboard that freezes in the middle of a search loses its turn when the time is over, and says that it took too long", async () => {
   const turns = async () => {
     const { rowCount } = await pool.query(
       "select from pg_locks where locktype = 'advisory' and classid = hashtext('search')::oid",
@@ -822,15 +851,13 @@ test("a dashboard that freezes in the middle of a search loses its turn when the
     { search: "asha", searchUntil: Date.now() + 1_000 },
     () => sleep(1_700),
   );
-  const ended = frozen.then(
-    () => "went on",
-    () => "was stopped",
-  );
+  const ended = Promise.allSettled([frozen]);
   await until(async () => (await turns()) === 1);
   // Before Prisma itself would give it up, which a frozen program can't.
   await sleep(1_300);
   expect(await turns()).toBe(0);
-  expect(await ended).toBe("was stopped");
+  const message = "This search took too long. Type more of the text.";
+  expect(await ended).toMatchObject([{ reason: { message } }]);
   await own.end();
 });
 
