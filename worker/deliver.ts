@@ -150,9 +150,16 @@ async function startNormal(
     return null;
   }
 
+  // Its own job came up before the catch-up reached it. It was held until then, so it waited in the outage as well.
+  const isHeldUntilNow =
+    route.outageId !== null && delivery.number <= (route.heldUpTo ?? 0);
   await tx.delivery.update({
     where: { id: deliveryId },
-    data: { triesLeft: triesLeft - 1, nextTryAt: null },
+    data: {
+      triesLeft: triesLeft - 1,
+      nextTryAt: null,
+      ...(isHeldUntilNow && { outageId: route.outageId }),
+    },
   });
   return openTry(
     tx,
@@ -167,13 +174,13 @@ async function startRouteStep(
   tx: Prisma.TransactionClient,
   boss: PgBoss,
   jobId: string,
-  { routeId, catchUpAfter = 0, catchUpTo = 0 }: RouteJob,
+  { routeId, catchUpAfter = 0 }: RouteJob,
 ) {
   const route = await lockRoute(tx, routeId);
   // Only the job that the route expects may change it.
   if (route.jobId !== jobId) return null;
   if (route.state === "paused") return startCheck(tx, boss, route);
-  await catchUp(tx, boss, route, catchUpAfter, catchUpTo);
+  await catchUp(tx, boss, route, catchUpAfter);
   return null;
 }
 

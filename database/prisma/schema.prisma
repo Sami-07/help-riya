@@ -112,6 +112,8 @@ model Route {
   /// The open outage it belongs to: from its pause until everything it held has a job again.
   outageId          String?    @db.Uuid
   outage            Outage?    @relation(fields: [outageId], references: [id])
+  /// The number of the newest delivery that was held when the last pause ended.
+  heldUpTo          Int?
   deliveries        Delivery[]
 
   @@unique([senderId, appId])

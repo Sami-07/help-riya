@@ -80,24 +80,7 @@ export async function pause(
   if (route.jobId)
     await boss.deleteJob(DELIVERY_QUEUE, route.jobId, { db: fromPrisma(tx) });
   const pausedAt = new Date();
-  // Another route of the app may have started failing earlier. One that got Stuck is over and says nothing about now.
-  const [earliest] = await tx.$queryRaw<{ startedAt: Date | null }[]>`
-    select min(failed."startedAt") as "startedAt"
-    from "Route" route
-    join "Delivery" delivery on delivery."routeId" = route.id and delivery.state = 'waiting'
-    join "Try" failed on failed."deliveryId" = delivery.id and failed.outcome = 'failure'
-    where route."appId" = ${route.appId}::uuid and route."isOn" and failed."startedAt" >= route."firstFailedAt"`;
-  const startedAt = new Date(
-    Math.min(Number(firstFailedAt), Number(earliest?.startedAt ?? Infinity)),
-  );
-  // Two routes of an app can be paused at the same moment. The second waits here for the outage that the first opens.
-  await tx.$executeRaw`
-    insert into "Outage" (id, "appId", "startedAt", "pausedAt")
-    values (gen_random_uuid(), ${route.appId}::uuid, ${startedAt}, ${pausedAt})
-    on conflict ("appId") where "endedAt" is null do update set "appId" = excluded."appId"`;
-  const outage = await tx.outage.findFirstOrThrow({
-    where: { appId: route.appId, endedAt: null },
-  });
+  const outage = await openOrJoinOutage(tx, route, firstFailedAt, pausedAt);
   const paused = await tx.route.update({
     where: { id: route.id },
     data: {
@@ -112,6 +95,50 @@ export async function pause(
   });
   await queueCheck(tx, boss, paused, pausedAt);
   return paused;
+}
+
+async function openOrJoinOutage(
+  tx: Transaction,
+  { appId }: Route,
+  firstFailedAt: Date,
+  pausedAt: Date,
+) {
+  // Waits for a save that is ending the open outage, so that its end is seen below.
+  await tx.$queryRaw`select id from "Outage" where "appId" = ${appId}::uuid and "endedAt" is null for no key update`;
+  const open = { appId, endedAt: null };
+  const joined = await tx.outage.findFirst({ where: open });
+  if (joined) return joined;
+
+  const { _max: last } = await tx.outage.aggregate({
+    where: { appId },
+    _max: { endedAt: true },
+  });
+  const lastEndedAt = last.endedAt ?? new Date(0);
+  // Another route may have started failing earlier. A failure is the event's own, and says nothing about the app, when
+  // that event is Stuck by now or when the app has taken another event since.
+  const [earliest] = await tx.$queryRaw<{ startedAt: Date | null }[]>`
+    select min(failed."startedAt") as "startedAt"
+    from "Route" route
+    join "Delivery" delivery on delivery."routeId" = route.id and delivery.state = 'waiting'
+    join "Try" failed on failed."deliveryId" = delivery.id and failed.outcome = 'failure'
+    where route."appId" = ${appId}::uuid and route."isOn"
+      and failed."startedAt" >= greatest(route."firstFailedAt", ${lastEndedAt})
+      and route."firstFailedAt" is not null
+      and not exists (
+        select from "Route" other join "Delivery" taken on taken."routeId" = other.id
+        where other."appId" = ${appId}::uuid and taken.state = 'delivered' and taken."finishedAt" > failed."startedAt"
+      )`;
+  const failures = [firstFailedAt, earliest?.startedAt ?? firstFailedAt]
+    .map(Number)
+    .filter((at) => at >= Number(lastEndedAt));
+  const startedAt =
+    failures.length > 0 ? new Date(Math.min(...failures)) : lastEndedAt;
+  // Two routes of an app can be paused at the same moment. The second waits here for the outage that the first opens.
+  await tx.$executeRaw`
+    insert into "Outage" (id, "appId", "startedAt", "pausedAt")
+    values (gen_random_uuid(), ${appId}::uuid, ${startedAt}, ${pausedAt})
+    on conflict ("appId") where "endedAt" is null do update set "appId" = excluded."appId"`;
+  return tx.outage.findFirstOrThrow({ where: open });
 }
 
 /** The time to the next check is counted from the start of the last one, not from its reply. */
@@ -157,8 +184,9 @@ async function queueRouteJob(
 }
 
 export async function resume(tx: Transaction, boss: PgBoss, route: Route) {
+  const where = { id: route.id };
   await tx.route.update({
-    where: { id: route.id },
+    where,
     data: {
       state: "sending",
       failuresInARow: 0,
@@ -168,23 +196,28 @@ export async function resume(tx: Transaction, boss: PgBoss, route: Route) {
       checkingStoppedAt: null,
     },
   });
-  const { _max: newest } = await tx.delivery.aggregate({
+  // Read after that save: a delivery whose job came up meanwhile is waiting for the route, so it is held as well.
+  const newest = await tx.delivery.findFirst({
     where: { routeId: route.id, state: "waiting" },
-    _max: { number: true },
+    orderBy: { number: "desc" },
+    select: { number: true },
   });
-  await catchUp(tx, boss, route, 0, newest.number ?? 0);
+  const sending = await tx.route.update({
+    where,
+    data: { heldUpTo: newest?.number ?? null },
+  });
+  await catchUp(tx, boss, sending, 0);
 }
 
 /**
- * Gives the held deliveries after one number, up to another, a job and a fresh 5 tries. When there are more than fit in
- * one save, a job for the next step goes ahead of the ones that were made here.
+ * Gives the deliveries after this number that were held when the pause ended a job and a fresh 5 tries. When there are
+ * more than fit in one save, a job for the next step goes ahead of the ones that were made here.
  */
 export async function catchUp(
   tx: Transaction,
   boss: PgBoss,
   route: Route,
   after: number,
-  to: number,
 ) {
   // One that was never tried and still has its job keeps that job. One that is on its way is left as it is.
   const held = await tx.$queryRaw<
@@ -194,7 +227,7 @@ export async function catchUp(
       select id, "jobId" as "oldJobId",
         case when "triesLeft" = ${rules.triesPerDelivery} then "jobId" end as "keptJobId"
       from "Delivery" delivery
-      where "routeId" = ${route.id}::uuid and state = 'waiting' and number > ${after} and number <= ${to}
+      where "routeId" = ${route.id}::uuid and state = 'waiting' and number > ${after} and number <= ${route.heldUpTo ?? 0}
         and not exists (select from "Try" where "deliveryId" = delivery.id and outcome is null)
       order by number
       limit ${rules.deliveriesPerCatchUpStep}
@@ -220,22 +253,7 @@ export async function catchUp(
     { db },
   );
 
-  const isLastStep = held.length < rules.deliveriesPerCatchUpStep;
-  const reached = isLastStep
-    ? to
-    : Math.max(...held.map(({ number }) => number));
-  // One that went out by its own job since the step before this one was held until then, so it waited as well.
-  if (after > 0)
-    await tx.$executeRaw`
-      update "Delivery" delivery set "outageId" = ${route.outageId}::uuid
-      where "routeId" = ${route.id}::uuid and state in ('waiting', 'delivered', 'stuck')
-        and number > ${after} and number <= ${reached} and "outageId" is null
-        and exists (
-          select from "Try"
-          where "deliveryId" = delivery.id and kind = 'normal' and "pauseNumber" = ${route.pauseNumber}
-        )`;
-
-  if (isLastStep) {
+  if (held.length < rules.deliveriesPerCatchUpStep) {
     await tx.route.update({
       where: { id: route.id },
       data: { jobId: null, outageId: null },
@@ -243,13 +261,8 @@ export async function catchUp(
     await endOutageIfOver(tx, route.outageId);
     return;
   }
-  await queueRouteJob(
-    tx,
-    boss,
-    route,
-    { catchUpAfter: reached, catchUpTo: to },
-    0,
-  );
+  const catchUpAfter = Math.max(...held.map(({ number }) => number));
+  await queueRouteJob(tx, boss, route, { catchUpAfter }, 0);
 }
 
 export function secondsPaused({ pausedAt }: Route) {
