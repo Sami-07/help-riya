@@ -7,6 +7,7 @@ export type {
   Prisma,
   Route,
   SenderKind,
+  TestAppSwitch,
   TryKind,
 } from "./generated/client.ts";
 

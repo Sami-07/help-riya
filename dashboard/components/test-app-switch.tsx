@@ -1,0 +1,90 @@
+"use client";
+
+import type { TestAppSwitch as Position } from "database/client";
+import { rules } from "database/rules";
+import { unstable_rethrow } from "next/navigation";
+import { useOptimistic, useState, useTransition } from "react";
+import { Label } from "@/components/ui/label";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { Spinner } from "@/components/ui/spinner";
+import { setTestAppSwitch } from "@/lib/actions";
+
+const positions: { position: Position; label: string; what: string }[] = [
+  {
+    position: "working",
+    label: "Working",
+    what: "Answers \u201cOK\u201d straight away. Delivered.",
+  },
+  {
+    position: "slow",
+    label: "Slow",
+    what: `Answers \u201cOK\u201d after ${String(rules.testAppSlowSeconds)} seconds. Still delivered.`,
+  },
+  {
+    position: "too_slow",
+    label: "Too slow",
+    what: `Answers after ${String(rules.testAppTooSlowSeconds)} seconds. We stop waiting at ${String(rules.replyWaitSeconds)} seconds and try again later.`,
+  },
+  {
+    position: "failing",
+    label: "Failing",
+    what: "Answers with an error straight away. We try again later.",
+  },
+];
+
+export function TestAppSwitch({
+  appId,
+  position,
+}: {
+  appId: string;
+  position: Position;
+}) {
+  const [shown, setShown] = useOptimistic(position);
+  const [isWorking, startChange] = useTransition();
+  const [hasFailed, setHasFailed] = useState(false);
+  return (
+    <div className="space-y-2">
+      <RadioGroup
+        value={shown}
+        // Not `disabled`: that would take the focus away from someone who uses the keyboard.
+        readOnly={isWorking}
+        onValueChange={(chosen: Position) => {
+          setHasFailed(false);
+          startChange(async () => {
+            setShown(chosen);
+            try {
+              await setTestAppSwitch(appId, chosen);
+            } catch (error) {
+              unstable_rethrow(error);
+              setHasFailed(true);
+            }
+          });
+        }}
+        aria-label="Switch"
+      >
+        {positions.map(({ position: one, label, what }) => (
+          <Label
+            key={one}
+            className="items-start rounded-lg border p-3 hover:bg-muted/50 has-data-checked:border-ring has-data-checked:bg-muted"
+          >
+            <RadioGroupItem value={one} />
+            <span className="space-y-1.5">
+              <span className="flex items-center gap-2">
+                {label}
+                {isWorking && one === shown && <Spinner className="size-3.5" />}
+              </span>
+              <span className="block leading-snug font-normal text-muted-foreground">
+                {what}
+              </span>
+            </span>
+          </Label>
+        ))}
+      </RadioGroup>
+      {hasFailed && (
+        <p role="alert" className="text-sm text-trouble">
+          No answer came back, so the switch may not have changed. Try again.
+        </p>
+      )}
+    </div>
+  );
+}

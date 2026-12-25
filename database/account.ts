@@ -59,7 +59,14 @@ export async function findSendersAndApps(
     prisma.app.findMany({
       where: { accountId },
       orderBy: { id: "asc" },
-      select: { id: true, name: true, url: true },
+      select: {
+        id: true,
+        name: true,
+        kind: true,
+        url: true,
+        testAppSwitch: true,
+        minutesBeforeFailingMessage: true,
+      },
     }),
   ]);
   return {
@@ -122,6 +129,36 @@ export function addApp(
   app: { accountId: string; name: string; url: string },
   untickedSenderIds: string[] = [],
 ) {
+  return createApp(prisma, { ...app, kind: "own_url" }, untickedSenderIds);
+}
+
+/** Adds an app that we host. `testAppsUrl` is where the test-app program runs. */
+export function addTestApp(
+  prisma: PrismaClient,
+  app: { accountId: string; name: string },
+  testAppsUrl: string,
+  untickedSenderIds: string[] = [],
+) {
+  const token = createToken();
+  return createApp(
+    prisma,
+    {
+      ...app,
+      kind: "test_app",
+      url: new URL(token, testAppsUrl).href,
+      testAppToken: token,
+      testAppSwitch: "working",
+      minutesBeforeFailingMessage: 1,
+    },
+    untickedSenderIds,
+  );
+}
+
+function createApp(
+  prisma: PrismaClient,
+  app: Omit<Prisma.AppUncheckedCreateInput, "routes">,
+  untickedSenderIds: string[],
+) {
   return prisma.$transaction(async (tx) => {
     await lockAccount(tx, app.accountId);
     const senders = await tx.sender.findMany({
@@ -131,7 +168,6 @@ export function addApp(
     return tx.app.create({
       data: {
         ...app,
-        kind: "own_url",
         routes: {
           create: senders
             .filter((sender) => !untickedSenderIds.includes(sender.id))
@@ -158,7 +194,7 @@ export async function changeApp(
   prisma: PrismaClient,
   accountId: string,
   appId: string,
-  { name, url }: { name: string; url: string },
+  { name, url }: { name: string; url?: string | undefined },
 ) {
   await prisma.app.update({
     where: { id: appId, accountId },
