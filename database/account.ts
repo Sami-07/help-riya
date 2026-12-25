@@ -59,7 +59,14 @@ export async function findSendersAndApps(
     prisma.app.findMany({
       where: { accountId },
       orderBy: { id: "asc" },
-      select: { id: true, name: true, url: true },
+      select: {
+        id: true,
+        name: true,
+        kind: true,
+        url: true,
+        testAppSwitch: true,
+        minutesBeforeFailingMessage: true,
+      },
     }),
   ]);
   return {
@@ -187,7 +194,7 @@ export async function changeApp(
   prisma: PrismaClient,
   accountId: string,
   appId: string,
-  { name, url }: { name: string; url: string },
+  { name, url }: { name: string; url?: string | undefined },
 ) {
   await prisma.app.update({
     where: { id: appId, accountId },

@@ -5,8 +5,14 @@
   "exports": {
     "./*": "./*.ts"
   },
+  "scripts": {
+    "dev": "node --env-file=../.env.development dev.ts"
+  },
   "dependencies": {
     "@vercel/functions": "4.0.8",
     "database": "workspace:*"
+  },
+  "devDependencies": {
+    "receiver": "workspace:*"
   }
 }

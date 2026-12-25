@@ -13,7 +13,12 @@ export default keepLastGood(async function Home() {
       <h1 className="sr-only">Home</h1>
       <Group title="Your apps">
         {apps.map((app) => (
-          <Row key={app.id} href={`/apps/${app.id}`} name={app.name}>
+          <Row
+            key={app.id}
+            href={`/apps/${app.id}`}
+            name={app.name}
+            label={app.kind === "test_app" ? "Test app" : undefined}
+          >
             <span className="font-mono text-xs">{app.url}</span>
           </Row>
         ))}
@@ -79,10 +84,12 @@ function Group({ title, children }: { title: string; children: ReactNode }) {
 function Row({
   href,
   name,
+  label,
   children,
 }: {
   href: string;
   name: string;
+  label?: string | undefined;
   children: ReactNode;
 }) {
   return (
@@ -91,8 +98,11 @@ function Row({
         href={href}
         className="flex flex-col gap-1 px-3 py-3 hover:bg-muted/30 sm:flex-row sm:items-baseline sm:justify-between sm:gap-6"
       >
-        <span className="min-w-0 truncate font-medium sm:shrink-0 sm:max-w-1/2">
-          {name}
+        <span className="flex min-w-0 gap-2 sm:max-w-1/2 sm:shrink-0">
+          <span className="truncate font-medium">{name}</span>
+          {label && (
+            <span className="shrink-0 text-muted-foreground">{label}</span>
+          )}
         </span>
         <span className="min-w-0 truncate text-muted-foreground">
           {children}

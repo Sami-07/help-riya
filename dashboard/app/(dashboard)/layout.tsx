@@ -31,9 +31,14 @@ export default keepLastGood(async function DashboardLayout({
             <MenuLink
               key={app.id}
               href={`/apps/${app.id}`}
-              className="max-w-48 truncate md:max-w-none"
+              className="max-w-48 md:max-w-none"
             >
-              {app.name}
+              <span className="block truncate">{app.name}</span>
+              {app.kind === "test_app" && (
+                <span className="hidden text-xs font-normal text-muted-foreground md:block">
+                  Test app
+                </span>
+              )}
             </MenuLink>
           ))}
           <MenuLink href="/apps/new" className="text-muted-foreground">
