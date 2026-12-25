@@ -1,10 +1,10 @@
-import { findMessages, STUCK_LINK } from "database/message";
+import { findMessages } from "database/message";
 import { rules } from "database/rules";
 import Link from "next/link";
 import { readShown, ShowOlder, type ShowParams } from "@/components/show-older";
 import { getAccount, prisma } from "@/lib/account";
-import { eventsHref } from "@/lib/events-address";
 import { keepLastGood } from "@/lib/keep-last-good";
+import { splitAtLinks } from "@/lib/message-links";
 import { when } from "@/lib/time";
 
 export default keepLastGood(async function MessagesPage({
@@ -71,17 +71,17 @@ function Message({
       </div>
       {paragraphs.map((text, index) => (
         <p key={index} className="break-words whitespace-pre-line">
-          {text.split(STUCK_LINK).map((part, place) =>
-            place % 2 === 0 ? (
-              part
-            ) : (
+          {splitAtLinks(text, message.app.id).map(({ text, href }) =>
+            href ? (
               <Link
-                key={place}
-                href={eventsHref({ state: "stuck", app: message.app.id })}
+                key={href}
+                href={href}
                 className="underline underline-offset-4"
               >
-                {part}
+                {text}
               </Link>
+            ) : (
+              text
             ),
           )}
         </p>

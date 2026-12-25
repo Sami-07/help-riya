@@ -4,7 +4,6 @@ import type {
   createPrisma,
   DeliveryState,
   MessageKind,
-  Outage,
   Prisma,
 } from "database/client";
 import {
@@ -16,6 +15,7 @@ import { findCodeLine } from "database/merge";
 import { findOutage } from "database/outage";
 import { secondsBetweenChecks } from "database/route";
 import { rules } from "database/rules";
+import { findRecovery } from "./recovery.ts";
 import { askResend } from "./resend.ts";
 import {
   failingWords,
@@ -42,8 +42,8 @@ const TRANSACTION = { maxWait: 5_000, timeout: 5_000 };
 const LAST_EMAIL_TODAY =
   "This is the last email today. Further messages are in the product.";
 
-// Outages that were over without the app having worked again, because the owner turned its failing senders off.
-const endedByOwner = new Set<string>();
+// Outages that no "working again" can come for any more, because the owner turned the failing senders off.
+const givenUp = new Set<string>();
 
 /** Saves every message that is due and has Resend send the ones that go out by email. */
 export async function lookForMessages(prisma: Database) {
@@ -192,7 +192,10 @@ async function findWorkingAgain(
   now: Date,
 ): Promise<Due | undefined> {
   for (const outage of app.outages) {
-    if (outage.endedAt === null || endedByOwner.has(outage.id)) continue;
+    if (outage.endedAt === null || givenUp.has(outage.id)) continue;
+    const { recoveredAt, isGivenUp } = await findRecovery(prisma, outage);
+    if (isGivenUp) givenUp.add(outage.id);
+    if (!recoveredAt) continue;
     const over = await findOutage(prisma, app.accountId, outage.id);
     if (!over) continue;
     const { waited, delivered, stuck, waiting, events, lastReply } = over;
@@ -207,11 +210,6 @@ async function findWorkingAgain(
     const idsNow = (state: DeliveryState) =>
       theirStates.filter((one) => one.state === state).map(({ id }) => id);
     const stuckNow = idsNow("stuck");
-    const recoveredAt = await findRecovery(prisma, outage);
-    if (!recoveredAt) {
-      endedByOwner.add(outage.id);
-      continue;
-    }
     // The last one to fail was turned off by the owner, and from then on nothing failed.
     const since =
       lastReply && lastReply.at > recoveredAt ? outage.endedAt : recoveredAt;
@@ -226,35 +224,12 @@ async function findWorkingAgain(
         waited,
         delivered: delivered + idsNow("delivered").length,
         stuck: stuckNow.length,
-        notSent: waited - delivered - stuck - waiting,
+        waiting: idsNow("waiting").length,
+        notSent:
+          waited - delivered - stuck - waiting + idsNow("not_sent").length,
       }),
     };
   }
-}
-
-/** When the last of the senders that recovered got an event through after its own last failure. */
-async function findRecovery(prisma: Database, { id, pausedAt }: Outage) {
-  const [found] = await prisma.$queryRaw<{ at: Date | null }[]>`
-    with run as (
-      select id as "deliveryId", "routeId", coalesce(cardinality("resentAt"), 0) as resend, state, "finishedAt"
-      from "Delivery" where "outageId" = ${id}::uuid
-      union all
-      select earlier."deliveryId", delivery."routeId", earlier.resend, earlier.state, earlier."finishedAt"
-      from "EarlierRun" earlier join "Delivery" delivery on delivery.id = earlier."deliveryId"
-      where earlier."outageId" = ${id}::uuid
-    ), failed as (
-      select run."routeId", max(coalesce(one."finishedAt", one."startedAt")) as at
-      from run join "Try" one on one."deliveryId" = run."deliveryId" and one.resend = run.resend
-      where one.outcome = 'failure' and (one."pausedRoute" or one.kind = 'check')
-      group by run."routeId"
-    ), recovered as (
-      select min(run."finishedAt") as at
-      from run left join failed on failed."routeId" = run."routeId"
-      where run.state = 'delivered' and run."finishedAt" > coalesce(failed.at, ${pausedAt})
-      group by run."routeId"
-    )
-    select max(at) as at from recovered`;
-  return found?.at ?? null;
 }
 
 /** "Failing", "still failing" or "stopped trying": how the open outage goes on. */
@@ -271,6 +246,7 @@ async function findStillFailing(
   const itsRoutes = app.routes.filter(({ outageId }) => outageId === outage.id);
   const paused = itsRoutes.filter(({ state }) => state === "paused");
   const checked = paused.filter(({ checkingStoppedAt }) => !checkingStoppedAt);
+  const stopped = paused.filter(({ checkingStoppedAt }) => checkingStoppedAt);
 
   const readFacts = async () => {
     const open = await findOutage(prisma, app.accountId, outage.id);
@@ -294,7 +270,11 @@ async function findStillFailing(
     };
   }
 
-  const often = Math.min(...checked.map(secondsBetweenChecks));
+  const pace = {
+    secondsBetweenChecks: Math.min(...checked.map(secondsBetweenChecks)),
+    stillTried: checked.map(({ sender }) => sender.name),
+    stopped: stopped.map(({ sender }) => sender.name),
+  };
   const failingId = outageMessageId("failing", outage);
   const failing = await prisma.message.findUnique({ where: { id: failingId } });
   if (!failing) {
@@ -314,7 +294,7 @@ async function findStillFailing(
       outageId: outage.id,
       words: failingWords({
         ...(await readFacts()),
-        secondsBetweenChecks: often,
+        ...pace,
         onlyFrom:
           paused.length < app.routes.length
             ? paused.map(({ sender }) => sender.name)
@@ -335,7 +315,7 @@ async function findStillFailing(
     outageId: outage.id,
     words: stillFailingWords({
       ...(await readFacts()),
-      secondsBetweenChecks: often,
+      ...pace,
     }),
   };
 }

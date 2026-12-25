@@ -10,6 +10,7 @@ import {
   turnRouteOff,
   updateApp,
 } from "database/controls";
+import { findEvents } from "database/events";
 import { findFailingMessage, findMessages } from "database/message";
 import { openQueue } from "database/open-queue";
 import { resendDeliveries } from "database/resend";
@@ -23,6 +24,11 @@ import {
   test,
   vi,
 } from "vitest";
+import {
+  filtersOf,
+  readEventsAddress,
+} from "../dashboard/lib/events-address.ts";
+import { splitAtLinks } from "../dashboard/lib/message-links.ts";
 import {
   apps,
   databaseUrl,
@@ -66,8 +72,12 @@ async function look() {
 afterAll(() => vi.unstubAllEnvs());
 
 /** An account in India with one app, and what its owner can read and press. */
-async function openAccount(url: string, minutesBeforeFailingMessage = 1) {
-  const account = await sendTo([url]);
+async function openAccount(
+  url: string,
+  minutesBeforeFailingMessage = 1,
+  hasRealInbox = true,
+) {
+  const account = await sendTo([url], "stripe", hasRealInbox);
   const { accountId } = account;
   await saveTimeZone(prisma, accountId, "Asia/Kolkata");
   const { id: appId } = await prisma.app.findFirstOrThrow({
@@ -504,6 +514,38 @@ describe("looked for at the times that count", () => {
       expect(await owner.lookAt(first + 4 * DAY)).toEqual([WORKING_AGAIN]);
     }, 30_000);
 
+    test("a reminder promises nothing about the events of a sender that we have stopped trying", async () => {
+      const app = apps.add();
+      app.switch = "failing";
+      const owner = await openAccount(app.url);
+      const postFromShopify = await owner.addPoster("shopify");
+      await owner.post();
+      await postFromShopify();
+      const first = (await owner.failing(2, 2)) + MINUTE;
+      expect(await owner.lookAt(first)).toEqual([
+        "Orders app is failing. 2 events are waiting",
+      ]);
+      const route = (await owner.page()).routes.find(
+        ({ sender }) => sender.name === "Shopify",
+      );
+      await pool.query(
+        `update "Route" set "pausedAt" = "pausedAt" - interval '3 days' where id = $1`,
+        [route?.id],
+      );
+      await until(async () =>
+        (await owner.page()).routes.some(
+          ({ checkingStoppedAt }) => checkingStoppedAt !== null,
+        ),
+      );
+      expect(await owner.lookAt(first + DAY)).toEqual([STILL_FAILING]);
+      expect((await owner.lastMessage()).body)
+        .toContain(`We are still trying Stripe every 5 minutes. When the app answers, we will send everything that is waiting from Stripe. You do not need to re-send anything.
+
+We have stopped trying Shopify. Its events are saved. Press Resume when the app is fixed.
+
+We will email you when it is working again.`);
+    }, 30_000);
+
     test("a Resume that comes while we decide to say that we stopped trying is heard, and the wait starts again", async () => {
       const app = apps.add();
       app.switch = "failing";
@@ -552,7 +594,7 @@ describe("looked for at the times that count", () => {
         body: `Orders app has failed for 3 days and we have stopped trying. 2 events are saved. Press Resume when the app is fixed.
 
 That is 2 from Stripe.
-Last reply from the app: 503 Service Unavailable.
+Last reply from the app: 503 Service Unavailable, <html>Busy</html>.
 
 New events are still saved. When you press Resume, we will send everything that is saved.
 
@@ -604,6 +646,265 @@ Open Orders app in Catchup`,
       expect(await owner.lookAt(second + SECOND)).toEqual([WORKING_AGAIN]);
       expect(await owner.lookAt(second + DAY)).toEqual([]);
       expect(resend.sent.size).toBe(4);
+    }, 30_000);
+
+    test("an app that takes new events after a Resume is said to work again when all that waited got stuck", async () => {
+      const app = apps.add();
+      app.switch = "failing";
+      const owner = await openAccount(app.url);
+      // Four failures pause it. After the Resume its five do not, because the app takes a new event between them.
+      await runWorker({
+        secondsBetweenTries: [0, 0, 0, 0],
+        secondsBetweenChecks: 600,
+        failuresInARowBeforePause: 4,
+      });
+      await owner.post("bad");
+      const first = (await owner.failing()) + MINUTE;
+      expect(await owner.lookAt(first)).toEqual([FAILING]);
+      let tries = 0;
+      let goOn = () => {};
+      const isTaken = new Promise<void>((done) => (goOn = done));
+      app.answer = ({ body }) => {
+        if (body.toString() !== "bad") return { status: 200 };
+        tries += 1;
+        return { status: 500, ...(tries === 3 && { after: isTaken }) };
+      };
+      await owner.resume();
+      await until(() => tries === 3);
+      await owner.post("new");
+      const isDelivered = { where: { state: "delivered" } } as const;
+      await until(async () => (await prisma.delivery.count(isDelivered)) === 1);
+      goOn();
+      await owner.isOver();
+      expect(await owner.lookAt(first + MINUTE)).toEqual([
+        "Orders app is working again. 0 delivered, 1 is stuck",
+      ]);
+      const { finishedAt } =
+        await prisma.delivery.findFirstOrThrow(isDelivered);
+      expect((await owner.lastMessage()).body).toContain(
+        `Orders app is working again since ${inIndia(Number(finishedAt), first + MINUTE)}. 0 delivered, 1 is stuck.`,
+      );
+    }, 30_000);
+
+    /** The owner is told that the app is failing, and after her Resume the event that waited gets stuck. */
+    async function getAllStuck() {
+      const app = apps.add();
+      app.switch = "failing";
+      const owner = await openAccount(app.url);
+      // An event is stuck after one failed try, and two of those in a row pause the app.
+      await runWorker({
+        secondsBetweenTries: [],
+        secondsBetweenChecks: 600,
+        failuresInARowBeforePause: 2,
+      });
+      await owner.post("1");
+      await until(async () => (await owner.page()).stuck === 1);
+      await owner.post("2");
+      const first = (await owner.failing()) + MINUTE;
+      expect(await owner.lookAt(first)).toContain(FAILING);
+      await owner.resume();
+      await owner.isOver();
+      expect(await owner.outage()).toMatchObject({ delivered: 0, stuck: 1 });
+      expect(await owner.lookAt(first + MINUTE)).toEqual([]);
+      return { app, owner, first };
+    }
+
+    test("no working again message comes when the owner re-sends the events that got stuck", async () => {
+      const { app, owner, first } = await getAllStuck();
+      app.switch = "working";
+      await owner.resend("2");
+      expect(await owner.lookAt(first + 2 * MINUTE)).toEqual([]);
+      expect(await owner.lookAt(first + 9 * HOUR)).toEqual([]);
+
+      // It goes on as the failure that she was told about.
+      app.switch = "failing";
+      await owner.post("3");
+      await until(async () => (await owner.page()).stuck === 2);
+      await owner.post("4");
+      await owner.failing();
+      expect(await owner.lookAt(first + 10 * HOUR)).toEqual([]);
+      app.switch = "working";
+      await owner.tryNow();
+      await owner.isOver();
+      expect(await owner.lookAt(first + 11 * HOUR)).toEqual([
+        "Orders app is working again. All 2 events delivered",
+      ]);
+    }, 30_000);
+
+    test("the working again message does not wait for an event that the owner re-sent, and says that it is waiting", async () => {
+      const { app, owner, first } = await getAllStuck();
+      let answer = () => {};
+      const isAnswered = new Promise<void>((done) => (answer = done));
+      app.answer = ({ body }) => ({
+        status: 200,
+        ...(body.toString() === "2" && { after: isAnswered }),
+      });
+      const isResent = owner.resend("2");
+      await owner.post("3");
+      const isDelivered = { where: { state: "delivered" } } as const;
+      await until(async () => (await prisma.delivery.count(isDelivered)) === 1);
+      expect(await owner.lookAt(first + 2 * MINUTE)).toEqual([
+        "Orders app is working again. 0 delivered, 1 is waiting",
+      ]);
+      const { body } = await owner.lastMessage();
+      expect(body).toContain(
+        "0 delivered, 1 is waiting.\n\nYou re-sent the waiting event.\n\n",
+      );
+      answer();
+      await isResent;
+      expect(await owner.lookAt(first + 3 * MINUTE)).toEqual([]);
+    }, 30_000);
+
+    test("a reply to an event that was on its way when we paused does not say that the app works again", async () => {
+      const app = apps.add();
+      let answer = () => {};
+      const isAnswered = new Promise<void>((done) => (answer = done));
+      app.answer = ({ body }) =>
+        body.toString() === "slow"
+          ? { status: 200, after: isAnswered }
+          : { status: 500 };
+      const owner = await openAccount(app.url);
+      await runWorker({
+        secondsBetweenTries: [],
+        secondsBetweenChecks: 600,
+        failuresInARowBeforePause: 2,
+      });
+      await owner.post("slow");
+      await until(() => app.requests.length === 1);
+      await owner.post("1");
+      await until(async () => (await owner.page()).stuck === 1);
+      await owner.post("2");
+      await until(
+        async () => (await owner.page()).routes[0]?.state === "paused",
+      );
+      answer();
+      await until(
+        async () =>
+          (await prisma.delivery.count({ where: { state: "delivered" } })) ===
+          1,
+      );
+      const first = Number((await owner.outage()).pausedAt) + MINUTE;
+      expect(await owner.lookAt(first)).toContain(FAILING);
+      await owner.resume();
+      await owner.isOver();
+      expect(await owner.lookAt(first + MINUTE)).toEqual([]);
+    }, 30_000);
+
+    test("an app that fails again days after all that waited got stuck is told as failing again", async () => {
+      const { app, owner, first } = await getAllStuck();
+      await pool.query(`update "Outage" set "startedAt" = "startedAt" - interval '2 days',
+        "pausedAt" = "pausedAt" - interval '2 days', "endedAt" = "endedAt" - interval '2 days'`);
+      await owner.post("3");
+      const again = (await owner.failing()) + MINUTE;
+      expect(again).toBeGreaterThan(first);
+      expect(await owner.lookAt(again)).toEqual([FAILING]);
+      app.switch = "working";
+      await owner.tryNow();
+      await owner.isOver();
+      expect((await owner.lookAt(again + MINUTE)).toSorted()).toEqual([
+        "Orders app is working again. 0 delivered, 1 is stuck",
+        WORKING_AGAIN,
+      ]);
+    }, 30_000);
+
+    test("a sender whose events got through since the last outage starts one of its own", async () => {
+      const { app, owner, first } = await getAllStuck();
+      const postFromShopify = await owner.addPoster("shopify");
+      app.switch = "working";
+      await postFromShopify("taken");
+      await until(
+        async () =>
+          (await prisma.delivery.count({ where: { state: "delivered" } })) ===
+          1,
+      );
+      expect(await owner.lookAt(first + 2 * MINUTE)).toEqual([]);
+      app.switch = "failing";
+      await postFromShopify("3");
+      await until(async () => (await owner.page()).stuck === 3);
+      await postFromShopify("4");
+      const again = (await owner.failing()) + 3 * MINUTE;
+      expect(await owner.lookAt(again)).toEqual([FAILING]);
+      expect((await owner.outagesOf(app.url)).last24Hours).toHaveLength(2);
+    }, 30_000);
+
+    test("an app that fails again before it took any event is told as failing once and as working again once", async () => {
+      const { app, owner, first } = await getAllStuck();
+      await owner.post("3");
+      const again = (await owner.failing()) + 2 * MINUTE;
+      expect(await owner.lookAt(again)).toEqual([]);
+      expect(await owner.lookAt(first + DAY)).toContain(STILL_FAILING);
+      app.switch = "working";
+      await owner.tryNow();
+      await owner.isOver();
+      expect(await owner.lookAt(first + DAY + MINUTE)).toEqual([
+        "Orders app is working again. 1 delivered, 1 is stuck",
+      ]);
+      const pairs = (await owner.told()).filter((subject) =>
+        /is failing|working again/.test(subject),
+      );
+      expect(pairs).toHaveLength(2);
+      expect((await owner.outagesOf(app.url)).last24Hours).toHaveLength(1);
+    }, 30_000);
+
+    test("the working again message of an outage in which nothing got through comes when the app takes its next event", async () => {
+      const { app, owner, first } = await getAllStuck();
+      app.switch = "working";
+      await owner.post("3");
+      await until(
+        async () =>
+          (await prisma.delivery.count({ where: { state: "delivered" } })) ===
+          1,
+      );
+      expect(await owner.lookAt(first + HOUR)).toEqual([
+        "Orders app is working again. 0 delivered, 1 is stuck",
+      ]);
+      expect(await owner.lookAt(first + 9 * HOUR)).toEqual([]);
+    }, 30_000);
+
+    test("the link of a stuck events message on the Messages page opens the stuck events of its app", async () => {
+      const refusing = [apps.add(), apps.add()].map((app, index) => {
+        const refused = `refused.by_${String(index)}`;
+        app.answer = ({ body }) => ({
+          status: body.includes(refused) ? 422 : 200,
+        });
+        return { app, refused };
+      });
+      const { accountId, post } = await sendTo(
+        refusing.map(({ app }) => app.url),
+      );
+      await runWorker({ secondsBetweenTries: [] });
+      for (const type of ["refused.by_0", "taken", "refused.by_1"])
+        await post(JSON.stringify({ type }));
+      await until(
+        async () =>
+          (await prisma.delivery.count({ where: { state: "stuck" } })) === 2,
+      );
+      await look();
+      const { messages } = await findMessages(prisma, accountId);
+      expect(messages).toHaveLength(2);
+      for (const { app, refused } of refusing) {
+        const { id } = await prisma.app.findFirstOrThrow({
+          where: { url: app.url },
+        });
+        const message = messages.find((one) => one.app.id === id);
+        const links = splitAtLinks(message?.body ?? "", id).filter(
+          ({ href }) => href,
+        );
+        expect(links.map(({ text }) => text)).toEqual([
+          "See the current list here",
+        ]);
+        const { searchParams } = new URL(
+          links[0]?.href ?? "",
+          "https://catchup.test",
+        );
+        const { events } = await findEvents(
+          prisma,
+          accountId,
+          filtersOf(readEventsAddress(Object.fromEntries(searchParams))),
+          50,
+        );
+        expect(events.map(({ type }) => type)).toEqual([refused]);
+      }
     }, 30_000);
 
     test("the next message about stuck events comes a day after the last one, and only when new ones got stuck", async () => {
@@ -841,7 +1142,10 @@ Open Orders app in Catchup`,
       for (const app of both) app.switch = "failing";
       const owner = await sendTo(both.map(({ url }) => url));
       const postFromShopify = await owner.addPoster("shopify");
-      await prisma.app.updateMany({ data: { minutesBeforeFailingMessage: 1 } });
+      for (const { id } of await prisma.app.findMany())
+        await updateApp(prisma, owner.accountId, id, {
+          minutesBeforeFailingMessage: 1,
+        });
       await owner.post("1");
       for (const body of ["2", "3"]) await postFromShopify(body);
       for (const { url } of both)
@@ -943,6 +1247,20 @@ Open Orders app in Catchup`,
       await owner.isOver();
       expect(await owner.lookAt(first + MINUTE)).toEqual([]);
       expect(await owner.lookAt(first + 2 * DAY)).toEqual([]);
+
+      // Nothing can come for that outage any more, so no look reads it again.
+      const holder = await pool.connect();
+      let looks = Promise.resolve();
+      try {
+        await holder.query(`begin; lock table "EarlierRun"`);
+        looks = look();
+        const isDone = looks.then(() => true);
+        expect(await Promise.race([isDone, sleep(3_000, false)])).toBe(true);
+      } finally {
+        await holder.query("rollback");
+        holder.release();
+        await looks;
+      }
     });
 
     test("the time that the owner had the app paused does not count, and its wait starts again after Resume", async () => {
@@ -1055,6 +1373,160 @@ Open Orders app in Catchup`,
       expect((await owner.page()).since).toEqual(
         (await owner.outage()).startedAt,
       );
+    });
+
+    test("a new event that the app took after a Resume starts the wait again when the app fails again", async () => {
+      const app = apps.add();
+      app.switch = "failing";
+      const owner = await openAccount(app.url);
+      await owner.post("1");
+      await owner.failing();
+      await beginEarlier(owner.appId, 40 * SECOND);
+      let failAgain = () => {};
+      const isTaken = new Promise<void>((done) => (failAgain = done));
+      app.answer = ({ body }) =>
+        body.toString() === "1"
+          ? { status: 500, after: isTaken }
+          : { status: 200 };
+      await owner.resume();
+      await owner.post("new");
+      await until(
+        async () =>
+          (await prisma.delivery.count({ where: { state: "delivered" } })) ===
+          1,
+      );
+      failAgain();
+      await owner.failing();
+      const dueAt = Number((await owner.failingMessage())?.dueAt);
+      expect(dueAt).toBeGreaterThan(Date.now() + 50 * SECOND);
+      expect(await owner.lookAt(dueAt - 1)).toEqual([]);
+      expect(await owner.lookAt(dueAt)).toEqual([FAILING]);
+    });
+
+    test("new events of a sender that recovered do not start the wait again for the one that still fails", async () => {
+      const app = apps.add();
+      let refused = "from S";
+      app.answer = ({ body }) => ({
+        status: body.toString().startsWith(refused) ? 500 : 200,
+      });
+      const owner = await openAccount(app.url, 30);
+      const postFromShopify = await owner.addPoster("shopify");
+      await owner.post("from Stripe");
+      await postFromShopify("from Shopify");
+      await owner.failing(2, 2);
+      refused = "from Shopify";
+      await owner.tryNow();
+      await owner.failing(1);
+      const resumed = async () => {
+        const pauses = async () =>
+          (await owner.page()).routes.reduce(
+            (sum, { pauseNumber }) => sum + pauseNumber,
+            0,
+          );
+        const before = await pauses();
+        await owner.resume();
+        await until(async () => (await pauses()) > before);
+        return (await owner.failingMessage())?.dueAt;
+      };
+      const dueAt = await resumed();
+      await owner.post("from Stripe again");
+      await until(
+        async () =>
+          (await prisma.delivery.count({ where: { state: "delivered" } })) ===
+          2,
+      );
+      expect(await resumed()).toEqual(dueAt);
+    });
+
+    test("what a sender got through before it joined the outage does not start the wait again", async () => {
+      const app = apps.add();
+      app.answer = ({ body }) => ({
+        status: body.toString() === "taken" ? 200 : 500,
+      });
+      const owner = await openAccount(app.url, 30);
+      const postFromShopify = await owner.addPoster("shopify");
+      await owner.post("from Stripe");
+      await owner.failing();
+      const dueAt = (await owner.failingMessage())?.dueAt;
+      await postFromShopify("taken");
+      await until(
+        async () =>
+          (await prisma.delivery.count({ where: { state: "delivered" } })) ===
+          1,
+      );
+      await postFromShopify("from Shopify");
+      await owner.failing(2, 2);
+
+      // Shopify is the first to be paused again.
+      let answer = () => {};
+      const isAnswered = new Promise<void>((done) => (answer = done));
+      app.answer = ({ body }) => ({
+        status: 500,
+        ...(body.toString() === "from Stripe" && { after: isAnswered }),
+      });
+      const isPausedAgain = (sender: string) =>
+        until(async () => {
+          const { routes } = await owner.page();
+          const route = routes.find((one) => one.sender.name === sender);
+          return route?.pauseNumber === 2;
+        });
+      await owner.resume();
+      await isPausedAgain("Shopify");
+      answer();
+      await isPausedAgain("Stripe");
+      expect((await owner.failingMessage())?.dueAt).toEqual(dueAt);
+    });
+
+    test("a reply to an event that was on its way when we paused does not start the wait again", async () => {
+      const app = apps.add();
+      let answer = () => {};
+      const isAnswered = new Promise<void>((done) => (answer = done));
+      app.answer = ({ body }) =>
+        body.toString() === "slow"
+          ? { status: 200, after: isAnswered }
+          : { status: 500 };
+      const owner = await openAccount(app.url, 30);
+      await owner.post("slow");
+      await until(() => app.requests.length === 1);
+      await owner.post("1");
+      await until(
+        async () => (await owner.page()).routes[0]?.state === "paused",
+      );
+      const dueAt = (await owner.failingMessage())?.dueAt;
+      answer();
+      await until(
+        async () =>
+          (await prisma.delivery.count({ where: { state: "delivered" } })) ===
+          1,
+      );
+      await owner.resume();
+      await until(
+        async () => ((await owner.page()).routes[0]?.pauseNumber ?? 0) >= 2,
+      );
+      expect((await owner.failingMessage())?.dueAt).toEqual(dueAt);
+    });
+
+    test("events that the app took from another sender do not start the wait again", async () => {
+      const app = apps.add();
+      app.answer = ({ body }) => ({
+        status: body.toString() === "taken" ? 200 : 500,
+      });
+      const owner = await openAccount(app.url);
+      const postFromShopify = await owner.addPoster("shopify");
+      await owner.post();
+      await owner.failing();
+      await beginEarlier(owner.appId, MINUTE);
+      await postFromShopify("taken");
+      await until(
+        async () =>
+          (await prisma.delivery.count({ where: { state: "delivered" } })) ===
+          1,
+      );
+      await owner.resume();
+      await until(
+        async () => ((await owner.page()).routes[0]?.pauseNumber ?? 0) >= 2,
+      );
+      expect(await owner.lookAt(Date.now())).toEqual([FAILING]);
     });
 
     test("a second sender that starts to fail later does not start the wait again", async () => {
@@ -1200,11 +1672,8 @@ Open Orders app in Catchup`,
       const saved = await prisma.app.findMany({ orderBy: { id: "asc" } });
       // 19 messages after a minute, the 20th after 5 and the 21st after 15.
       for (const [index, { id }] of saved.entries())
-        await prisma.app.update({
-          where: { id },
-          data: {
-            minutesBeforeFailingMessage: index < 19 ? 1 : index === 19 ? 5 : 15,
-          },
+        await updateApp(prisma, accountId, id, {
+          minutesBeforeFailingMessage: index < 19 ? 1 : index === 19 ? 5 : 15,
         });
       await post();
       await until(
@@ -1268,11 +1737,7 @@ Open Orders app in Catchup`,
     test("an account with no real inbox gets every message in the product, and Resend is asked nothing", async () => {
       const app = apps.add();
       app.switch = "failing";
-      const owner = await openAccount(app.url);
-      await prisma.account.update({
-        where: { id: owner.accountId },
-        data: { hasRealInbox: false },
-      });
+      const owner = await openAccount(app.url, 1, false);
       await owner.post();
       const first = (await owner.failing()) + MINUTE;
       const said = { isEmailed: false };

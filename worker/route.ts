@@ -4,7 +4,9 @@ import { outageMessageId } from "database/message";
 import { endOutageIfOver } from "database/outage";
 import { DELIVERY_QUEUE, type DeliveryJob } from "database/queue";
 import { queueRouteJob, secondsBetweenChecks } from "database/route";
+import { rules } from "database/rules";
 import { fromPrisma, type PgBoss } from "pg-boss";
+import { findRecovery } from "./recovery.ts";
 
 type Transaction = Prisma.TransactionClient;
 
@@ -145,7 +147,9 @@ async function openOrJoinOutage(
   // Waits for a save that is ending the open outage, so that its end is seen below.
   await tx.$queryRaw`select id from "Outage" where "appId" = ${appId}::uuid and "endedAt" is null for no key update`;
   const open = { appId, endedAt: null };
-  const joined = await tx.outage.findFirst({ where: open });
+  const joined =
+    (await tx.outage.findFirst({ where: open })) ??
+    (await goOnWithLast(tx, id, appId));
   if (joined)
     return (await startsWaitAgain(tx, id, joined))
       ? tx.outage.update({
@@ -188,6 +192,40 @@ async function openOrJoinOutage(
 }
 
 /**
+ * An outage whose owner was told that the app is failing goes on when all that waited got stuck and the app fails again
+ * before it took any event but those that the owner re-sent. As a new one it would send a second "failing" with only one
+ * "working again" for both. One that ended over a day ago, or before events of this sender got through, is a story of its
+ * own.
+ */
+async function goOnWithLast(tx: Transaction, routeId: string, appId: string) {
+  const aDayAgo = new Date(Date.now() - rules.secondsBetweenReminders * 1000);
+  const last = await tx.outage.findFirst({
+    where: { appId, endedAt: { gt: aDayAgo } },
+    orderBy: { endedAt: "desc" },
+    include: { messages: { select: { kind: true } } },
+  });
+  const told = last?.messages.map(({ kind }) => kind) ?? [];
+  if (
+    !last?.endedAt ||
+    told.includes("working_again") ||
+    !(told.includes("failing") || told.includes("stopped_trying"))
+  )
+    return null;
+  const { recoveredAt, isGivenUp } = await findRecovery(tx, last);
+  const takenSince = await tx.try.findFirst({
+    where: {
+      routeId,
+      outcome: "success",
+      resend: 0,
+      startedAt: { gt: last.endedAt },
+    },
+    select: { id: true },
+  });
+  if (recoveredAt || isGivenUp || takenSince) return null;
+  return tx.outage.update({ where: { id: last.id }, data: { endedAt: null } });
+}
+
+/**
  * After a Resume the time before it does not count. And an app that took events since has not been failing all the
  * time, unless its owner was told that it is: those messages go on until the outage is over.
  */
@@ -197,15 +235,33 @@ async function startsWaitAgain(
   outage: Outage,
 ) {
   if (!outage.waitsFrom) return true;
+  const itsRun = { outageId: outage.id };
+  const waited = { OR: [itsRun, { earlierRuns: { some: itsRun } }] };
+  // One that was on its way when the app was paused says nothing about the time since.
   const isTaken = {
-    outageId: outage.id,
-    state: "delivered",
-    finishedAt: { gt: outage.failingSince },
+    outcome: "success",
+    startedAt: { gt: outage.waitsFrom },
   } as const;
-  const taken = await tx.delivery.findFirst({
-    where: { OR: [isTaken, { earlierRuns: { some: isTaken } }] },
-    select: { id: true },
+  const firstPause = await tx.routePause.findFirst({
+    where: { routeId, ...itsRun },
+    orderBy: { startedAt: "asc" },
   });
+  // After a Resume the app can take new events of this sender first. Those of the others say nothing about it, nor do
+  // those from before this one began to fail.
+  const taken =
+    (firstPause &&
+      (await tx.try.findFirst({
+        where: {
+          routeId,
+          ...isTaken,
+          AND: { startedAt: { gt: firstPause.startedAt } },
+        },
+        select: { id: true },
+      }))) ??
+    (await tx.delivery.findFirst({
+      where: { ...waited, tries: { some: isTaken } },
+      select: { id: true },
+    }));
   const pausedToo = await tx.route.count({
     where: { outageId: outage.id, state: "paused", id: { not: routeId } },
   });
