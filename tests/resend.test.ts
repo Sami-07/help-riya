@@ -5,12 +5,15 @@ import {
   resumeApp,
   turnRouteOff,
   turnRouteOn,
+  updateApp,
 } from "database/controls";
 import { findEvents, type EventFilters } from "database/events";
 import { openQueue } from "database/open-queue";
 import { findOutage } from "database/outage";
 import {
+  cancelResend,
   countResendable,
+  countResendablePerApp,
   resendCounted,
   resendDeliveries,
 } from "database/resend";
@@ -220,6 +223,34 @@ test("another account cannot press Re-send on a question", async () => {
   expect((await other.onlyDelivery()).delivery.state).toBe("delivered");
 });
 
+test("a question that is cancelled, and one that nobody answers for a day, is forgotten", async () => {
+  const app = apps.add();
+  const other = await sendTo([]);
+  const { accountId, post, finished } = await sendTo([app.url]);
+  const ask = () => countResendable(prisma, accountId, { filters: {} });
+  const saved = async () =>
+    (await prisma.resendQuestion.findMany()).map(({ id }) => id);
+  await runWorker();
+  await post();
+  await finished();
+
+  const [cancelled, open] = [await ask(), await ask()];
+  await cancelResend(prisma, other.accountId, cancelled.id);
+  expect(await saved()).toHaveLength(2);
+  await cancelResend(prisma, accountId, cancelled.id);
+  expect(await saved()).toEqual([open.id]);
+
+  await worker?.stop();
+  await runWorker({
+    secondsBetweenLooksForMessages: 1,
+    resendQuestionClearedAfterSeconds: 5,
+  });
+  const fresh = await ask();
+  await until(async () => !(await saved()).includes(open.id));
+  await until(async () => !(await saved()).includes(fresh.id));
+  expect(app.requests).toHaveLength(1);
+}, 40_000);
+
 test("a re-send that needs longer than one save may take still gets everything out", async () => {
   const app = apps.add();
   const { accountId, post, finished } = await sendTo([app.url]);
@@ -357,21 +388,16 @@ test("a re-sent event goes out behind an older one that is due and ahead of a ne
 
 test("a re-send of ticked events takes only what the filters show, and names each app with its events", async () => {
   const [orders, inventory] = [apps.add(), apps.add()];
-  const { accountId, post, finished } = await sendTo([
+  const { accountId, post, finished, routeTo } = await sendTo([
     orders.url,
     inventory.url,
   ]);
   orders.answer = ({ body }) => ({
     status: body.toString() === "bad" ? 500 : 200,
   });
-  await prisma.app.updateMany({
-    where: { url: orders.url },
-    data: { name: "Orders app" },
-  });
-  await prisma.app.updateMany({
-    where: { url: inventory.url },
-    data: { name: "Inventory app" },
-  });
+  const { appId: ordersId } = await routeTo(orders.url);
+  const { appId: inventoryId } = await routeTo(inventory.url);
+  await updateApp(prisma, accountId, inventoryId, { name: "Inventory app" });
   await runWorker(QUICK_STUCK);
   for (const body of ["good", "bad", "bad"]) await post(body);
   await finished();
@@ -391,6 +417,18 @@ test("a re-send of ticked events takes only what the filters show, and names eac
   ]);
   expect(await counts(accountId, { senderId: randomUUID() })).toEqual([]);
   expect(await counts(accountId, {}, [])).toEqual([]);
+
+  // What the button "Re-send N" says beside each app of the menu, and what the question then says of that app.
+  const perApp = (filters: EventFilters = {}) =>
+    countResendablePerApp(prisma, accountId, filters);
+  expect(await perApp()).toEqual({ [ordersId]: 3, [inventoryId]: 3 });
+  expect(await perApp({ state: "stuck" })).toEqual({ [ordersId]: 2 });
+  const { apps: chosen } = await countResendable(prisma, accountId, {
+    filters: {},
+    exceptIds: ticked,
+    toAppId: ordersId,
+  });
+  expect(chosen).toMatchObject([{ app: { name: "Orders app" }, count: 2 }]);
 
   const stuck: EventFilters = { state: "stuck" };
   expect(await askAndResend(accountId, stuck, ticked)).toBe(1);

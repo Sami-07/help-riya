@@ -1,11 +1,13 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { SenderKind } from "database/client";
 import { findApp } from "database/app";
+import { renameSender } from "database/account";
 import {
   pauseApp,
   resumeApp,
   turnRouteOff,
   turnRouteOn,
+  updateApp,
 } from "database/controls";
 import { findEventPanel } from "database/event-panel";
 import { openQueue } from "database/open-queue";
@@ -21,14 +23,6 @@ async function setUp(kind: SenderKind = "stripe") {
   const app = apps.add();
   const account = await sendTo([app.url], kind);
   const { accountId } = account;
-  await prisma.sender.updateMany({
-    where: { accountId },
-    data: { name: "Stripe" },
-  });
-  await prisma.app.updateMany({
-    where: { accountId },
-    data: { name: "Orders app" },
-  });
   const panels = async () =>
     Promise.all(
       (await account.events()).map(async ({ id }) => {
@@ -58,6 +52,7 @@ async function setUp(kind: SenderKind = "stripe") {
     where: { accountId },
   });
   const { senderId } = await account.routeTo(app.url);
+  await renameSender(prisma, accountId, senderId, "Stripe");
   const press = [prisma, boss, accountId, appId] as const;
   return {
     ...account,
@@ -182,9 +177,11 @@ test("an event that arrives during a pause says so, and one that is stuck says t
   expect(before).toContain(
     "Held. We paused Stripe → Orders app after 3 failed tries in a row.",
   );
+  // The 3 tries before the pause and the checks do not count: it got a fresh 5 after them.
   const failures = before?.filter((words) => words.includes("failed, 500"));
+  expect(failures?.length).toBeGreaterThanOrEqual(8);
   expect(before?.at(-1)).toBe(
-    `Stuck. It failed ${String(failures?.length)} times, so we stopped trying.`,
+    "Stuck. It failed 5 times, so we stopped trying.",
   );
   expect(during?.[0]).toBe(
     "Arrived while Stripe → Orders app was paused. Held.",
@@ -244,6 +241,158 @@ test("a try that is open and a try lost to a restart are told as they are", asyn
   ]);
 }, 60_000);
 
+test("one that is stuck after a try was lost to a restart says that no reply of it is recorded", async () => {
+  const { app, post, finished, lines } = await setUp();
+  app.answer = () =>
+    app.requests.length < 5
+      ? { status: 500 }
+      : { status: 200, afterMs: 60_000 };
+  const quick = {
+    secondsBetweenTries: [0, 0, 0, 0],
+    failuresInARowBeforePause: 100,
+  };
+  const running = await runWorker(quick);
+  await post();
+  await until(() => app.requests.length === 5);
+  await running.kill();
+  await runWorker(quick);
+  await finished(35_000);
+  expect((await lines()).slice(-2)).toEqual([
+    "No reply recorded. Our worker restarted.",
+    "Stuck. 4 of its 5 tries failed and 1 has no reply recorded, so we stopped trying.",
+  ]);
+}, 60_000);
+
+test("what was held says that it was sent when the app answered again, but not when the owner pressed Resume", async () => {
+  const { app, post, panels, finished, routeTo, resume } = await setUp();
+  const lastLines = async () =>
+    (await panels()).map(({ delivery }) => delivery.history.at(-1)?.words);
+  const isPaused = async () => (await routeTo(app.url)).state === "paused";
+  app.switch = "failing";
+  const checking = await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    secondsBetweenChecks: 2,
+  });
+  await post("1");
+  await until(isPaused);
+  for (const body of ["2", "3"]) await post(body);
+  app.switch = "working";
+  await finished();
+  const last = await lastLines();
+  const again = "Sent when the app answered again: 200 OK";
+  expect(last.filter((words) => words === again)).toHaveLength(2);
+  // The third one was the check that the app answered.
+  expect(last.find((words) => words !== again)).toMatch(/ try: 200 OK$/);
+
+  await checking.stop();
+  app.switch = "failing";
+  await runWorker({ secondsBetweenTries: [0, 0, 0, 0] });
+  await post("4");
+  await until(isPaused);
+  app.switch = "working";
+  await resume();
+  await finished();
+  expect((await lastLines()).at(-1)).toBe("Fourth try: 200 OK");
+}, 30_000);
+
+test("an event that is re-sent while its app is paused says why nothing follows", async () => {
+  const { accountId, post, finished, onlyPanel, pause, resume } = await setUp();
+  const words = async () =>
+    (await onlyPanel()).delivery.history.slice(1).map(({ words }) => words);
+  await runWorker();
+  await post();
+  await finished();
+  await pause();
+  const { id } = (await onlyPanel()).delivery;
+  await resendDeliveries(prisma, boss, accountId, [id]);
+  expect(await words()).toEqual([
+    expect.stringMatching(
+      /^Re-sent by you at \d\d:\d\d\. Held, because Orders app is not being sent to right now\.$/,
+    ),
+  ]);
+  await resume();
+  await finished();
+  expect(await words()).toEqual([
+    expect.stringMatching(
+      /^Re-sent by you at \d\d:\d\d\. Held, because Orders app was not being sent to at that time\.$/,
+    ),
+    "First try: 200 OK",
+  ]);
+});
+
+test("an empty reply and one that could not be read are told apart", async () => {
+  const { app, post, panels, finished } = await setUp();
+  app.answer = ({ body }) =>
+    body.toString() === "empty"
+      ? { status: 200 }
+      : {
+          status: 200,
+          headers: { "Content-Encoding": "gzip" },
+          body: "not compressed at all",
+        };
+  await runWorker();
+  await post("empty");
+  await post("not readable");
+  await finished();
+  expect(
+    (await panels()).map(({ delivery }) => delivery.history.at(-1)),
+  ).toMatchObject([
+    {
+      words: "First try: 200 OK",
+      replyText: null,
+      aboutReply: "What the app sent back: nothing. Its reply was empty.",
+    },
+    {
+      words: "First try: 200 OK",
+      replyText: null,
+      aboutReply: "What the app sent back could not be read.",
+    },
+  ]);
+});
+
+test.each<{
+  kind: SenderKind;
+  topic?: string;
+  body: object;
+  orderNumber: string | null;
+}>([
+  {
+    kind: "shopify",
+    topic: "orders/create",
+    body: { name: "#1042" },
+    orderNumber: "#1042",
+  },
+  {
+    kind: "shopify",
+    topic: "shop/update",
+    body: { name: "Riya's shop" },
+    orderNumber: null,
+  },
+  {
+    kind: "stripe",
+    body: {
+      type: "payment_intent.succeeded",
+      data: { object: { metadata: { order_id: "1042" } } },
+    },
+    orderNumber: "#1042",
+  },
+  {
+    kind: "stripe",
+    body: { type: "payment_intent.succeeded", data: { object: {} } },
+    orderNumber: null,
+  },
+])(
+  "the panel of a $kind event with $body names the order $orderNumber",
+  async ({ kind, topic, body, orderNumber }) => {
+    const { post, onlyPanel } = await setUp(kind);
+    await post(
+      JSON.stringify(body),
+      topic ? { "X-Shopify-Topic": topic } : undefined,
+    );
+    expect((await onlyPanel()).panel.orderNumber).toBe(orderNumber);
+  },
+);
+
 test("a Not sent delivery says when its route was turned off", async () => {
   const { post, lines, onlyPanel, onlyDelivery, untick } = await setUp();
   await post();
@@ -293,14 +442,12 @@ test("the panel tells for each app of an event how it went there", async () => {
   const [orders, inventory] = [apps.add(), apps.add()];
   orders.answer = () => ({ status: 200, body: "Saved" });
   inventory.answer = () => ({ status: 500, body: "Out of memory" });
-  const { accountId, post, finished, events } = await sendTo([
+  const { accountId, post, finished, events, routeTo } = await sendTo([
     orders.url,
     inventory.url,
   ]);
-  await prisma.app.updateMany({
-    where: { url: inventory.url },
-    data: { name: "Inventory app" },
-  });
+  const { appId } = await routeTo(inventory.url);
+  await updateApp(prisma, accountId, appId, { name: "Inventory app" });
   await runWorker({
     secondsBetweenTries: [0, 0, 0, 0],
     failuresInARowBeforePause: 100,

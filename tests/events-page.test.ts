@@ -1,6 +1,6 @@
 import type { SenderKind } from "database/client";
 import { findEventPanel } from "database/event-panel";
-import { pauseApp, resumeApp } from "database/controls";
+import { pauseApp, resumeApp, updateApp } from "database/controls";
 import {
   countEventsByState,
   findEvents,
@@ -19,16 +19,15 @@ async function setUp(kind: SenderKind = "stripe") {
   const [orders, inventory] = [apps.add(), apps.add()];
   const account = await sendTo([orders.url, inventory.url], kind);
   const { accountId } = account;
-  const nameApp = async (url: string, name: string) => {
-    await prisma.app.updateMany({ where: { accountId, url }, data: { name } });
-    return prisma.app.findFirstOrThrow({ where: { accountId, url } });
-  };
+  const { appId: ordersId } = await account.routeTo(orders.url);
+  const { appId: inventoryId } = await account.routeTo(inventory.url);
+  await updateApp(prisma, accountId, inventoryId, { name: "Inventory app" });
   return {
     ...account,
     orders,
     inventory,
-    ordersId: (await nameApp(orders.url, "Orders app")).id,
-    inventoryId: (await nameApp(inventory.url, "Inventory app")).id,
+    ordersId,
+    inventoryId,
   };
 }
 
@@ -313,6 +312,10 @@ test.each<{
     title: "₹3,450 refunded",
   },
   {
+    ...stripe("refund.created", { amount: 345000, currency: "inr" }),
+    title: "Refund of ₹3,450 created",
+  },
+  {
     ...stripe("customer.created", { name: "Asha" }),
     title: "customer.created",
   },
@@ -333,7 +336,7 @@ test.each<{
   },
   {
     ...push("refs/heads/fix/coupon", { head_commit: { message: "typo" } }),
-    title: "Code pushed to fix/coupon: 'typo'",
+    title: "Code pushed to another branch: fix/coupon",
   },
   {
     ...push("refs/heads/fix/coupon", { deleted: true, head_commit: null }),

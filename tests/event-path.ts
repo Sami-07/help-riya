@@ -51,7 +51,6 @@ beforeAll(async () => {
       "Message",
       "RoutePause",
       "TestBatch",
-      "ResendQuestion",
       "Repository",
       "Merge",
     ]
