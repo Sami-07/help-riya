@@ -75,10 +75,10 @@ const STYLES = `:root { color-scheme: light dark; supported-color-schemes: light
   .good { color: ${DARK.good} !important; }
 }`;
 
-// The dashboard's fonts, for the few email programs that load one. Gmail does not, so what follows them are the fonts
-// of the reader's device that come closest.
+// The dashboard's fonts, for the few email programs that load one. Gmail loads none, on the web or in its apps, but its
+// web page has Roboto of its own. After that come the fonts of the reader's device.
 const SANS =
-  "'Schibsted Grotesk', 'Helvetica Neue', Helvetica, Arial, sans-serif";
+  "'Schibsted Grotesk', Roboto, 'Helvetica Neue', Helvetica, Arial, sans-serif";
 const MONO =
   "'JetBrains Mono', Menlo, 'Cascadia Mono', Consolas, 'Liberation Mono', monospace";
 const WEB_FONTS = [
