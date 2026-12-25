@@ -1,4 +1,5 @@
 import type { SenderKind } from "database/client";
+import { findEventPanel } from "database/event-panel";
 import {
   countEventsByState,
   findEvents,
@@ -283,3 +284,41 @@ test("events with an odd or a very large body are listed by their type", async (
     "Order created",
   ]);
 });
+
+test.each<{ kind: SenderKind; body: object; customer: string }>([
+  {
+    kind: "stripe",
+    body: { data: { object: { receipt_email: "asha@example.com" } } },
+    customer: "asha@example.com",
+  },
+  { kind: "stripe", body: {}, customer: "no email in this event" },
+  { kind: "shopify", body: {}, customer: "no email in this event" },
+  {
+    kind: "github",
+    body: { repository: { full_name: "riya/shop" } },
+    customer: "riya/shop",
+  },
+  {
+    kind: "github",
+    body: { sender: { email: "dev@example.com" } },
+    customer: "not about a customer",
+  },
+  // We read no email from this kind, so we cannot say that there is none.
+  {
+    kind: "other",
+    body: { email: "asha@example.com" },
+    customer: "customer not known",
+  },
+])(
+  "the list and the panel say whose event of $kind it is: $customer",
+  async ({ kind, body, customer }) => {
+    const { accountId, post } = await sendTo([], kind);
+    await post(JSON.stringify(body), { "X-GitHub-Event": "push" });
+    const { events } = await findEvents(prisma, accountId, {}, 50);
+    expect(events).toMatchObject([{ customer }]);
+    const id = events[0]?.id ?? "";
+    expect(
+      await findEventPanel(prisma, accountId, id, "Asia/Kolkata"),
+    ).toMatchObject({ customer });
+  },
+);

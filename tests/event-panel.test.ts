@@ -255,7 +255,7 @@ test("the panel shows the event and its headers as they arrived, and only to its
     title: "Payment of ₹1,200 succeeded",
     type: "payment_intent.succeeded",
     senderEventId: "evt_1",
-    customerEmail: null,
+    customer: "no email in this event",
     receivedAt: expect.any(Date) as Date,
     sender: { kind: "stripe", name: "Stripe" },
   });

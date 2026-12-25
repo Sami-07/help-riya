@@ -3,7 +3,7 @@ import type {
   Prisma,
   PrismaClient,
 } from "./generated/client.ts";
-import { titleOf } from "./event-title.ts";
+import { customerOf, titleOf } from "./event-title.ts";
 
 // The page reads its list every few seconds, so a large body is left where it is and its event is named by its type.
 const LARGEST_BODY_READ = 20_000;
@@ -48,10 +48,14 @@ export async function findEvents(
   const bodyOf = new Map(bodies.map(({ id, bodyText }) => [id, bodyText]));
   return {
     count,
-    events: events.map((event) => ({
-      ...event,
-      title: titleOf(event.sender, event.type, bodyOf.get(event.id) ?? null),
-    })),
+    events: events.map((event) => {
+      const bodyText = bodyOf.get(event.id) ?? null;
+      return {
+        ...event,
+        title: titleOf(event.sender, event.type, bodyText),
+        customer: customerOf(event, bodyText),
+      };
+    }),
   };
 }
 

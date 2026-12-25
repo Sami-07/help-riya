@@ -1,5 +1,5 @@
 import { STATUS_CODES } from "node:http";
-import { titleOf } from "./event-title.ts";
+import { customerOf, titleOf } from "./event-title.ts";
 import { findEvent } from "./event.ts";
 import type { PrismaClient } from "./generated/client.ts";
 import { readJson } from "./json.ts";
@@ -25,7 +25,7 @@ export async function findEventPanel(
     type,
     title: titleOf(sender, type, bodyText),
     senderEventId: event.senderEventId,
-    customerEmail: event.customerEmail,
+    customer: customerOf(event, bodyText),
     deliveries: event.deliveries.map((delivery) => {
       const route = `${sender.name} → ${delivery.app.name}`;
       return {

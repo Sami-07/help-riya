@@ -103,7 +103,7 @@ export default keepLastGood(async function EventsPage({
           arrived: when(event.receivedAt, timeZone),
           sender: event.sender.name,
           title: event.title ?? "Event",
-          customer: event.customerEmail ?? "no email in this event",
+          customer: event.customer,
           states: Object.fromEntries(
             event.deliveries.map((one) => [one.appId, one.state]),
           ),

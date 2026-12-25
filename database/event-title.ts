@@ -32,6 +32,30 @@ export function titleOf(
   }
 }
 
+/** Whose event it is: the customer's email, or the repository for GitHub, whose events are not about a customer. */
+export function customerOf(
+  {
+    sender,
+    customerEmail,
+  }: {
+    sender: { kind: SenderKind };
+    customerEmail: string | null;
+  },
+  bodyText: string | null,
+) {
+  if (customerEmail) return customerEmail;
+  if (sender.kind === "github") {
+    const repository =
+      bodyText && at(readJson(bodyText), "repository.full_name");
+    return typeof repository === "string" && repository
+      ? repository
+      : "not about a customer";
+  }
+  // We read no email from this kind, so the event may well have one.
+  if (sender.kind === "other") return "customer not known";
+  return "no email in this event";
+}
+
 const of = (amount: string | null) => (amount ? ` of ${amount}` : "");
 
 function money(body: unknown, field: string) {

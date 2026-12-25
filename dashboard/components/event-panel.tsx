@@ -51,7 +51,7 @@ export function EventPanel({
           {event.title ?? "Event"}
         </SheetTitle>
         <p className="text-xs break-all text-muted-foreground">
-          {event.customerEmail ?? "no email in this event"}
+          {event.customer}
         </p>
         <div className="mt-2 flex justify-end gap-2">
           <Beside href={newerHref}>Newer</Beside>
