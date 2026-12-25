@@ -3,6 +3,10 @@ import type { PrismaClient, TryOutcome } from "./generated/client.ts";
 const DAY_MS = 86_400_000;
 
 type Stretch = { startedAt: Date; endedAt: Date | null };
+type Pause = Stretch & {
+  outageId: string;
+  outage: { startedAt: Date; pausedAt: Date };
+};
 
 /** Each app of the account with one row for each sender that goes to it: how its last 24 hours went. */
 export async function findHomeTable(prisma: PrismaClient, accountId: string) {
@@ -30,7 +34,11 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
             state: true,
             pauses: {
               where: inTheDay,
-              select: stretch,
+              select: {
+                ...stretch,
+                outageId: true,
+                outage: { select: { startedAt: true, pausedAt: true } },
+              },
             },
             sender: { select: { id: true, kind: true, name: true } },
           },
@@ -81,16 +89,19 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
 }
 
 /** What the bar draws over the green, the oldest first. No two of them overlap. */
-function partsOf(pauses: Stretch[], ownerPauses: Stretch[], from: Date) {
+function partsOf(pauses: Pause[], ownerPauses: Stretch[], from: Date) {
   const failing = pauses
-    .map(({ startedAt, endedAt }) => {
+    .map(({ outageId, outage, endedAt, ...pause }) => {
+      // The pause that opened the outage is told from the first failure on, as everywhere else.
+      const isFirst = pause.startedAt.getTime() === outage.pausedAt.getTime();
+      const { startedAt } = isFirst ? outage : pause;
       // Nothing is sent from then on, so nothing fails. Resume ends both pauses.
       const byOwner = ownerPauses.find(
         (one) =>
           (!endedAt || one.startedAt < endedAt) &&
           (!one.endedAt || one.endedAt > startedAt),
       );
-      return { startedAt, endedAt: byOwner?.startedAt ?? endedAt };
+      return { outageId, startedAt, endedAt: byOwner?.startedAt ?? endedAt };
     })
     .filter(
       ({ startedAt, endedAt }) =>

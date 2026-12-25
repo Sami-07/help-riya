@@ -1,10 +1,12 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import { findApp } from "database/app";
 import {
   pauseApp,
   resumeApp,
   turnRouteOff,
   turnRouteOn,
 } from "database/controls";
+import { findHome } from "database/home";
 import { findHomeTable } from "database/home-table";
 import { openQueue } from "database/open-queue";
 import { afterAll, expect, test, vi } from "vitest";
@@ -88,27 +90,33 @@ test("on a normal day each app is a group with its address and one row per sende
   );
 });
 
-test("an amber mark is the time a sender was paused by us, so two senders that recover apart have marks of their own", async () => {
+test("an amber mark begins when the app's failure did, and a sender that failed later has a mark of its own", async () => {
   const [orders, analytics] = [apps.add(), apps.add()];
-  const failing = new Set(["from Stripe", "from Shopify"]);
+  const broken = new Set(["from Stripe", "from Shopify"]);
   orders.answer = ({ body }) => ({
-    status: failing.has(body.toString()) ? 500 : 200,
+    status: broken.has(body.toString()) ? 500 : 200,
   });
   const owner = await openHome(orders.url, analytics.url);
   const postFromShopify = await owner.addPoster("shopify");
-  await runWorker(QUICK);
-  await owner.post("from Stripe");
-  await postFromShopify("from Shopify");
+  // Three tries take 2 seconds, so the failure begins well before the pause.
+  await runWorker({ ...QUICK, secondsBetweenTries: [1, 1, 1, 1] });
   const routes = () => owner.routesTo(orders.url);
   const states = async () => (await routes()).map(({ state }) => state);
+  await owner.post("from Stripe");
+  await expect.poll(states, POLL).toEqual(["paused", "sending"]);
+  await postFromShopify("from Shopify");
   await expect.poll(states, POLL).toEqual(["paused", "paused"]);
 
   const { open } = await owner.outagesOf(orders.url);
-  const [stripe, shopify] = (await routes()).map(({ pausedAt }) => ({
-    kind: "failing",
-    startedAt: pausedAt,
-    endedAt: null,
-  }));
+  const page = await findApp(prisma, owner.accountId, owner.appId);
+  expect(page?.since).toEqual(open?.startedAt);
+  const [stripeRoute, shopifyRoute] = await routes();
+  const failing = { kind: "failing", outageId: open?.id, endedAt: null };
+  const stripe = { ...failing, startedAt: page?.since };
+  const shopify = { ...failing, startedAt: shopifyRoute?.pausedAt };
+  expect(Number(stripeRoute?.pausedAt) - Number(page?.since)).toBeGreaterThan(
+    1_000,
+  );
   expect((await owner.table()).apps).toMatchObject([
     {
       state: "failing",
@@ -131,7 +139,7 @@ test("an amber mark is the time a sender was paused by us, so two senders that r
     replyCode: 500,
   });
 
-  failing.delete("from Stripe");
+  broken.delete("from Stripe");
   await expect.poll(states, POLL).toEqual(["sending", "paused"]);
   const stripeEndedAt = (await routes())[0]?.pauseEndedAt;
   const stripeOver = { parts: [{ ...stripe, endedAt: stripeEndedAt }] };
@@ -140,7 +148,7 @@ test("an amber mark is the time a sender was paused by us, so two senders that r
     rows: [stripeOver, { parts: [shopify] }],
   });
 
-  failing.clear();
+  broken.clear();
   await expect.poll(states, POLL).toEqual(["sending", "sending"]);
   await owner.finished();
   const shopifyEndedAt = (await routes())[1]?.pauseEndedAt;
@@ -154,27 +162,31 @@ test("an amber mark is the time a sender was paused by us, so two senders that r
   });
 });
 
-test("an app that failed 6 times has 6 marks, the oldest first", async () => {
+test("an app that failed 6 times has 6 marks, each with the times that Home tells for it", async () => {
   const app = apps.add();
   const owner = await openHome(app.url);
   await runWorker(QUICK);
-  const marks: unknown[] = [];
+  const state = async () => (await owner.routeTo(app.url)).state;
   for (let failure = 0; failure < 6; failure += 1) {
     app.switch = "failing";
     await owner.post();
-    const state = async () => (await owner.routeTo(app.url)).state;
     await expect.poll(state, POLL).toBe("paused");
-    const { pausedAt } = await owner.routeTo(app.url);
     app.switch = "working";
     await expect.poll(state, POLL).toBe("sending");
-    const { pauseEndedAt } = await owner.routeTo(app.url);
-    marks.push({
-      kind: "failing",
-      startedAt: pausedAt,
-      endedAt: pauseEndedAt,
-    });
+    await owner.finished();
   }
-  await owner.finished();
+  const { handled } = await findHome(prisma, owner.accountId, null);
+  const outages = (await owner.outagesOf(app.url)).last24Hours.toReversed();
+  expect(handled[0]?.outages.map(({ id }) => id)).toEqual(
+    outages.map(({ id }) => id),
+  );
+  const marks = outages.map(({ id, startedAt, recoveredAt }) => ({
+    kind: "failing",
+    outageId: id,
+    startedAt,
+    endedAt: recoveredAt,
+  }));
+  expect(marks).toHaveLength(6);
   expect((await owner.table()).apps).toMatchObject([
     { ...WORKING, rows: [{ parts: marks, arrived: 6, delivered: 6 }] },
   ]);
@@ -231,7 +243,8 @@ test("a pause by the owner in the middle of a failure ends the amber mark, as no
   await expect.poll(state, POLL).toBe("paused");
   await owner.pause();
   const { since: pausedAt } = (await owner.table()).apps[0] ?? {};
-  const { pausedAt: failedAt } = await owner.routeTo(app.url);
+  const { open } = await owner.outagesOf(app.url);
+  const failedAt = open?.startedAt;
   expect(Number(pausedAt)).toBeGreaterThan(Number(failedAt));
   const failing = { kind: "failing", startedAt: failedAt, endedAt: pausedAt };
   const byOwner = { kind: "paused_by_owner", startedAt: pausedAt };
@@ -263,7 +276,7 @@ test("a part is shown until its end is 24 hours ago, and one that began before t
   await owner.post();
   const state = async () => (await owner.routeTo(app.url)).state;
   await expect.poll(state, POLL).toBe("paused");
-  const { pausedAt } = await owner.routeTo(app.url);
+  const { open } = await owner.outagesOf(app.url);
   app.switch = "working";
   await expect.poll(state, POLL).toBe("sending");
   const { pauseEndedAt } = await owner.routeTo(app.url);
@@ -275,7 +288,8 @@ test("a part is shown until its end is 24 hours ago, and one that began before t
     (await at(time, owner.table)).apps[0]?.rows[0]?.parts;
   const failing = {
     kind: "failing",
-    startedAt: pausedAt,
+    outageId: open?.id,
+    startedAt: open?.startedAt,
     endedAt: pauseEndedAt,
   };
   const byOwner = { kind: "paused_by_owner", startedAt: since, endedAt: null };
