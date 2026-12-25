@@ -760,14 +760,19 @@ test("a check takes one of the 3 sends open per app, and goes ahead of the event
   const postFromShopify = await addPoster("shopify");
   await runWorker({
     secondsBetweenTries: [1, 1, 1, 1],
-    secondsBetweenChecks: 2,
+    secondsBetweenChecks: 5,
   });
   await post("from Stripe");
   await until(async () => (await routesTo(app.url))[0]?.state === "paused");
   for (let sent = 0; sent < 6; sent += 1) await postFromShopify("from Shopify");
+  await until(() => app.open === 3);
+  // The check comes due while the first 3 are open. Left alone it may be late, as the clock of Postgres can jump back.
+  const { rowCount } = await pool.query(
+    "update pgboss.job set start_after = now() - interval '1 hour' where data ? 'routeId' and state < 'active'",
+  );
+  expect(rowCount).toBe(1);
   await until(() => app.requests.length >= 3 + 3 + 2);
 
-  // The check was due while the first 3 from Shopify were open.
   expect(bodies(app.requests.slice(3, 8))).toEqual([
     "from Shopify",
     "from Shopify",
