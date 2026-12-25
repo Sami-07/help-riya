@@ -1,12 +1,15 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { lockAccount, receivingUrl } from "./account.ts";
 import type { Prisma, PrismaClient, SampleEvent } from "./generated/client.ts";
 import { TEST_BATCH_HEADER } from "./host-headers.ts";
 import { rules } from "./rules.ts";
 import { sampleEvents } from "./sample-events.ts";
 
-// The receiver answers within 4.5 seconds, so even 100 slow answers come within 10.
-const OPEN_AT_ONCE = 50;
-const ANSWER_WITHIN_MS = 10_000;
+// 100 events are sent and counted within 10 seconds, even when no answer comes. The receiver answers within 4.5 seconds,
+// so the second 50 go out early enough to get theirs.
+const AT_A_TIME = 50;
+const NEXT_AFTER_MS = 4_000;
+const OVER_AFTER_MS = 9_000;
 
 const RESULT = {
   id: true,
@@ -116,6 +119,8 @@ export async function sendSamples(
 
   const url = receivingUrl(receiverUrl, sender);
   const startedAt = performance.now();
+  const deadline = AbortSignal.timeout(OVER_AFTER_MS);
+  const answers: Promise<void>[] = [];
   let sent = 0;
   let accepted = 0;
   const sendInTurn = async () => {
@@ -123,12 +128,20 @@ export async function sendSamples(
       const { headers, body } = write(firstTurn + sent);
       sent += 1;
       const named = { ...headers, [TEST_BATCH_HEADER]: batchId };
-      if (await isAccepted(url, named, body)) accepted += 1;
+      const answer = isAccepted(url, named, body, deadline).then((isIn) => {
+        if (isIn) accepted += 1;
+      });
+      answers.push(answer);
+      await Promise.race([
+        answer,
+        sleep(NEXT_AFTER_MS, undefined, { ref: false }),
+      ]);
     }
   };
   await Promise.all(
-    Array.from({ length: Math.min(count, OPEN_AT_ONCE) }, sendInTurn),
+    Array.from({ length: Math.min(count, AT_A_TIME) }, sendInTurn),
   );
+  await Promise.all(answers);
   return prisma.testBatch.update({
     where: { id: batchId },
     data: {
@@ -145,6 +158,7 @@ async function isAccepted(
   url: string,
   headers: Record<string, string>,
   body: object,
+  deadline: AbortSignal,
 ) {
   try {
     const reply = await fetch(url, {
@@ -152,7 +166,7 @@ async function isAccepted(
       headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify(body),
       redirect: "manual",
-      signal: AbortSignal.timeout(ANSWER_WITHIN_MS),
+      signal: deadline,
     });
     await reply.arrayBuffer();
     return reply.ok;

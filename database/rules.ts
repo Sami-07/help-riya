@@ -31,6 +31,6 @@ export const rules = {
   // An open page reads them all again every 5 seconds.
   testAppLinesAtMost: 1_000,
   eventsListedAtMost: 1_000,
-  // At most 100 events, 50 at once, and each gets its answer within 10 seconds.
-  testSendStoppedAfterSeconds: 30,
+  // A send is over within 10 seconds, whatever the receiver does.
+  testSendStoppedAfterSeconds: 15,
 };
