@@ -526,8 +526,14 @@ test("a failing app says since when, how often we try and when the message goes 
     (await owner.home()).happeningNow.some(
       (row) => row.kind === "failing" && row.isBeingTried,
     );
+  const lastReplyAt = async () =>
+    (await owner.home()).happeningNow.map(
+      (row) => row.kind === "failing" && row.lastReplyAt,
+    );
+  const before = await lastReplyAt();
   await until(isBeingTried);
   await until(async () => !(await isBeingTried()));
+  expect(await lastReplyAt()).not.toEqual(before);
 }, 30_000);
 
 test("the row of a failing app says when we emailed her, and a stuck event or a second app changes the sentence", async () => {

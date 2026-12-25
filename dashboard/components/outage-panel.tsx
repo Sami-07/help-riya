@@ -74,6 +74,9 @@ export function OutagePanel({
         </dl>
         <div className="space-y-1 break-words">
           <p>{customers.sentence}</p>
+          {overAt && outage.waiting > 0 && (
+            <p>{outage.waiting.toLocaleString("en-IN")} still waiting.</p>
+          )}
           {outage.resentSince && <p>{outage.resentSince}</p>}
           {outage.lastReply && (
             <p>Last reply from the app: {outage.lastReply}.</p>

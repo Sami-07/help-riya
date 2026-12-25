@@ -75,7 +75,7 @@ export default keepLastGood(async function AppPage({
         </div>
         <Status
           app={app}
-          workingSince={outages[0]?.endedAt}
+          workingSince={outages[0]?.overAt}
           message={failingMessage}
           timeZone={timeZone}
         />
