@@ -61,13 +61,13 @@ export const firstTarget = (
   filters: { appId?: string | undefined },
   outageAppId: string | undefined,
   apps: { id: string }[],
-) => filters.appId ?? outageAppId ?? apps[0]?.id ?? "";
+) => filters.appId ?? apps[0]?.id ?? "";
 
 /** One event to one app goes out at once. With more ticked, the question tells about the ones that are left out. */
 export const goesWithoutQuestion = (
   ticked: number,
   apps: { count: number }[],
-) => ticked === 1 && apps.length === 1 && apps[0]?.count === 1;
+) => apps.length === 1 && apps[0]?.count === 1;
 
 const list = new Intl.ListFormat("en-GB");
 

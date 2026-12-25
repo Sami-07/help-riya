@@ -55,34 +55,17 @@ export async function findEventPanel(
       },
     }),
   ]);
-  const endedPauses = pauses.flatMap(({ routeId, startedAt, endedAt }) =>
-    endedAt ? [{ routeId, during: { gte: startedAt, lte: endedAt } }] : [],
+  const inEndedPauses = pauses.flatMap(({ routeId, startedAt, endedAt }) =>
+    endedAt ? [{ routeId, finishedAt: { gte: startedAt, lte: endedAt } }] : [],
   );
   // Only inside the pauses. Outside them a busy sender has very many tries, and Postgres would read them all.
-  const [answeredChecks, resumes] =
-    endedPauses.length > 0
-      ? await Promise.all([
-          prisma.try.findMany({
-            where: {
-              kind: "check",
-              outcome: "success",
-              OR: endedPauses.map(({ routeId, during }) => ({
-                routeId,
-                finishedAt: during,
-              })),
-            },
-            select: { routeId: true, startedAt: true, finishedAt: true },
-          }),
-          prisma.ownerRestart.findMany({
-            where: {
-              button: "resume",
-              appId: { in: event.deliveries.map(({ appId }) => appId) },
-              OR: endedPauses.map(({ during }) => ({ at: during })),
-            },
-            select: { appId: true, at: true },
-          }),
-        ])
-      : [[], []];
+  const answeredChecks =
+    inEndedPauses.length > 0
+      ? await prisma.try.findMany({
+          where: { kind: "check", outcome: "success", OR: inEndedPauses },
+          select: { routeId: true, startedAt: true, finishedAt: true },
+        })
+      : [];
   const bodyText = textOf(event);
   const namedBy =
     type !== null && body.length <= LARGEST_BODY_NAMED ? bodyText : null;
@@ -115,23 +98,14 @@ export async function findEventPanel(
               .filter(({ routeId }) => routeId === delivery.routeId)
               .map((pause) => ({
                 ...pause,
-                // A reply that came after she had paused the app did not end it. Her Resume did.
-                isAnswered:
-                  !resumes.some(
-                    ({ appId, at }) =>
-                      appId === delivery.appId &&
-                      at >= pause.startedAt &&
-                      pause.endedAt &&
-                      at <= pause.endedAt,
-                  ) &&
-                  answeredChecks.some(
-                    (check) =>
-                      check.routeId === pause.routeId &&
-                      check.startedAt >= pause.startedAt &&
-                      check.finishedAt &&
-                      pause.endedAt &&
-                      check.finishedAt <= pause.endedAt,
-                  ),
+                isAnswered: answeredChecks.some(
+                  (check) =>
+                    check.routeId === pause.routeId &&
+                    check.startedAt >= pause.startedAt &&
+                    check.finishedAt &&
+                    pause.endedAt &&
+                    check.finishedAt <= pause.endedAt,
+                ),
               })),
             ownerPauses: ownerPauses.filter(
               ({ appId }) => appId === delivery.appId,
@@ -240,8 +214,7 @@ function historyOf(
       // One that was on its way when the pause ended was not held by it.
       const wasHeld =
         pause &&
-        // One that was lost with our worker has no end.
-        (!before || (before.finishedAt ?? before.startedAt) <= pause.endedAt);
+        (!before || Number(before.finishedAt) <= Number(pause.endedAt));
       const name =
         wasHeld && one.outcome === "success" && one.kind === "normal"
           ? pause.isAnswered

@@ -15,9 +15,6 @@ export function ResendTicked({
     <>
       {/* Always here, so the question stays open when a re-read takes the ticked events off the list. */}
       <ResendSelected number={resend?.number ?? 0} {...props} />
-      {resend?.whyNone && (
-        <CannotResend size="sm">{resend.whyNone}</CannotResend>
-      )}
     </>
   );
 }
