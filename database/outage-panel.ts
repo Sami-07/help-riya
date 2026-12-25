@@ -27,7 +27,7 @@ export async function findOutagePanel(
     findResendable(prisma, [outageId]),
     countResentSince(prisma, outageId),
     withTitles(prisma, outage.events),
-    findCodeLine(prisma, accountId, outageId),
+    findCodeLine(prisma, accountId, outageId, "startedAt"),
     prisma.delivery.findMany({
       where: { id: { in: outage.events.map(({ delivery }) => delivery.id) } },
       select: {
