@@ -281,7 +281,7 @@ function describeRoute(
     return {
       status: "Off",
       ...(route?.turnedOffAt && {
-        text: `Turned off since ${when(route.turnedOffAt, timeZone)}.`,
+        text: `Off since ${when(route.turnedOffAt, timeZone)}.`,
       }),
     };
   if (app.pausedByOwnerAt) return { status: "Paused by you" };
