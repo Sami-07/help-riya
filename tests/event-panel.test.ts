@@ -415,6 +415,19 @@ test("a payload that is nested very deep is shown as it arrived", async () => {
   expect(isTooLongLaidOut).toBe(true);
 });
 
+test("a long payload without deep nesting is shown as it arrived when its lines would make it too long", async () => {
+  const { post, panels } = await setUp();
+  const list = `[${"0,".repeat(200_000)}0]`;
+  const inside = `{"data":{"object":{"counts":${list}}}}`;
+  await post(inside);
+  await post(list);
+  const [first, second] = await panels();
+  expect(first?.panel.payload === inside).toBe(true);
+  expect(first?.panel.isTooLongLaidOut).toBe(true);
+  // With fewer spaces before each line it is not too long.
+  expect(second?.panel.isTooLongLaidOut).toBe(false);
+});
+
 test("the panel shows the event and its headers as they arrived, and only to its own account", async () => {
   const { accountId, post, onlyPanel, events } = await setUp();
   const other = await setUp();
