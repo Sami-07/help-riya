@@ -190,15 +190,15 @@ model Route {
   @@unique([senderId, appId])
 }
 
-/// One time that the owner had the route turned off.
+/// One time that the owner had the route turned off. It is saved when that time ends.
 model RouteOff {
-  id        String    @id @default(uuid(7)) @db.Uuid
-  routeId   String    @db.Uuid
-  route     Route     @relation(fields: [routeId], references: [id])
-  startedAt DateTime  @db.Timestamptz(3)
-  endedAt   DateTime? @db.Timestamptz(3)
+  id        String   @id @default(uuid(7)) @db.Uuid
+  routeId   String   @db.Uuid
+  route     Route    @relation(fields: [routeId], references: [id])
+  startedAt DateTime @db.Timestamptz(3)
+  endedAt   DateTime @db.Timestamptz(3)
 
-  @@index([routeId, startedAt])
+  @@index([routeId, endedAt])
 }
 
 /// One pause of a route by us. It is kept after it ends, and has no end while it is on.

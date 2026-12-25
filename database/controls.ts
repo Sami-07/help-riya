@@ -194,13 +194,12 @@ export async function turnRouteOff(
       await dropJob(tx, boss, route);
       const isPaused = route.state === "paused" || app.pausedByOwnerAt !== null;
       const { heldUpTo, pauseEndedAt } = await endPause(tx, route.id);
-      const turnedOffAt = new Date();
       const off = await tx.route.update({
         where: { id: route.id },
         data: {
           isOn: false,
-          turnedOffAt,
-          offs: { create: { startedAt: turnedOffAt } },
+          // The bar on Home shows one right after the other.
+          turnedOffAt: pauseEndedAt,
           jobId: null,
           heldUpTo: isPaused ? heldUpTo : route.heldUpTo,
           pauseEndedAt: isPaused ? pauseEndedAt : route.pauseEndedAt,
@@ -239,19 +238,19 @@ export async function turnRouteOn(
         const route = await lockRoute(tx, found.id);
         // Its events from before must not go out, also when turning it off broke off half way.
         if (!route.isOn && !(await clearStep(tx, boss, route))) return false;
+        if (!route.isOn && route.turnedOffAt)
+          await tx.routeOff.create({
+            data: {
+              routeId: route.id,
+              startedAt: route.turnedOffAt,
+              endedAt: new Date(),
+            },
+          });
       }
       await tx.route.upsert({
         where,
         create: { senderId, appId },
-        update: {
-          isOn: true,
-          offs: {
-            updateMany: {
-              where: { endedAt: null },
-              data: { endedAt: new Date() },
-            },
-          },
-        },
+        update: { isOn: true },
       });
       return true;
     });

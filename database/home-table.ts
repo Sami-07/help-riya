@@ -1,5 +1,5 @@
 import type { PrismaClient, TryOutcome } from "./generated/client.ts";
-import { findOutages, findResendable } from "./outage.ts";
+import { findOutages, findResendable, latest } from "./outage.ts";
 
 const DAY_MS = 86_400_000;
 
@@ -7,7 +7,6 @@ type Stretch = { startedAt: Date; endedAt: Date | null };
 type Pause = Stretch & {
   outageId: string;
   firstFailedAt: Date;
-  outage: { startedAt: Date };
 };
 
 /** Each app of the account with one row for each sender that goes to it: how its last 24 hours went. */
@@ -35,14 +34,13 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
             id: true,
             state: true,
             createdAt: true,
-            offs: { where: inTheDay, select: stretch },
+            offs: { where: { endedAt: { gt: from } }, select: stretch },
             pauses: {
               where: inTheDay,
               select: {
                 ...stretch,
                 outageId: true,
                 firstFailedAt: true,
-                outage: { select: { startedAt: true } },
               },
             },
             sender: { select: { id: true, kind: true, name: true } },
@@ -94,7 +92,14 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
               : ("working" as const),
           since:
             pausedByOwnerAt ??
-            (isFailing ? (open?.failingSince ?? null) : null),
+            (isFailing
+              ? (open?.failingSince ?? null)
+              : latest([
+                  ...outages
+                    .filter(({ appId }) => appId === app.id)
+                    .map(({ overAt }) => overAt),
+                  ...ownerPauses.map(({ endedAt }) => endedAt),
+                ])),
           /** Each failure that has a mark on a bar, the oldest first, and what became of the events that waited in it. */
           failures: outages
             .filter(({ id }) => marked.has(id))
@@ -135,10 +140,7 @@ function partsOf(
     ...offs.map((part) => ({ kind: "off" as const, ...part })),
   ];
   const failing = pauses
-    .map(({ outageId, outage, firstFailedAt, endedAt }) => {
-      // An outage never begins before the end of the one before it.
-      const startedAt =
-        firstFailedAt < outage.startedAt ? outage.startedAt : firstFailedAt;
+    .map(({ outageId, firstFailedAt: startedAt, endedAt }) => {
       // Nothing is sent from then on, so nothing fails. Resume ends both pauses.
       const byOwner = ownerPauses.find(
         (one) =>
@@ -147,10 +149,7 @@ function partsOf(
       );
       return { outageId, startedAt, endedAt: byOwner?.startedAt ?? endedAt };
     })
-    .filter(
-      ({ startedAt, endedAt }) =>
-        !endedAt || (endedAt > startedAt && endedAt > from),
-    );
+    .filter(({ startedAt, endedAt }) => !endedAt || endedAt > startedAt);
   return [
     ...grey,
     ...failing.flatMap((part) =>
@@ -159,9 +158,11 @@ function partsOf(
     ...ownerPauses.flatMap((part) =>
       outside(grey, { kind: "paused_by_owner" as const, ...part }),
     ),
-  ].toSorted(
-    (one, other) => one.startedAt.getTime() - other.startedAt.getTime(),
-  );
+  ]
+    .filter(({ endedAt }) => !endedAt || endedAt > from)
+    .toSorted(
+      (one, other) => one.startedAt.getTime() - other.startedAt.getTime(),
+    );
 }
 
 /** What is left of a part when these stretches are cut out of it. */

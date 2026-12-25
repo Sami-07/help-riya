@@ -1,6 +1,9 @@
-type Stretch = { startedAt: Date; endedAt: Date | null };
+type Stretch = { kind: string; startedAt: Date; endedAt: Date | null };
 
-/** The bar cut into pieces from left to right: each stretch, the oldest first, and the time before, between and after them. */
+/**
+ * The bar cut into pieces from left to right: each stretch, the oldest first, and the time before, between and after them.
+ * Two stretches with no time between them touch, unless they are of one kind and would look like one.
+ */
 export function cutBar<Part extends Stretch>(
   parts: Part[],
   { from, to }: { from: Date; to: Date },
@@ -12,10 +15,11 @@ export function cutBar<Part extends Stretch>(
     pieces.push({ ms: end - at, part });
     at = end;
   };
-  for (const part of parts) {
-    cutAt(part.startedAt.getTime(), null);
+  for (const [index, part] of parts.entries()) {
+    if (part.startedAt.getTime() > at || parts[index - 1]?.kind === part.kind)
+      cutAt(part.startedAt.getTime(), null);
     cutAt((part.endedAt ?? to).getTime(), part);
   }
-  cutAt(to.getTime(), null);
+  if (to.getTime() > at) cutAt(to.getTime(), null);
   return pieces;
 }

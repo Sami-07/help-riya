@@ -33,7 +33,7 @@ type Day = Pick<Table, "from" | "to"> & { timeZone: string };
 const QUARTER_MS = 15 * 60_000;
 // Below this width of the table its columns do not fit beside each other, and a row stacks.
 const ROW =
-  "grid gap-x-3 px-3 @min-[52rem]:grid-cols-[7rem_minmax(10rem,1fr)_4rem_4.5rem_4rem_3.5rem_11rem] @min-[52rem]:items-center";
+  "grid gap-x-3 px-3 @min-[60rem]:grid-cols-[7rem_minmax(10rem,1fr)_4rem_4.5rem_4rem_3.5rem_11rem] @min-[60rem]:items-center";
 const HATCHED =
   "bg-track bg-[image:repeating-linear-gradient(135deg,var(--trouble)_0_3px,transparent_3px_7px)]";
 const BLANK = "bg-muted-foreground/30";
@@ -77,13 +77,13 @@ export function HomeTable({
       </p>
       <div className="@container rounded-lg border text-sm">
         <div className={cn(ROW, "border-b py-2 text-xs text-muted-foreground")}>
-          <div className="hidden @min-[52rem]:block">From</div>
+          <div className="hidden @min-[60rem]:block">From</div>
           <Axis day={day} />
           <Cell>Arrived</Cell>
           <Cell>Delivered</Cell>
           <Cell>Waiting</Cell>
           <Cell>Stuck</Cell>
-          <div className="hidden @min-[52rem]:block">Last reply</div>
+          <div className="hidden @min-[60rem]:block">Last reply</div>
         </div>
         <TooltipProvider>
           {apps.map((app) => (
@@ -117,7 +117,7 @@ function Cell({
 }) {
   return (
     <div
-      className={cn("hidden text-right tabular-nums @min-[52rem]:block", tone)}
+      className={cn("hidden text-right tabular-nums @min-[60rem]:block", tone)}
     >
       {children}
     </div>
@@ -177,6 +177,9 @@ function statusOf({ id, state }: App, home: Home): Status {
 
 function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
   const pausesOver = app.ownerPauses.filter(({ endedAt }) => endedAt);
+  const hasSince = status !== "Trying again" && status !== "Sending again";
+  const hadNoFailure =
+    app.failures.length === 0 && app.rows.every(({ stuck }) => stuck === 0);
   return (
     <div className="border-b last:border-b-0">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 bg-muted/40 px-3 py-2">
@@ -194,20 +197,24 @@ function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
         <span className="text-muted-foreground">
           {status}
           {status === "Stopped trying" && ", failing"}
-          {app.since && ` since ${clock(app.since, day.timeZone)}`}
+          {hasSince && app.since && ` since ${clock(app.since, day.timeZone)}`}
+          {status === "Working" &&
+            !app.since &&
+            hadNoFailure &&
+            ". No failed delivery in the last 24 hours"}
         </span>
         {app.kind === "test_app" && (
           <span className="text-xs text-muted-foreground">Test app</span>
         )}
         <span
           title={app.url}
-          className="max-w-full min-w-0 truncate font-mono text-xs text-muted-foreground @min-[52rem]:ml-auto"
+          className="max-w-full min-w-0 truncate font-mono text-xs text-muted-foreground @min-[60rem]:ml-auto"
         >
           {app.url}
         </span>
       </div>
       {app.failures.length > 0 && (
-        <ul className="grid grid-cols-2 gap-1.5 px-3 pt-2 text-xs @min-[52rem]:flex @min-[52rem]:flex-wrap">
+        <ul className="grid grid-cols-2 gap-1.5 px-3 pt-2 text-xs @min-[60rem]:flex @min-[60rem]:flex-wrap">
           {app.failures.map((failure) => (
             <li key={failure.outageId}>
               <FailureLabel failure={failure} day={day} />
@@ -219,7 +226,7 @@ function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
       {pausesOver.map((part) => (
         <p
           key={part.startedAt.getTime()}
-          className="px-3 pt-2 text-xs text-muted-foreground @min-[52rem]:hidden"
+          className="px-3 pt-2 text-xs text-muted-foreground @min-[60rem]:hidden"
         >
           Paused by you {timesOf(part, day)}
         </p>
@@ -247,7 +254,7 @@ function FailureLabel({ failure, day }: { failure: Failure; day: Day }) {
       scroll={false}
       className="block h-full rounded-md border px-2 py-1 hover:bg-muted/60"
     >
-      <span className="block font-mono @min-[52rem]:mr-1 @min-[52rem]:inline">
+      <span className="block font-mono @min-[60rem]:mr-1 @min-[60rem]:inline">
         {timesOf(failure, day)}
       </span>{" "}
       <span className="text-muted-foreground">
@@ -300,9 +307,10 @@ function SenderRow({ app, row, day }: { app: App; row: Row; day: Day }) {
         >
           {sender.name}
         </Link>
-        <Arrow className="@min-[52rem]:hidden" />
+        <Arrow className="@min-[60rem]:hidden" />
       </div>
-      {/* Each piece is as wide as its time. The least widths keep a short mark visible and apart from the next one. */}
+      {/* Each piece is as wide as its time. The least widths keep a short mark visible and apart from the next one, and
+      are small enough that the marks of many short failures still stand at their own times. */}
       <div className="pointer-events-none relative flex h-5 overflow-hidden rounded-sm">
         {cutBar(parts, day).map(({ ms, part }, index) =>
           part ? (
@@ -310,7 +318,7 @@ function SenderRow({ app, row, day }: { app: App; row: Row; day: Day }) {
           ) : (
             <div
               key={index}
-              className="min-w-0.5 basis-0 bg-track first:min-w-0 last:min-w-0"
+              className="min-w-px basis-0 bg-track first:min-w-0 last:min-w-0"
               style={{ flexGrow: ms }}
             />
           ),
@@ -330,11 +338,11 @@ function SenderRow({ app, row, day }: { app: App; row: Row; day: Day }) {
       >
         {count(stuck)}
       </Cell>
-      <div className="hidden items-center gap-1 text-xs text-muted-foreground @min-[52rem]:flex">
+      <div className="hidden items-center gap-1 text-xs text-muted-foreground @min-[60rem]:flex">
         <span className="flex min-w-0">{reply}</span>
         <Arrow />
       </div>
-      <div className="min-w-0 text-xs text-muted-foreground @min-[52rem]:hidden">
+      <div className="min-w-0 text-xs text-muted-foreground @min-[60rem]:hidden">
         <p>
           {count(arrived)} arrived, {count(delivered)} delivered,{" "}
           <span className={cn(waiting > 0 && "font-medium text-warn")}>
@@ -429,7 +437,7 @@ function Mark({
             scroll={!isFailure}
             aria-label={`${title}, ${times}`}
             className={cn(
-              "pointer-events-auto relative min-w-[3px] basis-0 before:absolute before:-inset-x-0.5 before:inset-y-0",
+              "pointer-events-auto relative min-w-[2px] basis-0 before:absolute before:-inset-x-px before:inset-y-0 max-sm:min-w-[1.5px]",
               look,
             )}
             style={{ flexGrow: ms }}
