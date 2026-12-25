@@ -13,6 +13,10 @@ import {
 import type { Event } from "database/client";
 import { isAddedByOurHosts } from "database/host-headers";
 import { rules } from "database/rules";
+import {
+  RequestFilteringHttpAgent,
+  RequestFilteringHttpsAgent,
+} from "request-filtering-agent";
 
 const REPLY_CHARACTERS_KEPT = 2_000;
 
@@ -27,6 +31,27 @@ const CONNECTION_HEADERS = [
   "keep-alive",
   "upgrade",
 ];
+
+// For apps on the developer's own machine. A live worker never has it, so that no app can be a way into our network.
+const SENDS_TO_PRIVATE_ADDRESSES =
+  process.env.SEND_TO_PRIVATE_ADDRESSES === "true";
+
+// Checked at the moment of connecting, because a public name can point at a private address.
+const PUBLIC_ADDRESSES_ONLY = {
+  allowPrivateIPAddress: true,
+  allowMetaIPAddress: true,
+  filter: (_address: string, { range }: { range: string }) => {
+    if (range !== "unicast" && !SENDS_TO_PRIVATE_ADDRESSES)
+      throw Object.assign(new Error(), { code: "PRIVATE_ADDRESS" });
+    return true;
+  },
+  // The rest is what Node's own agent has.
+  keepAlive: true,
+  scheduling: "lifo" as const,
+  timeout: 5_000,
+};
+const httpAgent = new RequestFilteringHttpAgent(PUBLIC_ADDRESSES_ONLY);
+const httpsAgent = new RequestFilteringHttpsAgent(PUBLIC_ADDRESSES_ONLY);
 
 type SavedEvent = Pick<Event, "id" | "receivedAt" | "body" | "headers">;
 
@@ -66,8 +91,10 @@ function post(event: SavedEvent, url: string, signal: AbortSignal) {
     const { protocol, username, password } = new URL(url);
     if (username || password)
       throw Object.assign(new Error(), { code: "PASSWORD_IN_URL" });
-    const { request } = protocol === "https:" ? https : http;
-    const sending = request(url, { method: "POST", signal });
+    const isHttps = protocol === "https:";
+    const { request } = isHttps ? https : http;
+    const agent = isHttps ? httpsAgent : httpAgent;
+    const sending = request(url, { method: "POST", signal, agent });
     sending.on("response", resolve);
     sending.on("error", reject);
     // An answer of 101 that changes the protocol gives neither of the two. After one of them this does nothing.
@@ -152,6 +179,8 @@ function inWords(error: unknown, url: string, signal: AbortSignal) {
       return "the connection was closed before an answer";
     case "NO_ANSWER":
       return "the request ended without an answer, as with a WebSocket address";
+    case "PRIVATE_ADDRESS":
+      return "the app's URL points at a private address, and we do not send to those";
     case "PASSWORD_IN_URL":
       return "the app's URL has a user name or password in it, and those cannot be sent";
     default:

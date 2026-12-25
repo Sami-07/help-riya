@@ -13,7 +13,7 @@ export function WhatCameIn({
   const left = total - newest.length;
   return (
     <section className="space-y-3">
-      <h2 className="text-base font-semibold">What came in</h2>
+      <h2 className="text-sm font-semibold">What came in</h2>
       <ul className="divide-y rounded-lg border text-sm">
         {newest.map(({ eventId, timesReceived }) => (
           <li key={eventId} className="px-3 py-3 text-muted-foreground">

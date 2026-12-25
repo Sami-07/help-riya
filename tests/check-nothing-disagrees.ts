@@ -20,7 +20,7 @@ export async function checkNothingDisagrees(
 ) {
   const deliveries = await prisma.delivery.findMany({
     include: {
-      app: true,
+      app: { include: { ownerPauses: true } },
       route: true,
       tries: { orderBy: { startedAt: "asc" } },
     },
@@ -35,19 +35,35 @@ export async function checkNothingDisagrees(
   const disagreements: string[] = [];
   const unmatched = new Set(apps.all().flatMap((app) => app.requests));
 
-  for (const route of await prisma.route.findMany()) {
+  for (const route of await prisma.route.findMany({
+    include: { app: true },
+  })) {
     const itsJobs = jobs.filter((job) => job.routeId === route.id);
+    if (route.app.pausedByOwnerAt !== null && itsJobs.length > 0)
+      disagreements.push(
+        `Route ${route.id} is Paused by its owner and has a job`,
+      );
     if (itsJobs.some((job) => job.id !== route.jobId))
       disagreements.push(`Route ${route.id} has a job it does not expect`);
     if (route.jobId !== null && itsJobs.length === 0)
       disagreements.push(`Route ${route.id} expects a job that is not there`);
     if (
       route.state === "paused" &&
+      route.app.pausedByOwnerAt === null &&
       (route.jobId === null) !== (route.checkingStoppedAt !== null)
     )
       disagreements.push(`Route ${route.id} is Paused and never checked again`);
     if (route.state === "paused" && route.outageId === null)
       disagreements.push(`Route ${route.id} is Paused and in no outage`);
+    const isCatchingUp =
+      route.jobId !== null || route.app.pausedByOwnerAt !== null;
+    if (
+      route.outageId !== null &&
+      (!route.isOn || (route.state === "sending" && !isCatchingUp))
+    )
+      disagreements.push(
+        `Route ${route.id} is still in an outage and neither Paused nor catching up`,
+      );
   }
 
   for (const outage of await prisma.outage.findMany({
@@ -85,8 +101,17 @@ export async function checkNothingDisagrees(
 
     // A held delivery waits for its route: for the next check, the rest of the catch-up or the owner.
     const isHeld =
-      jobId === null && (route.state === "paused" || route.jobId !== null);
-    if (state === "waiting" && isHeld && delivery.outageId !== route.outageId)
+      jobId === null &&
+      (route.state === "paused" ||
+        route.jobId !== null ||
+        app.pausedByOwnerAt !== null);
+    if (
+      state === "waiting" &&
+      isHeld &&
+      delivery.outageId !== route.outageId &&
+      // Held by its owner, it can still be in an outage that its route has left.
+      (route.outageId !== null || app.ownerPauses.length === 0)
+    )
       disagreements.push(`${id} is held and not in the outage of its route`);
     if (
       state === "waiting" &&

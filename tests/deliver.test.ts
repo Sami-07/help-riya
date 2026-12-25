@@ -345,8 +345,13 @@ test("an app that cannot be reached is a failure with its reason in words", asyn
     refused,
     `http://127.0.0.1:${String(port)}/`,
     "http://no-such-host.invalid/",
-    "not a URL",
+    "http://replaced.invalid/",
   ]);
+  // Such a URL cannot be saved any more, and one from before that must not break the worker.
+  await prisma.app.updateMany({
+    where: { url: "http://replaced.invalid/" },
+    data: { url: "not a URL" },
+  });
   await runWorker({ secondsBetweenTries: [600, 600, 600, 600] });
   await post();
   const tries = async () =>
@@ -700,9 +705,12 @@ test("a job that the delivery does not expect sends nothing", async () => {
 
 test("a password in an app's URL does not end up in the reason of a try", async () => {
   const app = apps.add();
-  const { post, onlyDelivery } = await sendTo([
-    app.url.replace("http://", "http://riya:s3cret@"),
-  ]);
+  const { post, onlyDelivery } = await sendTo([app.url]);
+  // Such a URL cannot be saved any more, and one from before that must not be shown.
+  await prisma.app.updateMany({
+    where: { url: app.url },
+    data: { url: app.url.replace("http://", "http://riya:s3cret@") },
+  });
   await runWorker({ secondsBetweenTries: [600, 600, 600, 600] });
   await post();
   await until(

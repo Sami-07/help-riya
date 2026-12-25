@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "database": "workspace:*",
-    "pg-boss": "12.43.0"
+    "pg-boss": "12.43.0",
+    "request-filtering-agent": "3.3.2"
   }
 }

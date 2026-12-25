@@ -3,12 +3,12 @@ import {
   addApp,
   addSender,
   addTestApp,
-  changeApp,
   createAccount,
   findSendersAndApps,
 } from "database/account";
 import { findApp } from "database/app";
 import { createPrisma, type SenderKind } from "database/client";
+import { updateApp } from "database/controls";
 import { findEvent } from "database/event";
 import { rules } from "database/rules";
 import { listReceipts, setTestAppSwitch } from "database/test-app";
@@ -214,7 +214,7 @@ test("a test app gets no events of a sender that was unticked", async () => {
 
 test("a renamed test app keeps its address", async () => {
   const { account, app } = await setUp();
-  await changeApp(prisma, account.id, app.id, { name: "Orders, pretend" });
+  await updateApp(prisma, account.id, app.id, { name: "Orders, pretend" });
 
   const { apps } = await findSendersAndApps(prisma, account.id);
   expect(apps).toMatchObject([{ name: "Orders, pretend", url: app.url }]);

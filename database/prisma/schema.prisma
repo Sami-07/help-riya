@@ -26,6 +26,11 @@ enum TestAppSwitch {
   failing
 }
 
+enum RestartButton {
+  resume
+  try_now
+}
+
 enum RouteState {
   sending
   paused
@@ -86,6 +91,8 @@ model App {
   deliveries                  Delivery[]
   outages                     Outage[]
   testAppReceipts             TestAppReceipt[]
+  ownerPauses                 OwnerPause[]
+  ownerRestarts               OwnerRestart[]
 }
 
 /// What a test app wrote down: one row for each event it acted on, however often the event came in.
@@ -99,6 +106,28 @@ model TestAppReceipt {
   lastAt        DateTime @db.Timestamptz(3)
 
   @@id([appId, eventId])
+}
+
+/// One pause by the owner. It is kept after it ends, and has no end while it is on.
+model OwnerPause {
+  id        String    @id @default(uuid(7)) @db.Uuid
+  appId     String    @db.Uuid
+  app       App       @relation(fields: [appId], references: [id])
+  startedAt DateTime  @db.Timestamptz(3)
+  endedAt   DateTime? @db.Timestamptz(3)
+
+  @@index([appId, startedAt])
+}
+
+/// One press of a button by which the owner had us send to the app again. A press that changed nothing has no row.
+model OwnerRestart {
+  id     String        @id @default(uuid(7)) @db.Uuid
+  appId  String        @db.Uuid
+  app    App           @relation(fields: [appId], references: [id])
+  button RestartButton
+  at     DateTime      @db.Timestamptz(3)
+
+  @@index([appId, at])
 }
 
 model Route {
@@ -126,9 +155,12 @@ model Route {
   /// The open outage it belongs to: from its pause until everything it held has a job again.
   outageId          String?    @db.Uuid
   outage            Outage?    @relation(fields: [outageId], references: [id])
+  /// Set when the owner started the checking again after it had stopped. Empty: it goes on since the pause.
+  checkingSince     DateTime?  @db.Timestamptz(3)
   /// The number of the newest delivery that was held when the last pause ended.
   heldUpTo          Int?
   deliveries        Delivery[]
+  tries             Try[]
 
   @@unique([senderId, appId])
 }
@@ -200,6 +232,9 @@ model Try {
   id          String      @id @default(uuid(7)) @db.Uuid
   deliveryId  String      @db.Uuid
   delivery    Delivery    @relation(fields: [deliveryId], references: [id])
+  /// The delivery's route, copied in to find the last reply of a route quickly. A worker from before this field leaves it empty.
+  routeId     String?     @db.Uuid
+  route       Route?      @relation(fields: [routeId], references: [id])
   kind        TryKind
   /// Which re-send it belongs to. 0 is the first run.
   resend      Int
@@ -219,4 +254,5 @@ model Try {
   pausedRoute Boolean     @default(false)
 
   @@index([deliveryId])
+  @@index([routeId, finishedAt])
 }

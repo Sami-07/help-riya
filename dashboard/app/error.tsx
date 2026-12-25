@@ -11,8 +11,8 @@ export default function LoadingFailed({ retry }: { retry: () => void }) {
         This page could not be loaded.
       </h1>
       <p className="mt-3 mb-6 text-muted-foreground">
-        If you were saving something, check whether it was saved before you do
-        it again.
+        If you were saving something, see whether it was saved before you do it
+        again.
       </p>
       <WorkingButton
         size="lg"

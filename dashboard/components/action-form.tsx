@@ -21,7 +21,7 @@ export function ActionForm({
         return await action(form);
       } catch (error) {
         unstable_rethrow(error);
-        return "No answer came back, so this may not be saved. Check before you try again.";
+        return "No answer came back, so this may not be saved. Reload the page to see before you try again.";
       }
     },
     undefined,
