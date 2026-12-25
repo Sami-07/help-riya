@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
+import { addApp, addSender } from "database/account";
 import { findApp } from "database/app";
 import {
   pauseApp,
@@ -31,10 +32,23 @@ async function at<T>(time: number, act: () => Promise<T>) {
   }
 }
 
-/** An account with one app at each URL, and the table that its owner sees on Home. */
+/** The part of a migration that fills in what was saved before it. */
+function fillOf(name: string) {
+  const file = `../database/prisma/migrations/${name}/migration.sql`;
+  const sql = readFileSync(new URL(file, import.meta.url), "utf8");
+  return sql.slice(sql.indexOf("-- Written by hand"));
+}
+
+/** An account with one app at each URL, all set up long ago, and the table that its owner sees on Home. */
 async function openHome(...urls: string[]) {
   const account = await sendTo(urls);
   const { accountId } = account;
+  const setUpLongAgo = () =>
+    prisma.route.updateMany({
+      where: { app: { accountId } },
+      data: { createdAt: new Date(Date.now() - 7 * DAY) },
+    });
+  await setUpLongAgo();
   const { id: appId } = await prisma.app.findFirstOrThrow({
     where: { accountId },
     orderBy: { id: "asc" },
@@ -42,6 +56,11 @@ async function openHome(...urls: string[]) {
   const press = [prisma, queue, accountId, appId] as const;
   return {
     ...account,
+    addPoster: async (kind: "stripe" | "shopify" | "github" | "other") => {
+      const post = await account.addPoster(kind);
+      await setUpLongAgo();
+      return post;
+    },
     appId,
     table: () => findHomeTable(prisma, accountId),
     /** The owner's buttons on the first app. */
@@ -341,13 +360,7 @@ test("failures that were over before their pauses were kept get their marks from
   // As it was before the table was there.
   await pool.query('truncate "RoutePause"');
   expect(await parts()).toEqual([]);
-  const migration = readFileSync(
-    new URL(
-      "../database/prisma/migrations/20261226190000_first_failed_of_a_pause/migration.sql",
-      import.meta.url,
-    ),
-    "utf8",
-  );
+  const migration = fillOf("20261226190000_first_failed_of_a_pause");
   await pool.query(migration);
   const found = await parts();
   expect(found.map(({ kind }) => kind)).toEqual(kept.map(({ kind }) => kind));
@@ -440,6 +453,94 @@ test("a pause by the owner in the middle of a failure ends the amber mark, as no
         { parts: [failing, { ...byOwner, endedAt: expect.any(Date) as Date }] },
       ],
     },
+  ]);
+});
+
+test("the bar is grey before the app was there and while its sender was unticked, and no other part lies over that", async () => {
+  const app = apps.add();
+  const { accountId } = await sendTo([]);
+  const now = Date.now();
+  const ago = (minutes: number) => new Date(now - minutes * MINUTE);
+  const on = (minutes: number, act: () => Promise<unknown>) =>
+    at(ago(minutes).getTime(), act);
+  const sender = await prisma.sender.findFirstOrThrow({ where: { accountId } });
+  await on(600, () =>
+    addApp(prisma, { accountId, name: "Orders app", url: app.url }),
+  );
+  const { id: appId } = await prisma.app.findFirstOrThrow({
+    where: { accountId },
+  });
+  const press = [prisma, queue, accountId, appId] as const;
+  const parts = async (time = now, name = "Stripe") => {
+    const { apps } = await at(time, () => findHomeTable(prisma, accountId));
+    return apps[0]?.rows.find(({ sender }) => sender.name === name)?.parts;
+  };
+  const notSetUp = { kind: "not_set_up", endedAt: ago(600) };
+  expect(await parts()).toEqual([
+    { ...notSetUp, startedAt: new Date(now - DAY) },
+  ]);
+
+  await on(500, () => turnRouteOff(...press, sender.id));
+  await on(400, () => turnRouteOn(...press, sender.id));
+  await on(350, () => pauseApp(...press));
+  await on(300, () => turnRouteOff(...press, sender.id));
+  await on(200, () => turnRouteOn(...press, sender.id));
+  await on(150, () => resumeApp(...press));
+  const off = { kind: "off", startedAt: ago(500), endedAt: ago(400) };
+  const byOwner = { kind: "paused_by_owner" };
+  expect(await parts()).toMatchObject([
+    notSetUp,
+    off,
+    { ...byOwner, startedAt: ago(350), endedAt: ago(300) },
+    { kind: "off", startedAt: ago(300), endedAt: ago(200) },
+    { ...byOwner, startedAt: ago(200), endedAt: ago(150) },
+  ]);
+
+  // A sender that is added while the app is paused has no part of that pause from before it.
+  await on(100, () => pauseApp(...press));
+  await on(50, () =>
+    addSender(prisma, { accountId, kind: "shopify", name: "Shopify" }),
+  );
+  await on(20, () => resumeApp(...press));
+  expect(await parts(now, "Shopify")).toMatchObject([
+    { kind: "not_set_up", endedAt: ago(50) },
+    { ...byOwner, startedAt: ago(50), endedAt: ago(20) },
+  ]);
+
+  const aDayAfter = (minutes: number) => ago(minutes).getTime() + DAY;
+  expect((await parts(aDayAfter(600) - 1))?.[0]).toMatchObject(notSetUp);
+  expect((await parts(aDayAfter(600)))?.[0]).toMatchObject(off);
+  expect((await parts(aDayAfter(400)))?.[0]).toMatchObject(byOwner);
+});
+
+test("a sender that was unticked before this was kept is grey too, up to the first event that the app got again", async () => {
+  const app = apps.add();
+  const owner = await openHome(app.url);
+  await runWorker();
+  const { senderId, id } = await owner.routeTo(app.url);
+  const parts = async () => (await owner.table()).apps[0]?.rows[0]?.parts;
+  await owner.untick(senderId);
+  await owner.post("not for the app");
+  await owner.tick(senderId);
+  await owner.post("for the app");
+  await owner.finished();
+  const [kept] = (await parts()) ?? [];
+  const { turnedOffAt } = await prisma.route.findUniqueOrThrow({
+    where: { id },
+  });
+  expect(kept).toMatchObject({ kind: "off", startedAt: turnedOffAt });
+
+  // As it was before the table was there.
+  await pool.query('truncate "RouteOff"');
+  await pool.query(fillOf("20261226193000_route_off"));
+  const [, first] = await prisma.event.findMany({
+    where: { accountId: owner.accountId },
+    orderBy: { receivedAt: "asc" },
+  });
+  expect(await parts()).toEqual([
+    // The time that the route was made is in its id.
+    expect.objectContaining({ kind: "not_set_up" }),
+    { kind: "off", startedAt: turnedOffAt, endedAt: first?.receivedAt },
   ]);
 });
 
