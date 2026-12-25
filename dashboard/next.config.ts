@@ -7,6 +7,8 @@ const nextConfig: NextConfig = {
   agentRules: false,
   experimental: { agentUpgrade: false },
   transpilePackages: ["database"],
+  // `sslrootcert` in DATABASE_URL names it, so the build cannot see that it is needed.
+  outputFileTracingIncludes: { "/*": ["../database/prod-ca-2021.crt"] },
   turbopack: {
     rules: {
       "*.css": { loaders: ["@tailwindcss/turbopack"], as: "*.css" },
