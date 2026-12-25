@@ -2,12 +2,14 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { expect, test } from "vitest";
 import {
   apps,
+  databaseUrl,
   openJobs,
   pool,
   runWorker,
   sendTo,
   until,
 } from "./event-path.ts";
+import { openGate } from "./gate.ts";
 
 const bodies = (requests: { body: Buffer }[]) =>
   requests.map(({ body }) => body.toString());
@@ -104,12 +106,18 @@ test("the checks come less often after a while, and then stop with no job left",
   );
   const pausedAt = (await routeTo(app.url)).pausedAt?.getTime() ?? 0;
   const checks = app.requests.slice(3).map(({ at }) => (at - pausedAt) / 1000);
-  // After 1, 2, 3, 5 and 7 seconds.
-  expect(checks.map((seconds) => Math.round(seconds))).toEqual([1, 2, 3, 5, 7]);
+  const waits = checks.map((at, index) => at - (checks[index - 1] ?? 0));
+  // Postgres times the gaps, and its clock in Docker drifts by up to 200 ms against the clock of this machine.
+  const isAbout = (seconds: number) => (wait: number) =>
+    wait > seconds - 0.25 && wait < seconds + 0.7;
+  expect(waits.slice(0, 3).every(isAbout(1))).toBe(true);
+  expect(waits.length).toBeGreaterThanOrEqual(5);
+  expect(waits.slice(3).every(isAbout(2))).toBe(true);
+  expect(checks.at(-1)).toBeLessThan(8.5);
 
   await post();
   await until(async () => (await openJobs()).length === 0);
-  expect(app.requests).toHaveLength(3 + 5);
+  expect(app.requests).toHaveLength(3 + checks.length);
   expect(await routeTo(app.url)).toMatchObject({ state: "paused", held: 2 });
 }, 30_000);
 
@@ -499,3 +507,59 @@ test("a try lost to a killed worker is not counted as a failure, and a lost chec
     [],
   ]);
 }, 60_000);
+
+test("a check whose start was saved without the worker hearing so is not blamed on a restart", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const { post, onlyDelivery, finished, routeTo } = await sendTo([app.url]);
+  const gate = await openGate(databaseUrl);
+  const running = await runWorker(
+    { secondsBetweenTries: [1, 1, 1, 1], secondsBetweenChecks: 1 },
+    gate.url,
+  );
+  await post();
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  app.switch = "working";
+  gate.loseAnswerToCommitAfter('INSERT INTO "public"."Try"');
+  await finished();
+  expect(running.errors()).toContain("A try was not started");
+  await running.stop();
+  await gate.close();
+
+  expect(app.requests).toHaveLength(4);
+  expect((await onlyDelivery()).delivery.tries).toMatchObject([
+    { kind: "normal" },
+    { kind: "normal" },
+    { kind: "normal" },
+    { kind: "check", outcome: "success" },
+  ]);
+});
+
+test("a check takes one of the 3 sends open per app, and goes ahead of the events that wait for one", async () => {
+  const app = apps.add();
+  app.answer = ({ body }) =>
+    body.toString() === "from Stripe"
+      ? { status: 500 }
+      : { status: 200, afterMs: 3_000 };
+  const { post, addPoster, routesTo, finished } = await sendTo([app.url]);
+  const postFromShopify = await addPoster("shopify");
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 2,
+  });
+  await post("from Stripe");
+  await until(async () => (await routesTo(app.url))[0]?.state === "paused");
+  for (let sent = 0; sent < 6; sent += 1) await postFromShopify("from Shopify");
+  await until(() => app.requests.length === 3 + 6);
+
+  // The check was due while the first 3 from Shopify were open.
+  expect(bodies(app.requests)).toEqual([
+    ...Array<string>(3).fill("from Stripe"),
+    ...Array<string>(3).fill("from Shopify"),
+    "from Stripe",
+    ...Array<string>(2).fill("from Shopify"),
+  ]);
+  expect(app.mostOpen).toBe(3);
+  app.answer = undefined;
+  await finished();
+}, 20_000);

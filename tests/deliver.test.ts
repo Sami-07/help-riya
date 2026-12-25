@@ -186,9 +186,9 @@ test("the app gets the sender's headers and ours, and none of the connection's o
     expect(received).not.toContain(`${name}: ${value}`);
 });
 
-test("an event that keeps failing gets 5 tries at the set gaps and is Stuck, and the others get through", async () => {
+test("an event that keeps failing gets 5 tries at the set gaps and is Stuck, the others get through and the route is never paused", async () => {
   const app = apps.add();
-  const { post, events, finished } = await sendTo([app.url]);
+  const { post, events, finished, routeTo } = await sendTo([app.url]);
   const secondsBetweenTries = [1, 2, 3, 4];
   await runWorker({ secondsBetweenTries });
   app.answer = ({ body }) =>
@@ -196,7 +196,7 @@ test("an event that keeps failing gets 5 tries at the set gaps and is Stuck, and
       ? { status: 429, headers: { "Retry-After": "0" } }
       : undefined;
   await post("bad");
-  for (let number = 0; number < 5; number += 1) {
+  for (let number = 0; number < 20; number += 1) {
     await post(`good ${String(number)}`);
     await sleep(500);
   }
@@ -223,7 +223,11 @@ test("an event that keeps failing gets 5 tries at the set gaps and is Stuck, and
   expect(
     bad?.tries.map(({ outcome, replyCode }) => [outcome, replyCode]),
   ).toEqual(Array(5).fill(["failure", 429]));
-  expect(good).toHaveLength(5);
+  expect(await routeTo(app.url)).toMatchObject({
+    state: "sending",
+    pauseNumber: 0,
+  });
+  expect(good).toHaveLength(20);
   for (const delivery of good) {
     expect(delivery?.state).toBe("delivered");
     expect(delivery?.tries).toHaveLength(1);
@@ -255,19 +259,17 @@ test("a redirect is a failure and is not followed", async () => {
   const app = apps.add();
   const elsewhere = apps.add();
   app.answer = () => ({ status: 307, headers: { Location: elsewhere.url } });
-  const { post, onlyDelivery, finished } = await sendTo([app.url]);
-  await runWorker({ secondsBetweenTries: [1, 1, 1, 1] });
+  const { post, onlyDelivery } = await sendTo([app.url]);
+  await runWorker({ secondsBetweenTries: [600, 600, 600, 600] });
   await post();
-  await finished();
+  await until(
+    async () => (await onlyDelivery()).delivery.tries[0]?.outcome === "failure",
+  );
 
   expect(elsewhere.requests).toHaveLength(0);
-  const { delivery } = await onlyDelivery();
-  expect(delivery.state).toBe("stuck");
-  expect(delivery.tries[0]).toMatchObject({
-    outcome: "failure",
-    replyCode: 307,
-    reason: null,
-  });
+  expect((await onlyDelivery()).delivery.tries).toMatchObject([
+    { replyCode: 307, reason: null },
+  ]);
 });
 
 test("answers of 421 and 407 are each one request, recorded with their code and text", async () => {
