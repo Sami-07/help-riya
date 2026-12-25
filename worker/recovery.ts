@@ -1,10 +1,10 @@
 import type { Outage, Prisma } from "database/client";
 
 /**
- * `recoveredAt` is when the last of the outage's senders that recovered got an event through after its own last failure.
- * It can be one that did not wait, and it can come after the outage when all that waited got stuck. An event that the
- * owner re-sent herself does not count, unless it waited in the outage. A sender that she turned off cannot recover
- * after the outage, and `isGivenUp` says that this is so for all of them.
+ * `recoveredAt` is when the last of the outage's senders that recovered got through an event that was sent after its own
+ * last failure. It can be one that did not wait, and it can come after the outage when all that waited got stuck. An
+ * event that the owner re-sent herself does not count, unless it waited in the outage. A sender that she turned off
+ * cannot recover after the outage, and `isGivenUp` says that this is so for all of them.
  */
 export async function findRecovery(
   prisma: Prisma.TransactionClient,
@@ -33,7 +33,7 @@ export async function findRecovery(
       left join failed on failed."routeId" = route."routeId"
       join "Try" one on one."routeId" = route."routeId" and one.outcome = 'success'
       left join run on run."deliveryId" = one."deliveryId" and run.resend = one.resend
-      where one."finishedAt" > coalesce(failed.at, ${pausedAt})
+      where one."startedAt" > coalesce(failed.at, ${pausedAt})
         and (one.resend = 0 or run."deliveryId" is not null)
         and (one."finishedAt" <= ${endedAt} or not route."wasTurnedOff")
       group by route."routeId"

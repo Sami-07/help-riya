@@ -4,6 +4,7 @@ import { outageMessageId } from "database/message";
 import { endOutageIfOver } from "database/outage";
 import { DELIVERY_QUEUE, type DeliveryJob } from "database/queue";
 import { queueRouteJob, secondsBetweenChecks } from "database/route";
+import { rules } from "database/rules";
 import { fromPrisma, type PgBoss } from "pg-boss";
 import { findRecovery } from "./recovery.ts";
 
@@ -148,7 +149,7 @@ async function openOrJoinOutage(
   const open = { appId, endedAt: null };
   const joined =
     (await tx.outage.findFirst({ where: open })) ??
-    (await goOnWithLast(tx, appId));
+    (await goOnWithLast(tx, id, appId));
   if (joined)
     return (await startsWaitAgain(tx, id, joined))
       ? tx.outage.update({
@@ -193,23 +194,34 @@ async function openOrJoinOutage(
 /**
  * An outage whose owner was told that the app is failing goes on when all that waited got stuck and the app fails again
  * before it took any event but those that the owner re-sent. As a new one it would send a second "failing" with only one
- * "working again" for both.
+ * "working again" for both. One that ended over a day ago, or before events of this sender got through, is a story of its
+ * own.
  */
-async function goOnWithLast(tx: Transaction, appId: string) {
+async function goOnWithLast(tx: Transaction, routeId: string, appId: string) {
+  const aDayAgo = new Date(Date.now() - rules.secondsBetweenReminders * 1000);
   const last = await tx.outage.findFirst({
-    where: { appId, endedAt: { not: null } },
+    where: { appId, endedAt: { gt: aDayAgo } },
     orderBy: { endedAt: "desc" },
     include: { messages: { select: { kind: true } } },
   });
   const told = last?.messages.map(({ kind }) => kind) ?? [];
   if (
-    !last ||
+    !last?.endedAt ||
     told.includes("working_again") ||
     !(told.includes("failing") || told.includes("stopped_trying"))
   )
     return null;
   const { recoveredAt, isGivenUp } = await findRecovery(tx, last);
-  if (recoveredAt || isGivenUp) return null;
+  const takenSince = await tx.try.findFirst({
+    where: {
+      routeId,
+      outcome: "success",
+      resend: 0,
+      startedAt: { gt: last.endedAt },
+    },
+    select: { id: true },
+  });
+  if (recoveredAt || isGivenUp || takenSince) return null;
   return tx.outage.update({ where: { id: last.id }, data: { endedAt: null } });
 }
 
@@ -230,15 +242,20 @@ async function startsWaitAgain(
     outcome: "success",
     startedAt: { gt: outage.waitsFrom },
   } as const;
-  const hasWaited = await tx.delivery.findFirst({
-    where: { routeId, ...waited },
-    select: { id: true },
+  const firstPause = await tx.routePause.findFirst({
+    where: { routeId, ...itsRun },
+    orderBy: { startedAt: "asc" },
   });
-  // After a Resume the app can take new events of this sender first. Those of the others say nothing about it.
+  // After a Resume the app can take new events of this sender first. Those of the others say nothing about it, nor do
+  // those from before this one began to fail.
   const taken =
-    (hasWaited &&
+    (firstPause &&
       (await tx.try.findFirst({
-        where: { routeId, ...isTaken },
+        where: {
+          routeId,
+          ...isTaken,
+          AND: { startedAt: { gt: firstPause.startedAt } },
+        },
         select: { id: true },
       }))) ??
     (await tx.delivery.findFirst({

@@ -221,6 +221,7 @@ Open Orders app in Catchup`,
       waited: 14,
       delivered: 14,
       stuck: 0,
+      waiting: 0,
       notSent: 0,
     }),
     label: "Resolved",
@@ -343,6 +344,7 @@ test("a paragraph that only some messages have is in the HTML too", async () => 
     waited: 31,
     delivered: 28,
     stuck: 2,
+    waiting: 0,
     notSent: 1,
   });
   const last =

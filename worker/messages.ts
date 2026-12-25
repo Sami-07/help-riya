@@ -208,8 +208,6 @@ async function findWorkingAgain(
     });
     const idsNow = (state: DeliveryState) =>
       theirStates.filter((one) => one.state === state).map(({ id }) => id);
-    // Then it is not known yet what became of them.
-    if (idsNow("waiting").length > 0) continue;
     const stuckNow = idsNow("stuck");
     // The last one to fail was turned off by the owner, and from then on nothing failed.
     const since =
@@ -225,6 +223,7 @@ async function findWorkingAgain(
         waited,
         delivered: delivered + idsNow("delivered").length,
         stuck: stuckNow.length,
+        waiting: idsNow("waiting").length,
         notSent:
           waited - delivered - stuck - waiting + idsNow("not_sent").length,
       }),

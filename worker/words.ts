@@ -81,14 +81,17 @@ export function workingAgainWords(
     waited: number;
     delivered: number;
     stuck: number;
+    /** Those that the owner has re-sent. */
+    waiting: number;
     notSent: number;
   },
 ) {
-  const { app, since, waited, delivered, stuck, notSent } = facts;
+  const { app, since, waited, delivered, stuck, waiting, notSent } = facts;
   const isWorking = `${app} is working again`;
   const counts = [
     `${String(delivered)} delivered`,
     stuck > 0 && `${String(stuck)} ${stuck === 1 ? "is" : "are"} stuck`,
+    waiting > 0 && `${String(waiting)} ${waiting === 1 ? "is" : "are"} waiting`,
     notSent > 0 &&
       `${String(notSent)} ${notSent === 1 ? "was" : "were"} not sent`,
   ]
@@ -104,9 +107,11 @@ export function workingAgainWords(
             ? "The 1 waiting event was delivered."
             : `All ${String(waited)} waiting events were delivered.`
           : `${counts}.`
-      }${stuck === 0 ? " Nothing needs you." : ""}`,
+      }${stuck === 0 && waiting === 0 ? " Nothing needs you." : ""}`,
       stuck > 0 &&
         `${stuck === 1 ? "The stuck event" : "Each stuck event"} failed ${times()} and we stopped trying. Re-send ${stuck === 1 ? "it" : "them"} in Catchup when the app is ready.`,
+      waiting > 0 &&
+        `You re-sent the waiting ${waiting === 1 ? "event" : "events"}.`,
       notSent > 0 &&
         "The events that were not sent came from a sender you turned off for this app.",
     ].filter((text) => text !== false),
