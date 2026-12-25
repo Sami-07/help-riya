@@ -2,5 +2,9 @@ instructions.md
 .claude/worktrees/
 .env*
 !.env.example
+!.env.development
 node_modules/
+.next/
+next-env.d.ts
+*.tsbuildinfo
 database/generated/

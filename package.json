@@ -8,7 +8,7 @@
   },
   "scripts": {
     "test": "docker compose up --detach --wait && vitest run",
-    "typecheck": "tsc",
+    "typecheck": "tsc && pnpm --filter dashboard run typecheck",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
@@ -19,6 +19,7 @@
     "@types/pg": "^8.23.1",
     "database": "workspace:*",
     "eslint": "^10.17.0",
+    "eslint-config-next": "16.5.3",
     "pg": "^8.23.1",
     "prettier": "3.10.3",
     "receiver": "workspace:*",

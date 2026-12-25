@@ -6,5 +6,6 @@ packages:
   - database
 allowBuilds:
   "@prisma/engines": true
+  core-js: false
   esbuild: true
   prisma: true

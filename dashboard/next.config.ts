@@ -1,0 +1,17 @@
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
+  // At its usual place it covers "Sign out".
+  devIndicators: { position: "bottom-right" },
+  // Without these two, "next dev" writes a notes file into this folder.
+  agentRules: false,
+  experimental: { agentUpgrade: false },
+  transpilePackages: ["database"],
+  turbopack: {
+    rules: {
+      "*.css": { loaders: ["@tailwindcss/turbopack"], as: "*.css" },
+    },
+  },
+};
+
+export default nextConfig;

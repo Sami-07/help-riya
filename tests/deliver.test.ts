@@ -140,9 +140,8 @@ test("the app gets the sender's headers and ours, and none of the connection's o
     "Content-Type": "application/json; charset=utf-8",
     "User-Agent": "Stripe/1.0 (+https://stripe.com/docs/webhooks)",
     "X-Custom": "a, b",
-    "Catchup-Event-Id": "made up by the sender",
   });
-  // The receiver's own server and fetch do not let these through, so they are put on the saved event.
+  // The receiver, its server or fetch do not let these through, so they are put on the saved event.
   const { event } = await onlyDelivery();
   const added = Object.entries({
     host: "hooks.trycatchup.cloud",
@@ -159,6 +158,7 @@ test("the app gets the sender's headers and ours, and none of the connection's o
     "x-real-ip": "203.0.113.7",
     "x-vercel-id": "bom1::abc",
     forwarded: "for=203.0.113.7",
+    "catchup-event-id": "made up by the sender",
   });
   await prisma.event.update({
     where: { id: event.id },
