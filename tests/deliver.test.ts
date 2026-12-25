@@ -321,7 +321,8 @@ test("an event that keeps failing gets 5 tries at the set gaps and is Stuck, and
   expect(requests).toHaveLength(5);
   secondsBetweenTries.forEach((gap, index) => {
     const waited = (requests[index + 1]?.at ?? 0) - (requests[index]?.at ?? 0);
-    expect(waited).toBeGreaterThanOrEqual(gap * 1000);
+    // Postgres times the gap, and its clock in Docker jumps by up to 200 ms against the clock of this machine.
+    expect(waited).toBeGreaterThanOrEqual(gap * 1000 - 250);
     expect(waited).toBeLessThan(gap * 1000 + 700);
   });
   const [bad, ...good] = (await events()).map(
