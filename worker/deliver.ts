@@ -118,12 +118,19 @@ async function startNormal(
   });
   if (!delivery) return null;
   const isPaused = route.state === "paused";
-  const wasNotSent = await closeOpenTry(
-    tx,
-    { deliveryId },
-    isPaused || delivery.triesLeft === 0 ? "" : " Sent again.",
-  );
-  const triesLeft = delivery.triesLeft + (wasNotSent ? 1 : 0);
+  const open = await tx.try.findFirst({ where: { deliveryId, outcome: null } });
+  const notSent = open && unsent.has(open.id) ? open : null;
+  // The route was paused after the open try started, so this is as a late failure: the catch-up passed it over.
+  const isLate = open !== null && open.pauseNumber !== route.pauseNumber;
+  const triesLeft = isLate
+    ? rules.triesPerDelivery
+    : delivery.triesLeft + (notSent ? 1 : 0);
+  if (open && (isPaused || !notSent))
+    await closeOpenTry(
+      tx,
+      open.id,
+      isPaused || triesLeft === 0 ? "" : " Sent again.",
+    );
   if (isPaused) {
     await hold(tx, deliveryId);
     return null;
@@ -145,10 +152,13 @@ async function startNormal(
     where: { id: deliveryId },
     data: { triesLeft: triesLeft - 1, nextTryAt: null },
   });
-  return openTry(tx, "normal", route, {
-    ...delivery,
-    triesLeft: triesLeft - 1,
-  });
+  return openTry(
+    tx,
+    "normal",
+    route,
+    { ...delivery, triesLeft: triesLeft - 1 },
+    notSent?.id,
+  );
 }
 
 async function startRouteStep(
@@ -171,13 +181,24 @@ async function startCheck(
   boss: PgBoss,
   route: Route,
 ) {
-  if (route.lastCheckedNumber !== null)
-    await closeOpenTry(
-      tx,
-      { delivery: { number: route.lastCheckedNumber }, kind: "check" },
-      "",
-    );
-  if (secondsPaused(route) >= rules.checkingStopsAfterSeconds) {
+  const open =
+    route.lastCheckedNumber === null
+      ? null
+      : await tx.try.findFirst({
+          where: {
+            delivery: { number: route.lastCheckedNumber },
+            kind: "check",
+            outcome: null,
+          },
+          include: { delivery: { include: TO_SEND } },
+        });
+  const stops = secondsPaused(route) >= rules.checkingStopsAfterSeconds;
+  if (open) {
+    if (unsent.has(open.id) && !stops)
+      return openTry(tx, "check", route, open.delivery, open.id);
+    await closeOpenTry(tx, open.id, "");
+  }
+  if (stops) {
     await tx.route.update({
       where: { id: route.id },
       data: { jobId: null, checkingStoppedAt: new Date() },
@@ -219,42 +240,42 @@ async function startCheck(
 /** A try is left open by a worker that stopped, or by a start that was saved without this worker hearing so. */
 async function closeOpenTry(
   tx: Prisma.TransactionClient,
-  where: Prisma.TryWhereInput,
+  id: string,
   whatNext: string,
 ) {
-  const open = await tx.try.findFirst({ where: { ...where, outcome: null } });
-  if (!open) return false;
-  if (unsent.has(open.id)) {
-    await tx.try.delete({ where: { id: open.id } });
-    return true;
-  }
   await tx.try.update({
-    where: { id: open.id },
+    where: { id },
     data: {
       outcome: "no_reply_recorded",
-      reason: `No reply recorded. Our worker restarted.${whatNext}`,
+      reason: unsent.has(id)
+        ? "Not sent. Our database did not answer."
+        : `No reply recorded. Our worker restarted.${whatNext}`,
     },
   });
-  return false;
 }
 
+/** Goes on with a try that was started and not sent, when there is one. */
 async function openTry(
   tx: Prisma.TransactionClient,
   kind: TryKind,
   route: Route,
   delivery: Prisma.DeliveryGetPayload<{ include: typeof TO_SEND }>,
+  notSentId?: string,
 ) {
   const { pauseNumber } = route;
-  const { id: tryId } = await tx.try.create({
-    data: {
-      deliveryId: delivery.id,
-      kind,
-      resend: delivery.resentAt.length,
-      pauseNumber,
-      startedAt: new Date(),
-    },
-    select: { id: true },
-  });
+  const start = { pauseNumber, startedAt: new Date() };
+  const select = { id: true };
+  const { id: tryId } = notSentId
+    ? await tx.try.update({ where: { id: notSentId }, data: start, select })
+    : await tx.try.create({
+        data: {
+          ...start,
+          deliveryId: delivery.id,
+          kind,
+          resend: delivery.resentAt.length,
+        },
+        select,
+      });
   unsent.add(tryId);
   return { tryId, kind, pauseNumber, delivery };
 }
