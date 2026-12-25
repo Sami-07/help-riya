@@ -1,0 +1,311 @@
+import type { findHomeTable } from "database/home-table";
+import {
+  clock,
+  fromTo,
+  howLong,
+  replyInWords,
+  time as timeOf,
+} from "database/words";
+import { cn } from "cn";
+import { ChevronRight } from "lucide-react";
+import Link from "next/link";
+import type { ReactNode } from "react";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+import { eventsHref } from "@/lib/events-address";
+import { homeHref } from "@/lib/home-address";
+
+type Table = Awaited<ReturnType<typeof findHomeTable>>;
+type App = Table["apps"][number];
+type Row = App["rows"][number];
+type Part = Row["parts"][number];
+type Day = Pick<Table, "from" | "to"> & { timeZone: string };
+
+const QUARTER_MS = 15 * 60_000;
+// Below this width of the table its columns do not fit beside each other, and a row stacks.
+const ROW =
+  "grid gap-x-3 px-3 @min-[52rem]:grid-cols-[7rem_minmax(10rem,1fr)_4rem_4.5rem_4rem_3.5rem_11rem] @min-[52rem]:items-center";
+const HATCHED =
+  "bg-[repeating-linear-gradient(135deg,var(--trouble)_0_3px,transparent_3px_7px)]";
+
+/** One group for each app and one row for each sender that goes to it: how its last 24 hours went. */
+export function HomeTable({
+  table: { from, to, apps },
+  timeZone,
+}: {
+  table: Table;
+  timeZone: string;
+}) {
+  const day = { from, to, timeZone };
+  const isPausedByOwner = apps.some(({ rows }) =>
+    rows.some(({ parts }) =>
+      parts.some(({ kind }) => kind === "paused_by_owner"),
+    ),
+  );
+  return (
+    <section className="space-y-3">
+      <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-1">
+        <h2 className="text-base font-semibold">Your apps, last 24 hours</h2>
+        <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+          <Key look="w-5 rounded-sm bg-track">delivering</Key>
+          <Key look="w-2 bg-warn">every delivery failed</Key>
+          {isPausedByOwner && (
+            <Key look={cn("w-5", HATCHED)}>paused by you</Key>
+          )}
+        </ul>
+      </div>
+      <p className="text-sm text-muted-foreground">
+        Counts the events that arrived in these 24 hours. Older ones that still
+        wait are not in it.
+      </p>
+      <div className="@container rounded-lg border text-sm">
+        <div className={cn(ROW, "border-b py-2 text-xs text-muted-foreground")}>
+          <div className="hidden @min-[52rem]:block">From</div>
+          <Axis day={day} />
+          <Cell>Arrived</Cell>
+          <Cell>Delivered</Cell>
+          <Cell>Waiting</Cell>
+          <Cell>Stuck</Cell>
+          <div className="hidden @min-[52rem]:block">Last reply</div>
+        </div>
+        <TooltipProvider>
+          {apps.map((app) => (
+            <AppRows key={app.id} app={app} day={day} />
+          ))}
+        </TooltipProvider>
+      </div>
+    </section>
+  );
+}
+
+function Key({ look, children }: { look: string; children: string }) {
+  return (
+    <li className="inline-flex items-center gap-1.5">
+      <span className={cn("h-3", look)} /> {children}
+    </li>
+  );
+}
+
+function Cell({
+  children,
+  tone,
+}: {
+  children: ReactNode;
+  tone?: string | undefined;
+}) {
+  return (
+    <div
+      className={cn("hidden text-right tabular-nums @min-[52rem]:block", tone)}
+    >
+      {children}
+    </div>
+  );
+}
+
+/** 00:00, 06:00, 12:00 and 18:00 on the owner's clock, except where one would run into an end of the bar. */
+function Axis({ day }: { day: Day }) {
+  const { from, to, timeZone } = day;
+  const quarters = Array.from(
+    { length: (to.getTime() - from.getTime()) / QUARTER_MS },
+    (_, index) =>
+      new Date((Math.ceil(from.getTime() / QUARTER_MS) + index) * QUARTER_MS),
+  );
+  const marks = quarters
+    .map((at) => ({ at, text: timeOf(at, timeZone), place: placeOf(at, day) }))
+    .filter(
+      ({ text, place }) =>
+        /^(00|06|12|18):00$/.test(text) && place > 6 && place < 84,
+    );
+  return (
+    <div className="relative h-4 font-mono">
+      {marks.map(({ at, text, place }) => (
+        <span
+          key={at.getTime()}
+          className="absolute -translate-x-1/2"
+          style={{ left: `${String(place)}%` }}
+        >
+          {text}
+        </span>
+      ))}
+      <span className="absolute right-0">now</span>
+    </div>
+  );
+}
+
+/** How far along the bar a moment is, in percent. */
+function placeOf(at: Date, { from, to }: Pick<Day, "from" | "to">) {
+  const [start, end] = [from.getTime(), to.getTime()];
+  const place = ((at.getTime() - start) / (end - start)) * 100;
+  return Math.min(100, Math.max(0, place));
+}
+
+const STATES = {
+  working: { dot: "bg-good-dot", text: "Working" },
+  failing: { dot: "bg-warn", text: "Failing" },
+  paused_by_owner: { dot: "bg-trouble", text: "Paused by you" },
+};
+
+function AppRows({ app, day }: { app: App; day: Day }) {
+  const { dot, text } = STATES[app.state];
+  return (
+    <div className="border-b last:border-b-0">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 bg-muted/40 px-3 py-2">
+        <span className="flex max-w-full min-w-0 items-center gap-3">
+          <span className={cn("size-2 shrink-0 rounded-full", dot)} />
+          <Link
+            href={`/apps/${app.id}`}
+            title={app.name}
+            className="truncate font-semibold hover:underline"
+          >
+            {app.name}
+          </Link>
+        </span>
+        <span className="text-muted-foreground">
+          {text}
+          {app.since && ` since ${clock(app.since, day.timeZone)}`}
+        </span>
+        {app.kind === "test_app" && (
+          <span className="text-xs text-muted-foreground">Test app</span>
+        )}
+        <span
+          title={app.url}
+          className="max-w-full min-w-0 truncate font-mono text-xs text-muted-foreground @min-[52rem]:ml-auto"
+        >
+          {app.url}
+        </span>
+      </div>
+      {app.rows.map((row) => (
+        <SenderRow key={row.sender.id} app={app} row={row} day={day} />
+      ))}
+      {app.rows.length === 0 && (
+        <p className="px-3 py-2 text-muted-foreground">
+          No sender is ticked for this app, so it gets no events.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function SenderRow({ app, row, day }: { app: App; row: Row; day: Day }) {
+  const { sender, parts, arrived, delivered, waiting, stuck, lastReply } = row;
+  const href = eventsHref({ app: app.id, sender: sender.id });
+  const reply =
+    lastReply &&
+    `${replyInWords(lastReply)}, ${clock(lastReply.finishedAt, day.timeZone)}`;
+  return (
+    <div className={cn(ROW, "relative gap-y-1.5 py-2 hover:bg-muted/30")}>
+      <div className="flex min-w-0 items-center gap-1">
+        <Link href={href} className="truncate after:absolute after:inset-0">
+          {sender.name}
+        </Link>
+        <Arrow className="@min-[52rem]:hidden" />
+      </div>
+      <div className="pointer-events-none relative h-5 overflow-hidden rounded-sm bg-track">
+        {parts.map((part) => (
+          <Mark
+            key={`${part.kind} ${String(part.startedAt.getTime())}`}
+            part={part}
+            day={day}
+            rowHref={href}
+          />
+        ))}
+      </div>
+      <Cell>{count(arrived)}</Cell>
+      <Cell>{count(delivered)}</Cell>
+      <Cell
+        tone={waiting > 0 ? "font-medium text-warn" : "text-muted-foreground"}
+      >
+        {count(waiting)}
+      </Cell>
+      <Cell
+        tone={
+          stuck > 0 ? "font-semibold text-trouble" : "text-muted-foreground"
+        }
+      >
+        {count(stuck)}
+      </Cell>
+      <div className="hidden items-center gap-1 text-xs text-muted-foreground @min-[52rem]:flex">
+        <span className="truncate">{reply}</span>
+        <Arrow />
+      </div>
+      <div className="text-xs text-muted-foreground @min-[52rem]:hidden">
+        <p>
+          {count(arrived)} arrived, {count(delivered)} delivered,{" "}
+          <span className={cn(waiting > 0 && "font-medium text-warn")}>
+            {count(waiting)} waiting
+          </span>
+          ,{" "}
+          <span className={cn(stuck > 0 && "font-semibold text-trouble")}>
+            {count(stuck)} stuck
+          </span>
+        </p>
+        {reply && <p className="truncate">Last reply: {reply}</p>}
+      </div>
+    </div>
+  );
+}
+
+const count = (number: number) => number.toLocaleString("en-IN");
+
+function Arrow({ className }: { className?: string }) {
+  return (
+    <ChevronRight
+      aria-hidden
+      className={cn(
+        "ml-auto size-4 shrink-0 text-muted-foreground/60",
+        className,
+      )}
+    />
+  );
+}
+
+/** A stretch of the bar that was not delivering. It is wide enough to hit, however short the stretch was. */
+function Mark({
+  part,
+  day,
+  rowHref,
+}: {
+  part: Part;
+  day: Day;
+  rowHref: string;
+}) {
+  const { startedAt, endedAt } = part;
+  const from = placeOf(startedAt, day);
+  const width = placeOf(endedAt ?? day.to, day) - from;
+  const isFailure = part.kind === "failing";
+  const title = isFailure ? "Every delivery failed" : "Paused by you";
+  const times = endedAt
+    ? fromTo(startedAt, endedAt, day.timeZone)
+    : `${clock(startedAt, day.timeZone)} to now`;
+  const lasted = howLong((endedAt ?? day.to).getTime() - startedAt.getTime());
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Link
+            href={isFailure ? homeHref({ outage: part.outageId }) : rowHref}
+            aria-label={`${title}, ${times}, ${lasted}`}
+            className={cn(
+              "pointer-events-auto absolute inset-y-0 [--least:0.25rem] @min-[52rem]:[--least:0.5rem]",
+              isFailure ? "z-10 bg-warn hover:brightness-110" : HATCHED,
+            )}
+            style={{
+              left: `min(${String(from)}%, 100% - var(--least))`,
+              width: `max(${String(width)}%, var(--least))`,
+            }}
+          />
+        }
+      />
+      <TooltipContent className="flex-col items-start gap-0.5">
+        <span className="font-medium">{title}</span>
+        <span>
+          {times}, {lasted}
+        </span>
+      </TooltipContent>
+    </Tooltip>
+  );
+}
