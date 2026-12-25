@@ -1,4 +1,5 @@
 import type { Outage, PrismaClient, TryOutcome } from "./generated/client.ts";
+import { findOutages, findResendable } from "./outage.ts";
 
 const DAY_MS = 86_400_000;
 
@@ -14,7 +15,7 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
   const from = new Date(to.getTime() - DAY_MS);
   const inTheDay = { OR: [{ endedAt: null }, { endedAt: { gt: from } }] };
   const stretch = { startedAt: true, endedAt: true };
-  const [apps, counts, stuckEvents, lastReplies] = await Promise.all([
+  const [apps, outages, counts, lastReplies] = await Promise.all([
     prisma.app.findMany({
       where: { accountId },
       orderBy: { id: "asc" },
@@ -52,16 +53,41 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
         },
       },
     }),
+    findOutagesWithStuck(prisma, accountId),
     countDeliveries(prisma, accountId, from),
-    countStuck(prisma, accountId),
     findLastReplies(prisma, accountId),
   ]);
   return {
     from,
     to,
     apps: apps.map(
-      ({ routes, outages, pausedByOwnerAt, ownerPauses, ...app }) => {
+      ({ routes, outages: [open], pausedByOwnerAt, ownerPauses, ...app }) => {
         const isFailing = routes.some(({ state }) => state === "paused");
+        const rows = routes.map(({ id: routeId, sender, pauses }) => {
+          const {
+            arrived = 0,
+            delivered = 0,
+            waiting = 0,
+            stuck = 0,
+          } = counts.find((one) => one.routeId === routeId) ?? {};
+          return {
+            sender,
+            parts: partsOf(pauses, ownerPauses, from),
+            arrived,
+            delivered,
+            waiting,
+            stuck,
+            /** The newest one, also when it is older than the 24 hours. */
+            lastReply: lastReplies.get(routeId) ?? null,
+          };
+        });
+        const marked = new Set(
+          rows.flatMap(({ parts }) =>
+            parts.flatMap((part) =>
+              part.kind === "failing" ? [part.outageId] : [],
+            ),
+          ),
+        );
         return {
           ...app,
           state: pausedByOwnerAt
@@ -71,25 +97,23 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
               : ("working" as const),
           since:
             pausedByOwnerAt ??
-            (isFailing ? (outages[0]?.failingSince ?? null) : null),
-          rows: routes.map(({ id: routeId, sender, pauses }) => {
-            const {
-              arrived = 0,
-              delivered = 0,
-              waiting = 0,
-            } = counts.find((one) => one.routeId === routeId) ?? {};
-            return {
-              sender,
-              parts: partsOf(pauses, ownerPauses, from),
-              arrived,
-              delivered,
-              waiting,
-              /** Also the ones that arrived before the 24 hours: they need her until she acts. */
-              stuck: stuckEvents.get(routeId) ?? 0,
-              /** The newest one, also when it is older than the 24 hours. */
-              lastReply: lastReplies.get(routeId) ?? null,
-            };
-          }),
+            (isFailing ? (open?.failingSince ?? null) : null),
+          /** Each failure that has a mark on a bar, the oldest first, and what became of the events that waited in it. */
+          failures: outages
+            .filter(({ id }) => marked.has(id))
+            .map(({ id, overAt, pausesEndedAt, ...outage }) => ({
+              outageId: id,
+              startedAt: outage.startedAt,
+              /** Nothing is sent while its owner has the app paused, so it does not go on failing then. */
+              endedAt: overAt ?? pausesEndedAt ?? pausedByOwnerAt,
+              waited: outage.waited,
+              delivered: outage.delivered,
+              waiting: outage.waiting,
+              stuck: outage.stuck,
+              stillStuck: outage.stillStuck,
+            }))
+            .toReversed(),
+          rows,
         };
       },
     ),
@@ -132,6 +156,20 @@ function partsOf(pauses: Pause[], ownerPauses: Stretch[], from: Date) {
   );
 }
 
+async function findOutagesWithStuck(prisma: PrismaClient, accountId: string) {
+  const outages = await findOutages(prisma, accountId);
+  const resendable = await findResendable(
+    prisma,
+    outages.filter(({ stuck }) => stuck > 0).map(({ id }) => id),
+  );
+  return outages.map((outage) => ({
+    ...outage,
+    /** The record of an outage stays, so this tells whether its Stuck events still need her. */
+    stillStuck: resendable.filter(({ outageId }) => outageId === outage.id)
+      .length,
+  }));
+}
+
 function countDeliveries(prisma: PrismaClient, accountId: string, from: Date) {
   // Without "offset 0" Postgres may read every delivery there is, instead of looking up those of each event in the index.
   return prisma.$queryRaw<
@@ -140,26 +178,19 @@ function countDeliveries(prisma: PrismaClient, accountId: string, from: Date) {
       arrived: number;
       delivered: number;
       waiting: number;
+      stuck: number;
     }[]
   >`
     select delivery."routeId", count(*)::int as arrived,
       count(*) filter (where delivery.state = 'delivered')::int as delivered,
-      count(*) filter (where delivery.state = 'waiting')::int as waiting
+      count(*) filter (where delivery.state = 'waiting')::int as waiting,
+      count(*) filter (where delivery.state = 'stuck')::int as stuck
     from "Event" event
     cross join lateral (
       select "routeId", state from "Delivery" where "eventId" = event.id and state <> 'not_sent' offset 0
     ) delivery
     where event."accountId" = ${accountId}::uuid and event."receivedAt" >= ${from}
     group by delivery."routeId"`;
-}
-
-async function countStuck(prisma: PrismaClient, accountId: string) {
-  const counts = await prisma.$queryRaw<{ routeId: string; stuck: number }[]>`
-    select route.id as "routeId",
-      (select count(*) from "Delivery" where "routeId" = route.id and state = 'stuck')::int as stuck
-    from "App" app join "Route" route on route."appId" = app.id
-    where app."accountId" = ${accountId}::uuid and route."isOn"`;
-  return new Map(counts.map(({ routeId, stuck }) => [routeId, stuck]));
 }
 
 async function findLastReplies(prisma: PrismaClient, accountId: string) {

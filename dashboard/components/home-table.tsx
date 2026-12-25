@@ -27,6 +27,7 @@ type Table = Awaited<ReturnType<typeof findHomeTable>>;
 type App = Table["apps"][number];
 type Row = App["rows"][number];
 type Part = Row["parts"][number];
+type Failure = App["failures"][number];
 type Day = Pick<Table, "from" | "to"> & { timeZone: string };
 
 const QUARTER_MS = 15 * 60_000;
@@ -67,9 +68,8 @@ export function HomeTable({
         </ul>
       </div>
       <p className="text-sm text-muted-foreground">
-        Arrived, Delivered and Waiting count the events of these 24 hours, so an
-        older one can still be waiting. Stuck counts every stuck event, however
-        old.
+        The counts are of the events that arrived in these 24 hours. An older
+        one can still be waiting or stuck.
       </p>
       <div className="@container rounded-lg border text-sm">
         <div className={cn(ROW, "border-b py-2 text-xs text-muted-foreground")}>
@@ -205,6 +205,15 @@ function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
           {app.url}
         </span>
       </div>
+      {app.failures.length > 0 && (
+        <ul className="grid grid-cols-2 gap-1.5 px-3 pt-2 text-xs @min-[52rem]:flex @min-[52rem]:flex-wrap">
+          {app.failures.map((failure) => (
+            <li key={failure.outageId}>
+              <FailureLabel failure={failure} day={day} />
+            </li>
+          ))}
+        </ul>
+      )}
       {/* A phone has no pointer to hover the parts with, and their click opens the events. */}
       {pausesOver.map((part) => (
         <p
@@ -223,6 +232,49 @@ function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
         </p>
       )}
     </div>
+  );
+}
+
+/** The words of an amber mark, for all rows of its app. */
+function FailureLabel({ failure, day }: { failure: Failure; day: Day }) {
+  const { outageId, endedAt, waited, delivered, waiting, stuck, stillStuck } =
+    failure;
+  return (
+    <Link
+      href={homeHref({ outage: outageId })}
+      prefetch={false}
+      scroll={false}
+      className="block h-full rounded-md border px-2 py-1 hover:bg-muted/60"
+    >
+      <span className="block font-mono @min-[52rem]:inline">
+        {timesOf(failure, day)}
+      </span>{" "}
+      <span className="text-muted-foreground tabular-nums">
+        {count(waited)} waited
+        {!endedAt && ", still failing"}
+        {endedAt &&
+          waiting === 0 &&
+          stuck === 0 &&
+          (delivered === waited
+            ? ", all delivered"
+            : `, ${count(delivered)} delivered`)}
+        {endedAt && waiting > 0 && (
+          <>
+            , <span className="text-warn">{count(waiting)} waiting</span>
+          </>
+        )}
+        {endedAt && stuck > 0 && (
+          <>
+            ,{" "}
+            <span
+              className={cn(stillStuck > 0 && "font-semibold text-trouble")}
+            >
+              {count(stuck)} stuck
+            </span>
+          </>
+        )}
+      </span>
+    </Link>
   );
 }
 
@@ -317,7 +369,10 @@ function Arrow({ className }: { className?: string }) {
   );
 }
 
-const timesOf = ({ startedAt, endedAt }: Part, { timeZone }: Day) =>
+const timesOf = (
+  { startedAt, endedAt }: Pick<Part, "startedAt" | "endedAt">,
+  { timeZone }: Day,
+) =>
   endedAt
     ? fromTo(startedAt, endedAt, timeZone)
     : `${clock(startedAt, timeZone)} to now`;
