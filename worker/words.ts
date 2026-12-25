@@ -161,16 +161,23 @@ function lastReplyIs(reply: Reply | null) {
   if (!reply) return "";
   const { replyCode, reason, replyText } = reply;
   const code = `${String(replyCode)} ${STATUS_CODES[replyCode ?? 0] ?? ""}`;
-  const text = (replyText ?? "").replaceAll(/\s+/g, " ").trim();
-  const letters = Array.from(text);
-  const shown =
-    letters.length > REPLY_CHARACTERS_SHOWN
-      ? `${letters.slice(0, REPLY_CHARACTERS_SHOWN).join("")}…`
-      : text.replace(/\.$/, "");
+  const shown = cut(replyText ?? "");
   // The code of a web page tells nobody anything.
   const isReadable = shown !== "" && !shown.startsWith("<");
-  const inWords = reason ?? `${code.trim()}${isReadable ? `, ${shown}` : ""}`;
+  const inWords =
+    reason === null
+      ? `${code.trim()}${isReadable ? `, ${shown}` : ""}`
+      : cut(reason);
   return `Last reply from the app: ${inWords}.`;
+}
+
+/** One line of at most 100 characters, without the full stop that comes after it anyway. */
+function cut(text: string) {
+  const line = text.replaceAll(/\s+/g, " ").trim();
+  const letters = Array.from(line);
+  return letters.length > REPLY_CHARACTERS_SHOWN
+    ? `${letters.slice(0, REPLY_CHARACTERS_SHOWN).join("")}…`
+    : line.replace(/\.$/, "");
 }
 
 const lines = (...texts: string[]) =>

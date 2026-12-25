@@ -243,20 +243,23 @@ model Delivery {
 
 /// At most one per app is open. The unique index for that is only in the migration, written by hand.
 model Outage {
-  id          String       @id @default(uuid(7)) @db.Uuid
-  appId       String       @db.Uuid
-  app         App          @relation(fields: [appId], references: [id])
+  id           String       @id @default(uuid(7)) @db.Uuid
+  appId        String       @db.Uuid
+  app          App          @relation(fields: [appId], references: [id])
   /// When the first of the failures that led to the pause was sent.
-  startedAt   DateTime     @db.Timestamptz(3)
-  pausedAt    DateTime     @db.Timestamptz(3)
-  endedAt     DateTime?    @db.Timestamptz(3)
-  /// The owner's wait before the "failing" message counts from here: the first pause. A Resume after we had stopped trying
-  /// empties it, and the next pause sets it again.
-  waitsFrom   DateTime?    @db.Timestamptz(3)
-  routes      Route[]
-  deliveries  Delivery[]
-  earlierRuns EarlierRun[]
-  messages    Message[]
+  startedAt    DateTime     @db.Timestamptz(3)
+  pausedAt     DateTime     @db.Timestamptz(3)
+  endedAt      DateTime?    @db.Timestamptz(3)
+  /// The first of the failures that the messages and the app's page tell about. The same as `startedAt`, until `waitsFrom` is set again.
+  failingSince DateTime     @default(now()) @db.Timestamptz(3)
+  /// The owner's wait before the "failing" message counts from here: the first pause. A Resume after the owner's own pause
+  /// or after we had stopped trying empties it. The next pause sets it again, and so does one that comes after the app
+  /// had recovered, when its owner was told nothing yet.
+  waitsFrom    DateTime?    @db.Timestamptz(3)
+  routes       Route[]
+  deliveries   Delivery[]
+  earlierRuns  EarlierRun[]
+  messages     Message[]
 
   @@index([appId])
 }
@@ -297,7 +300,7 @@ model Message {
   outcome   MessageOutcome?
   /// Resend's own ID of the email.
   resendId  String?
-  /// Why Resend refused it. Empty when it gave no answer.
+  /// Why Resend refused it. Empty when it gave no answer. With an empty outcome it refused our key, and is asked again.
   refusal   String?
 
   @@index([accountId, createdAt])

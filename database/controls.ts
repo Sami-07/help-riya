@@ -61,7 +61,7 @@ export function resumeApp(
       data: { pausedByOwnerAt: null },
     });
     const at = new Date();
-    await waitAgainIfWeHadStopped(tx, appId);
+    await waitAgain(tx, app, routes);
     await tx.ownerPause.updateMany({
       where: { appId, endedAt: null },
       data: { endedAt: at },
@@ -79,13 +79,22 @@ export function resumeApp(
 }
 
 /** An app that is still failing after this starts its wait again and gets a new "failing" message. */
-async function waitAgainIfWeHadStopped(tx: Transaction, appId: string) {
+async function waitAgain(
+  tx: Transaction,
+  { id: appId, pausedByOwnerAt }: App,
+  routes: Route[],
+) {
   const outage = await tx.outage.findFirst({ where: { appId, endedAt: null } });
   if (!outage) return;
-  const told = await tx.message.findUnique({
+  const toldWeStopped = await tx.message.findUnique({
     where: { id: outageMessageId("stopped_trying", outage) },
   });
-  if (told)
+  const failing = routes.filter(({ state }) => state === "paused");
+  // Its message may not be saved yet.
+  const hasStopped =
+    failing.length > 0 &&
+    failing.every(({ checkingStoppedAt }) => checkingStoppedAt);
+  if (pausedByOwnerAt || toldWeStopped || hasStopped)
     await tx.outage.update({
       where: { id: outage.id },
       data: { waitsFrom: null },

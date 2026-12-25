@@ -6,6 +6,7 @@ export type {
   DeliveryState,
   Event,
   MessageKind,
+  Outage,
   Prisma,
   Route,
   SenderKind,

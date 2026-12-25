@@ -11,7 +11,8 @@ ALTER TABLE "App" ADD COLUMN     "toldOfStuckAt" TIMESTAMPTZ(3);
 ALTER TABLE "Delivery" ADD COLUMN     "toldAt" TIMESTAMPTZ(3);
 
 -- AlterTable
-ALTER TABLE "Outage" ADD COLUMN     "waitsFrom" TIMESTAMPTZ(3);
+ALTER TABLE "Outage" ADD COLUMN     "failingSince" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ADD COLUMN     "waitsFrom" TIMESTAMPTZ(3);
 
 -- CreateTable
 CREATE TABLE "Message" (
@@ -57,7 +58,7 @@ ALTER TABLE "Message" ADD CONSTRAINT "Message_outageId_fkey" FOREIGN KEY ("outag
 CREATE INDEX "Delivery_stuck_not_told" ON "Delivery"("appId") WHERE "state" = 'stuck' AND ("toldAt" IS NULL OR "toldAt" < "finishedAt");
 
 -- The outages that are there already get their wait too.
-UPDATE "Outage" SET "waitsFrom" = "pausedAt";
+UPDATE "Outage" SET "waitsFrom" = "pausedAt", "failingSince" = "startedAt";
 
 -- Clerk's test addresses, which no email reaches.
 UPDATE "Account" SET "hasRealInbox" = false WHERE "email" LIKE '%+clerk\_test@%';

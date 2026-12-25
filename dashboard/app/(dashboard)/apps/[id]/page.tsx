@@ -257,6 +257,8 @@ function Status({
   const failing = app.routes.filter((route) => route.state === "paused");
   const isPaused = state === "paused_by_owner";
   const hasStopped = hasStoppedTrying(app);
+  const aboutMessage =
+    state === "failing" && !hasStopped && describeMessage(message, timeZone);
   return (
     <section className="rounded-lg border p-3 text-sm">
       <h2 className="font-medium">
@@ -277,9 +279,7 @@ function Status({
             trying. {areSaved(waiting)}
           </p>
         )}
-        {state === "failing" && !hasStopped && message && (
-          <p>{describeMessage(message, timeZone)}</p>
-        )}
+        {aboutMessage && <p>{aboutMessage}</p>}
         {isPaused && (
           <p>
             We send it nothing until you press Resume. New events are saved.
@@ -397,10 +397,9 @@ function describeRoute(
 }
 
 /** When the owner of a failing app hears or heard about it. */
-function describeMessage(
-  { dueAt, sentAt, isEmailed }: NonNullable<FailingMessage>,
-  timeZone: string | null,
-) {
+function describeMessage(message: FailingMessage, timeZone: string | null) {
+  if (!message) return null;
+  const { dueAt, sentAt, isEmailed } = message;
   if (sentAt)
     return `We ${isEmailed ? "emailed you" : "posted a message here"} ${happenedAt(sentAt, timeZone)}.`;
   // It goes out at the next look, a few seconds from now.

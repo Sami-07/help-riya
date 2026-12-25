@@ -1,5 +1,11 @@
+import { isDeepStrictEqual } from "node:util";
 import { lockAccount } from "database/account";
-import type { createPrisma, MessageKind, Prisma } from "database/client";
+import type {
+  createPrisma,
+  MessageKind,
+  Outage,
+  Prisma,
+} from "database/client";
 import {
   countEmails,
   failingMessageDueAt,
@@ -69,7 +75,7 @@ function findAppsToLookAt(prisma: Database) {
     order by id`;
 }
 
-const findApp = (prisma: Database, id: string) =>
+const findApp = (prisma: Prisma.TransactionClient, id: string) =>
   prisma.app.findUnique({
     where: { id },
     include: {
@@ -95,7 +101,24 @@ const findApp = (prisma: Database, id: string) =>
     },
   });
 
-/** Says whether it saved one. What else is due can be different after that. */
+/** What decides which message is due. */
+const stateOf = (app: App | null) =>
+  app && {
+    pausedByOwnerAt: app.pausedByOwnerAt,
+    outages: app.outages.map(({ id, endedAt, waitsFrom }) => ({
+      id,
+      endedAt,
+      waitsFrom,
+    })),
+    routes: app.routes.map(({ id, state, outageId, checkingStoppedAt }) => ({
+      id,
+      state,
+      outageId,
+      checkingStoppedAt,
+    })),
+  };
+
+/** Says whether to look at the app again: it saved a message, or the app changed before it could. */
 async function saveNextDue(prisma: Database, appId: string) {
   const app = await findApp(prisma, appId);
   if (!app) return false;
@@ -111,13 +134,18 @@ async function saveNextDue(prisma: Database, appId: string) {
 
 function save(
   prisma: Database,
-  { id: appId, name, account }: App,
+  app: App,
   { id, kind, outageId, stuckDeliveryIds = [], words }: Due,
   createdAt: Date,
 ) {
+  const { id: appId, name, account } = app;
   return prisma.$transaction(async (tx) => {
-    // The emails of an account are counted one after another.
+    // The emails of an account are counted one after another, and its owner's buttons wait.
     await lockAccount(tx, account.id);
+    // A route that is paused again waits as well, to see whether the owner was told.
+    await tx.$queryRaw`select id from "Outage" where "appId" = ${appId}::uuid and "endedAt" is null for no key update`;
+    if (!isDeepStrictEqual(stateOf(await findApp(tx, appId)), stateOf(app)))
+      return true;
     // Another worker was faster.
     if (await isSaved(tx, id)) return false;
     const { count } = await countEmails(tx, account.id, createdAt);
@@ -166,17 +194,14 @@ async function findWorkingAgain(
     const over = await findOutage(prisma, app.accountId, outage.id);
     if (!over) continue;
     const { waited, delivered, stuck, waiting, events, lastReply } = over;
-    const lastFailedAt = lastReply?.at ?? outage.pausedAt;
-    const [since] = events
-      .flatMap(({ delivery }) =>
-        delivery.state === "delivered" ? (delivery.finishedAt ?? []) : [],
-      )
-      .filter((at) => at > lastFailedAt)
-      .toSorted((one, other) => one.getTime() - other.getTime());
-    if (!since) {
+    const recoveredAt = await findRecovery(prisma, outage);
+    if (!recoveredAt) {
       endedByOwner.add(outage.id);
       continue;
     }
+    // The last one to fail was turned off by the owner, and from then on nothing failed.
+    const since =
+      lastReply && lastReply.at > recoveredAt ? outage.endedAt : recoveredAt;
     return {
       id: outageMessageId("working_again", outage),
       kind: "working_again",
@@ -194,6 +219,25 @@ async function findWorkingAgain(
       }),
     };
   }
+}
+
+/** When the last of the senders that recovered got an event through after its own last failure. */
+async function findRecovery(prisma: Database, { id, pausedAt }: Outage) {
+  const [found] = await prisma.$queryRaw<{ at: Date | null }[]>`
+    with failed as (
+      select delivery."routeId", max(coalesce(one."finishedAt", one."startedAt")) as at
+      from "Delivery" delivery join "Try" one on one."deliveryId" = delivery.id
+      where delivery."outageId" = ${id}::uuid and one.outcome = 'failure' and (one."pausedRoute" or one.kind = 'check')
+      group by delivery."routeId"
+    ), recovered as (
+      select min(delivery."finishedAt") as at
+      from "Delivery" delivery left join failed on failed."routeId" = delivery."routeId"
+      where delivery."outageId" = ${id}::uuid and delivery.state = 'delivered'
+        and delivery."finishedAt" > coalesce(failed.at, ${pausedAt})
+      group by delivery."routeId"
+    )
+    select max(at) as at from recovered`;
+  return found?.at ?? null;
 }
 
 /** "Failing", "still failing" or "stopped trying": how the open outage goes on. */
@@ -215,7 +259,7 @@ async function findStillFailing(
     const open = await findOutage(prisma, app.accountId, outage.id);
     return {
       ...factsOf(app, now),
-      since: outage.startedAt,
+      since: outage.failingSince,
       waiting: (open?.events ?? [])
         .filter(({ delivery }) => delivery.state === "waiting")
         .map(({ sender }) => sender.name),
@@ -238,11 +282,11 @@ async function findStillFailing(
   const failing = await prisma.message.findUnique({ where: { id: failingId } });
   if (!failing) {
     if (failingMessageDueAt(app, outage.waitsFrom) > now) return;
-    const taken = await prisma.delivery.findFirst({
+    const taken = await prisma.try.findFirst({
       where: {
         routeId: { in: paused.map(({ id }) => id) },
-        state: "delivered",
-        finishedAt: { gt: outage.startedAt },
+        outcome: "success",
+        finishedAt: { gt: outage.failingSince },
       },
       select: { id: true },
     });
@@ -359,11 +403,14 @@ async function sendEmails(prisma: Database) {
     ],
   });
   const messages = await prisma.message.findMany({
-    where: askedLongAgo(),
+    where: { outcome: null },
     orderBy: { createdAt: "asc" },
     include: { account: true },
   });
+  // Those of one app go out in the order they were decided, so one without an answer holds the newer ones back.
+  const waitingApps = new Set<string>();
   for (const message of messages) {
+    if (waitingApps.has(message.appId)) continue;
     const where = { id: message.id };
     const isTooLate =
       secondsBetween(message.createdAt, new Date()) >
@@ -373,12 +420,23 @@ async function sendEmails(prisma: Database) {
       where: { ...where, ...askedLongAgo() },
       data: { askedAt: new Date() },
     });
-    if (count === 0) continue;
+    if (count === 0) {
+      waitingApps.add(message.appId);
+      continue;
+    }
     const answer = isTooLate
       ? { outcome: "refused" as const }
       : await askResend(message);
     // Resend cannot be reached now, so the rest waits for the next look.
     if (!answer) return;
+    // Our key is refused for all of them.
+    if (answer.outcome === null) {
+      await prisma.message.updateMany({
+        where: { outcome: null },
+        data: answer,
+      });
+      return;
+    }
     await prisma.message.update({ where, data: answer });
   }
 }

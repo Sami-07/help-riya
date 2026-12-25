@@ -97,7 +97,9 @@ function emailState({ outcome, refusal }: Message) {
         ? `Not emailed. Resend, our email service, refused it: “${refusal}”`
         : "Not emailed. Resend, our email service, did not answer.";
     case null:
-      return "The email is on its way.";
+      return refusal
+        ? `Not emailed yet. Resend, our email service, refuses our key: “${refusal}” The email goes out when we have repaired that.`
+        : "The email is on its way.";
     case "emailed":
       return null;
   }

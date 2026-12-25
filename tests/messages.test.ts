@@ -156,6 +156,17 @@ function inIndia(time: number, now: number) {
   return isToday ? clock : `${String(DAYS[then.getUTCDay()])} ${clock}`;
 }
 
+/** The app began to fail this much earlier than it did. */
+const beginEarlier = (appId: string, ms: number) =>
+  pool.query(
+    `with outage as (
+       update "Outage" set "startedAt" = "startedAt" - $2 * interval '1 ms', "failingSince" = "failingSince" - $2 * interval '1 ms',
+         "pausedAt" = "pausedAt" - $2 * interval '1 ms', "waitsFrom" = "waitsFrom" - $2 * interval '1 ms'
+       where "appId" = $1 and "endedAt" is null)
+     update "Route" set "pausedAt" = "pausedAt" - $2 * interval '1 ms' where "appId" = $1`,
+    [appId, ms],
+  );
+
 /** 3 days go by for the checks of the app, and the next one is the last. */
 async function stopChecking(owner: Awaited<ReturnType<typeof openAccount>>) {
   await pool.query(
@@ -169,7 +180,7 @@ async function stopChecking(owner: Awaited<ReturnType<typeof openAccount>>) {
   );
 }
 
-// These two run the schedule of the real worker. A minute of the owner's wait takes 2 seconds, and it looks every second.
+// These run the schedule of the real worker. A minute of the owner's wait takes 2 seconds, and it looks every second.
 const WAIT_MS = 2_000;
 const SHORT = {
   secondsBetweenTries: [0, 0, 0, 0],
@@ -177,8 +188,11 @@ const SHORT = {
   secondsPerMinuteOfWait: 2,
   secondsBetweenLooksForMessages: 1,
 } satisfies Partial<typeof rules>;
-// Long enough for another look.
+// Nothing is on its way when a worker is killed, and no check changes what waits.
+const NO_CHECKS = { ...SHORT, secondsBetweenChecks: 600 };
+// Long enough for another look, and for several.
 const A_WHILE_MS = 1_500;
+const SEVERAL_LOOKS_MS = 4_000;
 
 test("an app that fails for its wait gets one failing message, and one when it works again", async () => {
   const app = apps.add();
@@ -228,23 +242,136 @@ test("an app that fails for its wait gets one failing message, and one when it w
   ]);
 }, 30_000);
 
+test("the first stuck event sends an email at once, and the next one goes out a day later with the count", async () => {
+  const app = apps.add();
+  app.answer = ({ body }) => ({
+    status: body.toString() === "bad" ? 422 : 200,
+    body: "No such order.",
+  });
+  const owner = await openAccount(app.url);
+  // A day between two of these messages takes 12 seconds.
+  await runWorker({
+    ...SHORT,
+    failuresInARowBeforePause: 100,
+    secondsBetweenStuckMessages: 12,
+  });
+  await owner.post("bad");
+  await until(async () => (await owner.page()).stuck === 1);
+  const stuckAt = Date.now();
+  await until(() => resend.sent.size === 1);
+  expect(Date.now() - stuckAt).toBeLessThan(3_000);
+  const first = await owner.lastMessage();
+  expect(first).toMatchObject({
+    kind: "stuck_events",
+    subject: "[Action needed] 1 event to Orders app is stuck",
+    body: `1 event to Orders app failed 5 times and we stopped trying. More events may get stuck after this one. We will not message you about them again for 24 hours. See the current list here.
+
+Last reply from the app: 422 Unprocessable Entity, No such order.
+
+The event is saved. Re-send it in Catchup when the app is ready.
+
+Open Orders app in Catchup`,
+  });
+
+  for (const body of ["bad", "good", "bad"]) await owner.post(body);
+  await until(async () => (await owner.page()).stuck === 3);
+  expect(await owner.messages()).toHaveLength(1);
+  await until(() => resend.sent.size === 2, 15_000);
+  const second = await owner.lastMessage();
+  expect(
+    Number(second.createdAt) - Number(first.createdAt),
+  ).toBeGreaterThanOrEqual(12_000);
+  expect(second.subject).toBe(
+    "[Action needed] 3 events to Orders app are stuck",
+  );
+  expect(second.body).toMatch(
+    /^3 events to Orders app are stuck\. Each failed 5 times and we stopped trying\. /,
+  );
+  // No new one got stuck in the next day.
+  await sleep(12_000 + SEVERAL_LOOKS_MS);
+  expect(await owner.messages()).toHaveLength(2);
+  expect(resend.asks).toHaveLength(2);
+}, 60_000);
+
+test("two workers that find the same message at the same time store it once and ask Resend once", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openAccount(app.url);
+  resend.answersAfterMs = 3_000;
+  // The second worker looks while the first one is still saving, and again while Resend is still answering.
+  await pool.query(`
+    create function slow_message() returns trigger language plpgsql as $$ begin perform pg_sleep(2.5); return new; end $$;
+    create trigger slow before insert on "Message" for each row execute function slow_message()`);
+  const oneWaits = async () => {
+    const { rowCount } = await pool.query(
+      `select from pg_stat_activity where wait_event_type = 'Lock' and query like '%"Account"%'`,
+    );
+    return rowCount !== 0;
+  };
+  await runWorker(NO_CHECKS);
+  const second = await startWorker(databaseUrl, NO_CHECKS, resend.url);
+  try {
+    await owner.post();
+    // One waits for the other, so both found it.
+    await until(oneWaits);
+    await until(() => resend.asks.length > 0);
+    await sleep(3_000 + SEVERAL_LOOKS_MS);
+  } finally {
+    await second.stop();
+    await pool.query("drop function slow_message cascade");
+  }
+  expect(await owner.messages()).toHaveLength(1);
+  expect(resend.asks).toHaveLength(1);
+}, 40_000);
+
 test("a worker that dies after Resend took the email and before that was saved asks again with the same key and words", async () => {
   const app = apps.add();
   app.switch = "failing";
   const owner = await openAccount(app.url);
   resend.answersAfterMs = 60_000;
-  const first = await runWorker({ ...SHORT, secondsBetweenChecks: 600 });
+  const first = await runWorker(NO_CHECKS);
+  await owner.post("1");
+  await until(() => resend.asks.length === 1);
+  await first.kill();
+  expect(await owner.lastMessage()).toMatchObject({ outcome: null });
+
+  // One more is waiting by now, and Resend refuses the same key with other words.
+  await owner.post("2");
+  resend.answersAfterMs = 0;
+  await runWorker({ ...NO_CHECKS, askResendAgainAfterSeconds: 2 });
+  await until(async () => (await owner.lastMessage()).outcome === "emailed");
+  await sleep(SEVERAL_LOOKS_MS);
+  expect(resend.asks).toHaveLength(2);
+  expect(resend.asks[1]).toMatchObject({
+    key: resend.asks[0]?.key,
+    email: resend.asks[0]?.email,
+  });
+  expect(resend.sent.size).toBe(1);
+  expect(await owner.told()).toEqual([FAILING]);
+}, 40_000);
+
+test("the email of a worker that died is not asked for again while the first request can still be on its way", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openAccount(app.url);
+  resend.answersAfterMs = 60_000;
+  const first = await runWorker(NO_CHECKS);
   await owner.post("1");
   await until(() => resend.asks.length === 1);
   // One more is waiting by now, and Resend refuses the same key with other words.
   await owner.post("2");
   await owner.failing(2);
+  await until(async () => {
+    const { rowCount } = await pool.query(
+      "select from pgboss.job where name = 'deliveries' and state = 'active'",
+    );
+    return rowCount === 0;
+  });
   await first.kill();
   const left = await owner.lastMessage();
   expect(left).toMatchObject({ outcome: null });
 
   resend.answersAfterMs = 0;
-  // The first request can still be on its way.
   expect(await owner.lookAt(Number(left.createdAt) + 29 * SECOND)).toEqual([]);
   expect(resend.asks).toHaveLength(1);
   expect(await owner.lookAt(Number(left.createdAt) + 40 * SECOND)).toEqual([]);
@@ -259,9 +386,15 @@ test("a worker that dies after Resend took the email and before that was saved a
   expect(await owner.told()).toEqual([FAILING]);
 }, 30_000);
 
-test.each(["RESEND_API_KEY", "DASHBOARD_URL"])(
-  "the worker does not start without %s",
-  (name) => {
+test.each([
+  ["RESEND_API_KEY", "", "RESEND_API_KEY is not set"],
+  ["RESEND_API_KEY", "re_a\nb", "RESEND_API_KEY has a space in it"],
+  ["DASHBOARD_URL", "", "DASHBOARD_URL is not set"],
+  ["DASHBOARD_URL", "catchup.test", "DASHBOARD_URL is not a full address"],
+  ["DASHBOARD_URL", "localhost:3000", "DASHBOARD_URL is not a full address"],
+])(
+  "the worker does not start when %s is %j",
+  (name, value, problem) => {
     const { status, stderr } = spawnSync(process.execPath, ["main.ts"], {
       cwd: join(import.meta.dirname, "..", "worker"),
       env: {
@@ -270,13 +403,13 @@ test.each(["RESEND_API_KEY", "DASHBOARD_URL"])(
         RESEND_BASE_URL: NO_RESEND,
         RESEND_API_KEY: PLAYED_API_KEY,
         DASHBOARD_URL: "https://catchup.test",
-        [name]: "",
+        [name]: value,
       },
       encoding: "utf8",
       timeout: 10_000,
     });
     expect(status).not.toBe(0);
-    expect(stderr).toContain(`${name} is not set`);
+    expect(stderr).toContain(problem);
   },
   15_000,
 );
@@ -356,6 +489,38 @@ describe("looked for at the times that count", () => {
       expect(await owner.lookAt(first + 4 * DAY)).toEqual([WORKING_AGAIN]);
     }, 30_000);
 
+    test("a Resume that comes while we decide to say that we stopped trying is heard, and the wait starts again", async () => {
+      const app = apps.add();
+      app.switch = "failing";
+      const owner = await openAccount(app.url);
+      await owner.post();
+      await owner.failing();
+      await beginEarlier(owner.appId, 3 * DAY);
+      await stopChecking(owner);
+      const holder = await pool.connect();
+      try {
+        // The look has read the app and now waits to read which events are waiting. Resume reads no events.
+        await holder.query(`begin; lock table "Event"`);
+        const looks = look();
+        await until(async () => {
+          const { rowCount } = await pool.query(
+            `select from pg_stat_activity where wait_event_type = 'Lock' and query like '%"Event"%'`,
+          );
+          return rowCount !== 0;
+        });
+        await owner.resume();
+        await holder.query("commit");
+        await looks;
+      } finally {
+        holder.release();
+      }
+      await owner.failing();
+      expect(await owner.lookAt(Date.now())).toEqual([]);
+      expect(await owner.told()).toEqual([]);
+      const dueAt = Number((await owner.failingMessage())?.dueAt);
+      expect(await owner.lookAt(dueAt)).toEqual([FAILING]);
+    }, 30_000);
+
     test("the message after 3 days says so in the decided words", async () => {
       const app = apps.add();
       app.answer = () => ({ status: 503, body: "<html>Busy</html>" });
@@ -424,11 +589,10 @@ Open Orders app in Catchup`,
       expect(resend.sent.size).toBe(4);
     }, 30_000);
 
-    test("the first stuck event sends a message at once, and more of them send one a day later with the count", async () => {
+    test("the next message about stuck events comes a day after the last one, and only when new ones got stuck", async () => {
       const app = apps.add();
       app.answer = ({ body }) => ({
         status: body.toString() === "bad" ? 422 : 200,
-        body: "No such order.",
       });
       const owner = await openAccount(app.url);
       await runWorker({
@@ -438,32 +602,43 @@ Open Orders app in Catchup`,
       await owner.post("bad");
       await until(async () => (await owner.page()).stuck === 1);
       const stuckAt = Date.now();
-      expect(await owner.lookAt(stuckAt)).toHaveLength(1);
-      const first = await owner.lastMessage();
-      expect(first).toMatchObject({
-        kind: "stuck_events",
-        subject: "[Action needed] 1 event to Orders app is stuck",
-        body: `1 event to Orders app failed 5 times and we stopped trying. More events may get stuck after this one. We will not message you about them again for 24 hours. See the current list here.
-
-Last reply from the app: 422 Unprocessable Entity, No such order.
-
-The event is saved. Re-send it in Catchup when the app is ready.
-
-Open Orders app in Catchup`,
-      });
-
+      expect(await owner.lookAt(stuckAt)).toEqual([
+        "1 event to Orders app is stuck",
+      ]);
       for (const body of ["bad", "good", "bad"]) await owner.post(body);
       await until(async () => (await owner.page()).stuck === 3);
       expect(await owner.lookAt(stuckAt + DAY - 1)).toEqual([]);
       expect(await owner.lookAt(stuckAt + DAY)).toEqual([
         "3 events to Orders app are stuck",
       ]);
-      expect((await owner.lastMessage()).body).toMatch(
-        /^3 events to Orders app are stuck\. Each failed 5 times and we stopped trying\. /,
-      );
       // No new one got stuck in the next day.
       expect(await owner.lookAt(stuckAt + 2 * DAY)).toEqual([]);
       expect(await owner.lookAt(stuckAt + 9 * DAY)).toEqual([]);
+      expect(resend.sent.size).toBe(2);
+    }, 30_000);
+
+    test("the message after a wait of a minute says that we try every minute", async () => {
+      const app = apps.add();
+      app.answer = () => ({ status: 503, body: "Down for repairs." });
+      const owner = await openAccount(app.url);
+      // The checks come as often as they do for a real app.
+      await runWorker({ secondsBetweenTries: [0, 0, 0, 0] });
+      await owner.post();
+      const first = (await owner.failing()) + MINUTE;
+      expect(await owner.lookAt(first)).toEqual([FAILING]);
+      const { startedAt } = await owner.outage();
+      expect((await owner.lastMessage()).body).toBe(
+        `Orders app has failed every delivery since ${inIndia(Number(startedAt), first)}, for 1 minute now.
+
+1 event is waiting: 1 from Stripe.
+Last reply from the app: 503 Service Unavailable, Down for repairs.
+
+We are still trying every minute. When the app answers, we will send everything that is waiting. You do not need to re-send anything.
+
+We will email you when it is working again.
+
+Open Orders app in Catchup`,
+      );
     }, 30_000);
 
     test("stuck events that the working again message tells about are that day's stuck events message", async () => {
@@ -531,6 +706,38 @@ Open Orders app in Catchup`,
       expect(
         await findFailingMessage(prisma, other.accountId, owner.appId),
       ).toBeNull();
+    });
+
+    test("a last reply of more than 100 characters is cut there", async () => {
+      const upTo100 = `${"a".repeat(99)}🙂`;
+      for (const [reply, shown] of [
+        [upTo100, `${upTo100}.`],
+        [`${upTo100}b`, `${upTo100}….`],
+      ] as const) {
+        const app = apps.add();
+        app.answer = () => ({ status: 500, body: reply });
+        const owner = await openAccount(app.url);
+        await owner.post();
+        expect(await owner.lookAt((await owner.failing()) + MINUTE)).toEqual([
+          FAILING,
+        ]);
+        expect((await owner.lastMessage()).body.split("\n")).toContain(
+          `Last reply from the app: 500 Internal Server Error, ${shown}`,
+        );
+      }
+    });
+
+    test("a long error of the connection is cut short like a reply", async () => {
+      const app = apps.add();
+      const owner = await openAccount(app.url.replace("http:", "https:"));
+      await owner.post();
+      await owner.lookAt((await owner.failing()) + MINUTE);
+      const line = (await owner.lastMessage()).body
+        .split("\n")
+        .find((text) => text.startsWith("Last reply"));
+      expect(line).toMatch(
+        /^Last reply from the app: the request failed: .{80}…\.$/,
+      );
     });
 
     test("an outage that is over before the wait is up sends nothing, however often it happens", async () => {
@@ -685,6 +892,142 @@ Open Orders app in Catchup`,
       await owner.isOver();
       expect(await owner.lookAt(first + MINUTE)).toEqual([]);
       expect(await owner.lookAt(first + 2 * DAY)).toEqual([]);
+    });
+
+    test("the time that the owner had the app paused does not count, and its wait starts again after Resume", async () => {
+      const app = apps.add();
+      app.switch = "failing";
+      const owner = await openAccount(app.url);
+      await owner.post();
+      await owner.failing();
+      await beginEarlier(owner.appId, 20 * HOUR);
+      await owner.pause();
+      await owner.resume();
+      await owner.failing();
+      expect(await owner.lookAt(Date.now())).toEqual([]);
+      const dueAt = Number((await owner.failingMessage())?.dueAt);
+      expect(await owner.lookAt(dueAt - 1)).toEqual([]);
+      expect(await owner.lookAt(dueAt)).toEqual([FAILING]);
+      const { startedAt } = await prisma.try.findFirstOrThrow({
+        where: { kind: "normal" },
+        orderBy: { startedAt: "desc" },
+      });
+      expect((await owner.lastMessage()).body).toContain(
+        `Orders app has failed every delivery since ${inIndia(Number(startedAt), dueAt)}, for 1 minute now.`,
+      );
+      // The app's page says the same.
+      expect((await owner.page()).since).toEqual(startedAt);
+    });
+
+    test("an app that still fails after a pause that its owner made while it was failing gets a new failing message", async () => {
+      const app = apps.add();
+      app.switch = "failing";
+      const owner = await openAccount(app.url);
+      await owner.post();
+      const first = (await owner.failing()) + MINUTE;
+      expect(await owner.lookAt(first)).toEqual([FAILING]);
+      await owner.pause();
+      await owner.resume();
+      await owner.failing();
+      const dueAt = Number((await owner.failingMessage())?.dueAt);
+      expect(await owner.lookAt(dueAt - 1)).toEqual([]);
+      expect(await owner.lookAt(dueAt)).toEqual([FAILING]);
+      app.switch = "working";
+      await owner.tryNow();
+      await owner.isOver();
+      expect(await owner.lookAt(dueAt + MINUTE)).toEqual([WORKING_AGAIN]);
+      expect(await owner.lookAt(dueAt + 9 * DAY)).toEqual([]);
+    });
+
+    test("an app that takes events again and fails again before the wait is up starts its wait again", async () => {
+      const app = apps.add();
+      app.switch = "failing";
+      const owner = await openAccount(app.url);
+      for (const body of ["1", "2"]) await owner.post(body);
+      await owner.failing(2);
+      await beginEarlier(owner.appId, 40 * SECOND);
+      app.answer = ({ body }) => ({
+        status: body.toString() === "1" ? 200 : 500,
+      });
+      await owner.tryNow();
+      await until(
+        async () => ((await owner.page()).routes[0]?.pauseNumber ?? 0) >= 2,
+      );
+      expect((await owner.outage()).delivered).toBe(1);
+      const now = Date.now();
+      const dueAt = Number((await owner.failingMessage())?.dueAt);
+      expect(dueAt).toBeGreaterThan(now + 50 * SECOND);
+      expect(await owner.lookAt(dueAt - 1)).toEqual([]);
+      expect(await owner.lookAt(dueAt)).toEqual([FAILING]);
+      expect((await owner.lastMessage()).body).toContain(
+        `has failed every delivery since ${inIndia(Number((await owner.page()).since), dueAt)}, for 1 minute now.`,
+      );
+    });
+
+    test("a Resume of an app that still fails and took nothing in between does not start its wait again", async () => {
+      const app = apps.add();
+      app.switch = "failing";
+      const owner = await openAccount(app.url);
+      await owner.post();
+      await owner.failing();
+      await beginEarlier(owner.appId, MINUTE);
+      await owner.resume();
+      await owner.failing();
+      expect(await owner.lookAt(Date.now())).toEqual([FAILING]);
+      expect((await owner.page()).since).toEqual(
+        (await owner.outage()).startedAt,
+      );
+    });
+
+    test("a second sender that starts to fail later does not start the wait again", async () => {
+      const app = apps.add();
+      app.switch = "failing";
+      const owner = await openAccount(app.url, 5);
+      const postFromShopify = await owner.addPoster("shopify");
+      await owner.post();
+      await owner.failing();
+      await beginEarlier(owner.appId, 5 * MINUTE);
+      await postFromShopify();
+      await owner.failing(2, 2);
+      expect(await owner.lookAt(Date.now())).toEqual([
+        "Orders app is failing. 2 events are waiting",
+      ]);
+    });
+
+    test("an app that was failing for two senders is working again when one recovers and the owner turns the other one off", async () => {
+      const app = apps.add();
+      const failing = new Set(["from Stripe", "from Shopify"]);
+      app.answer = ({ body }) => ({
+        status: failing.has(body.toString()) ? 500 : 200,
+      });
+      const owner = await openAccount(app.url);
+      const postFromShopify = await owner.addPoster("shopify");
+      await owner.post("from Stripe");
+      await postFromShopify("from Shopify");
+      const first = (await owner.failing(2, 2)) + MINUTE;
+      expect(await owner.lookAt(first)).toEqual([
+        "Orders app is failing. 2 events are waiting",
+      ]);
+      failing.delete("from Stripe");
+      await owner.tryNow();
+      await owner.failing(1);
+      // Shopify fails once more, after Stripe has recovered.
+      const allAnswered = async () =>
+        (await prisma.try.count({ where: { outcome: null } })) === 0;
+      await until(allAnswered);
+      const tries = app.requests.length;
+      await owner.tryNow();
+      await until(() => app.requests.length > tries);
+      await until(allAnswered);
+      const endedAt = first + 5 * MINUTE;
+      await at(endedAt, () => owner.untick("Shopify"));
+      await owner.isOver();
+      expect(await owner.lookAt(first + 10 * MINUTE)).toEqual([
+        "Orders app is working again. 1 delivered, 1 was not sent",
+      ]);
+      expect((await owner.lastMessage()).body).toContain(
+        `Orders app is working again since ${inIndia(endedAt, first + 10 * MINUTE)}. 1 delivered, 1 was not sent.`,
+      );
     });
 
     test("an app that its owner paused gets a reminder after an hour and then once a day, until Resume", async () => {
@@ -931,6 +1274,64 @@ Open Orders app in Catchup`,
         expect(await owner.lastMessage()).toMatchObject({ outcome: "emailed" });
         expect(resend.asks).toHaveLength(3);
         expect(new Set(resend.asks.map(({ key }) => key)).size).toBe(1);
+      },
+    );
+
+    test("the messages about an app go out in their order, also when Resend did not answer for the first one", async () => {
+      const app = apps.add();
+      app.switch = "failing";
+      const owner = await openAccount(app.url);
+      resend.answer = () => ({ status: 503, body: {} });
+      await owner.post();
+      const first = (await owner.failing()) + MINUTE;
+      expect(await owner.lookAt(first)).toEqual([FAILING]);
+      resend.answer = undefined;
+      app.switch = "working";
+      await owner.tryNow();
+      await owner.isOver();
+      expect(await owner.lookAt(first + 10 * SECOND)).toEqual([WORKING_AGAIN]);
+      expect(resend.sent.size).toBe(0);
+      await owner.lookAt(first + 31 * SECOND);
+      expect(
+        [...resend.sent.values()].map(({ email }) => withoutLabel(email)),
+      ).toEqual([FAILING, WORKING_AGAIN]);
+    });
+
+    test.each([
+      [400, "validation_error", "API key is invalid"],
+      [401, "validation_error", "API key is invalid"],
+      [403, "suspended_api_key", "This key is suspended"],
+    ])(
+      "while Resend answers %i %s to our key the message says why it is not emailed, and it goes out once the key works",
+      async (status, name, message) => {
+        const app = apps.add();
+        app.switch = "failing";
+        const owner = await openAccount(app.url);
+        resend.answer = () => ({
+          status,
+          body: { statusCode: status, name, message },
+        });
+        const log = vi.spyOn(console, "error").mockReturnValue();
+        await owner.post();
+        const first = (await owner.failing()) + MINUTE;
+        expect(await owner.lookAt(first)).toEqual([FAILING]);
+        expect(await owner.lastMessage()).toMatchObject({
+          outcome: null,
+          refusal: message,
+        });
+        const logged = JSON.stringify(log.mock.calls);
+        log.mockRestore();
+        expect(logged).toContain("RESEND_API_KEY");
+        expect(logged).toContain(message);
+        expect(logged).not.toContain(PLAYED_API_KEY);
+
+        resend.answer = undefined;
+        await owner.lookAt(first + 31 * SECOND);
+        expect(await owner.lastMessage()).toMatchObject({
+          outcome: "emailed",
+          refusal: null,
+        });
+        expect(resend.sent.size).toBe(1);
       },
     );
 

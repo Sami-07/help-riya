@@ -1,5 +1,6 @@
 import { setDefaultAutoSelectFamilyAttemptTimeout } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
+import { findUrlProblem } from "database/app-url";
 import {
   connectionTo,
   createPrisma,
@@ -26,6 +27,11 @@ if (!connectionString) throw new Error("DIRECT_URL is not set");
 const schemas = schemasOf(connectionString);
 for (const name of ["RESEND_API_KEY", "DASHBOARD_URL"])
   if (!process.env[name]) throw new Error(`${name} is not set`);
+// Node puts the whole key into the error of each request when it cannot be a header.
+if (/\s/.test(process.env.RESEND_API_KEY ?? ""))
+  throw new Error("RESEND_API_KEY has a space in it");
+if (findUrlProblem(process.env.DASHBOARD_URL ?? ""))
+  throw new Error("DASHBOARD_URL is not a full address, with https://");
 
 // With the one connection for the signal these are 11 of the 15 that Supabase's session pooler allows.
 const pool = openPool(connectionString, {

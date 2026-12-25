@@ -14,7 +14,7 @@ type Message = Prisma.MessageGetPayload<{ include: { account: true } }>;
 
 /**
  * Asks Resend to send the email of a message. Asking again with the same message sends nothing new. Null means that
- * Resend gave no answer that counts, so it is to be asked again.
+ * Resend gave no answer that counts, so it is to be asked again. So does an outcome of null, when it refuses our key.
  */
 export async function askResend(message: Message) {
   try {
@@ -33,20 +33,32 @@ export async function askResend(message: Message) {
       Record<"id" | "name" | "message", string>
     >;
     if (reply.ok)
-      return { outcome: "emailed" as const, resendId: answer.id ?? null };
+      return {
+        outcome: "emailed" as const,
+        resendId: answer.id ?? null,
+        refusal: null,
+      };
     // An email with this key went out before, with other words in it.
     if (answer.name === "invalid_idempotent_request")
-      return { outcome: "emailed" as const };
+      return { outcome: "emailed" as const, refusal: null };
     if (
       reply.status >= 500 ||
       answer.name === "rate_limit_exceeded" ||
       answer.name === "concurrent_idempotent_requests"
     )
       throw new Error(`${String(reply.status)} ${answer.message ?? ""}`);
-    return {
-      outcome: "refused" as const,
-      refusal: answer.message ?? String(reply.status),
-    };
+    const refusal = answer.message ?? String(reply.status);
+    // A wrong key is also answered with 400 and 403, which have other reasons too.
+    if (
+      reply.status === 401 ||
+      /api[ _]key/i.test(`${answer.name ?? ""} ${refusal}`)
+    ) {
+      console.error(
+        `RESEND_API_KEY does not work, so no email goes out. Resend says: ${refusal}`,
+      );
+      return { outcome: null, refusal };
+    }
+    return { outcome: "refused" as const, refusal };
   } catch (error) {
     console.error("Resend did not take an email, asking again later:", error);
     return null;
