@@ -327,7 +327,7 @@ model Outage {
   startedAt    DateTime     @db.Timestamptz(3)
   pausedAt     DateTime     @db.Timestamptz(3)
   endedAt      DateTime?    @db.Timestamptz(3)
-  /// The first of the failures that the messages and the app's page tell about. The same as `startedAt`, until `waitsFrom` is set again.
+  /// Not used any more: every page and message tells an outage from `startedAt`.
   failingSince DateTime     @default(now()) @db.Timestamptz(3)
   /// The owner's wait before the "failing" message counts from here: the first pause. A Resume after the owner's own pause
   /// or after we had stopped trying empties it. The next pause sets it again, and so does one that comes after the app

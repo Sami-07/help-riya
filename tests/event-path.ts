@@ -105,11 +105,15 @@ const NAMES = {
 };
 
 /** An account with one sender whose events go to each of the given URLs. */
-export async function sendTo(urls: string[], kind: SenderKind = "stripe") {
+export async function sendTo(
+  urls: string[],
+  kind: SenderKind = "stripe",
+  hasRealInbox = true,
+) {
   const account = await createAccount(prisma, {
     clerkUserId: `user_${randomUUID()}`,
     email: "riya@shop.in",
-    hasRealInbox: true,
+    hasRealInbox,
   });
   const addPoster = async (kind: SenderKind) => {
     const { token } = await addSender(prisma, {

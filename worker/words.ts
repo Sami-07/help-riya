@@ -21,11 +21,16 @@ type Failure = Facts & {
   waiting: string[];
   lastReply: Reply | null;
 };
-type Checked = Failure & { secondsBetweenChecks: number };
+type Checked = Failure & {
+  secondsBetweenChecks: number;
+  stillTried: string[];
+  /** The senders that we have stopped trying while we still try the others. */
+  stopped: string[];
+};
 
 /**
  * `onlyFrom` names the senders that fail while the others get through. `tookSome` is for an app that took a delivery of
- * the failing senders after the first of the failures.
+ * the failing senders after the first of the failures. With `joinedLater` one of them began to fail after the app did.
  */
 export function failingWords(
   facts: Checked & {
@@ -33,17 +38,18 @@ export function failingWords(
     tookSome: boolean;
     /** Empty unless code was merged shortly before the app began to fail. */
     codeLine: string;
+    joinedLater: boolean;
   },
 ) {
-  const { app, since, now, waiting, onlyFrom, tookSome } = facts;
-  const from =
-    onlyFrom.length > 0
-      ? ` from ${new Intl.ListFormat("en-GB").format(onlyFrom)}`
-      : "";
+  const { app, since, now, waiting, onlyFrom, tookSome, joinedLater } = facts;
+  const from = onlyFrom.length > 0 ? ` from ${list(onlyFrom)}` : "";
+  const time = `since ${clock(since, facts)}, for ${howLong(since, now)} now.`;
   return {
     subject: `[Action needed] ${app} is failing. ${areWaiting(waiting)}`,
     paragraphs: [
-      `${app} has failed ${tookSome ? "deliveries" : "every delivery"}${from} since ${clock(since, facts)}, for ${howLong(since, now)} now.`,
+      from && joinedLater
+        ? `${app} has been failing ${time} Right now it fails deliveries${from}.`
+        : `${app} has failed ${tookSome ? "deliveries" : "every delivery"}${from} ${time}`,
       lines(
         `${areWaiting(waiting)}${waiting.length > 0 ? `: ${bySender(waiting)}` : ""}.`,
         lastReplyIs(facts.lastReply),
@@ -85,14 +91,17 @@ export function workingAgainWords(
     waited: number;
     delivered: number;
     stuck: number;
+    /** Those that the owner has re-sent. */
+    waiting: number;
     notSent: number;
   },
 ) {
-  const { app, since, waited, delivered, stuck, notSent } = facts;
+  const { app, since, waited, delivered, stuck, waiting, notSent } = facts;
   const isWorking = `${app} is working again`;
   const counts = [
     `${String(delivered)} delivered`,
     stuck > 0 && `${String(stuck)} ${stuck === 1 ? "is" : "are"} stuck`,
+    waiting > 0 && `${String(waiting)} ${waiting === 1 ? "is" : "are"} waiting`,
     notSent > 0 &&
       `${String(notSent)} ${notSent === 1 ? "was" : "were"} not sent`,
   ]
@@ -108,9 +117,11 @@ export function workingAgainWords(
             ? "The 1 waiting event was delivered."
             : `All ${String(waited)} waiting events were delivered.`
           : `${counts}.`
-      }${stuck === 0 ? " Nothing needs you." : ""}`,
+      }${stuck === 0 && waiting === 0 ? " Nothing needs you." : ""}`,
       stuck > 0 &&
         `${stuck === 1 ? "The stuck event" : "Each stuck event"} failed ${times()} and we stopped trying. Re-send ${stuck === 1 ? "it" : "them"} in Catchup when the app is ready.`,
+      waiting > 0 &&
+        `You re-sent the waiting ${waiting === 1 ? "event" : "events"}.`,
       notSent > 0 &&
         "The events that were not sent came from a sender you turned off for this app.",
     ].filter((text) => text !== false),
@@ -156,9 +167,23 @@ export function pausedByOwnerWords(
   };
 }
 
-function weGoOn({ secondsBetweenChecks, hasRealInbox }: Checked) {
+function weGoOn({
+  secondsBetweenChecks,
+  stillTried,
+  stopped,
+  hasRealInbox,
+}: Checked) {
+  const [tried, from] =
+    stopped.length > 0
+      ? [` ${list(stillTried)}`, ` from ${list(stillTried)}`]
+      : ["", ""];
   return [
-    `We are still trying every ${every(secondsBetweenChecks)}. When the app answers, we will send everything that is waiting. You do not need to re-send anything.`,
+    `We are still trying${tried} every ${every(secondsBetweenChecks)}. When the app answers, we will send everything that is waiting${from}. You do not need to re-send anything.`,
+    ...(stopped.length > 0
+      ? [
+          `We have stopped trying ${list(stopped)}. ${stopped.length === 1 ? "Its" : "Their"} events are saved. Press Resume when the app is fixed.`,
+        ]
+      : []),
     `We will ${hasRealInbox ? "email you" : "post a message here"} when it is working again.`,
   ];
 }
@@ -168,11 +193,9 @@ function lastReplyIs(reply: Reply | null) {
   const { replyCode, reason, replyText } = reply;
   const code = `${String(replyCode)} ${STATUS_CODES[replyCode ?? 0] ?? ""}`;
   const shown = cut(replyText ?? "");
-  // The code of a web page tells nobody anything.
-  const isReadable = shown !== "" && !shown.startsWith("<");
   const inWords =
     reason === null
-      ? `${code.trim()}${isReadable ? `, ${shown}` : ""}`
+      ? `${code.trim()}${shown === "" ? "" : `, ${shown}`}`
       : cut(reason);
   return `Last reply from the app: ${inWords}.`;
 }
@@ -188,6 +211,9 @@ function cut(text: string) {
 
 const lines = (...texts: string[]) =>
   texts.filter((text) => text !== "").join("\n");
+
+const list = (senders: string[]) =>
+  new Intl.ListFormat("en-GB").format(senders);
 
 const many = (events: number) =>
   `${String(events)} event${events === 1 ? "" : "s"}`;

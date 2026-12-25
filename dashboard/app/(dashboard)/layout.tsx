@@ -17,14 +17,12 @@ export default keepLastGood(async function DashboardLayout({
   children: ReactNode;
 }) {
   const { id: accountId, email } = await getAccount();
-  const [{ senders, apps }, status] = await Promise.all([
-    getSendersAndApps(),
-    // No page goes away because this one line could not be read.
-    findStatusLine(prisma, accountId).catch((error: unknown) => {
-      console.error("The status line could not be read:", error);
-      return null;
-    }),
-  ]);
+  // No page waits for this one line, or goes away because it could not be read.
+  const status = findStatusLine(prisma, accountId).catch((error: unknown) => {
+    console.error("The status line could not be read:", error);
+    return null;
+  });
+  const { senders, apps } = await getSendersAndApps();
   return (
     <div className="min-h-screen md:grid md:grid-cols-[13rem_minmax(0,1fr)]">
       <SaveTimeZone />
@@ -80,7 +78,7 @@ export default keepLastGood(async function DashboardLayout({
       <div className="min-w-0">
         <KeepReading>
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-2 text-sm empty:hidden">
-            {status && <StatusLine {...status} />}
+            <StatusLine status={status} />
           </div>
           <main className="p-4">{children}</main>
         </KeepReading>

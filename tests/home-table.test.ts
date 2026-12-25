@@ -234,7 +234,7 @@ test("a mark begins at its sender's own first failed try, also when the outage o
   await owner.finished();
 }, 30_000);
 
-test("an app that takes an event again and then fails on has a second mark, from when its page says it is failing since", async () => {
+test("an app that takes an event again and then fails on has a second mark, from the first of its new failures", async () => {
   const app = apps.add();
   app.switch = "failing";
   const owner = await openHome(app.url);
@@ -249,17 +249,26 @@ test("an app that takes an event again and then fails on has a second mark, from
   await expect.poll(async () => (await route()).pauseNumber, POLL).toBe(2);
 
   const { pausedAt, pauseEndedAt } = await route();
-  const page = await findApp(prisma, owner.accountId, owner.appId);
   const { open } = await owner.outagesOf(app.url);
-  expect(Number(page?.since)).toBeGreaterThan(Number(open?.startedAt));
-  expect(Number(pausedAt) - Number(page?.since)).toBeGreaterThan(1_000);
+  const failedAgainAt = await prisma.try.findFirstOrThrow({
+    where: {
+      kind: "normal",
+      outcome: "failure",
+      startedAt: { gt: pauseEndedAt ?? undefined },
+    },
+    orderBy: { startedAt: "asc" },
+  });
+  expect(Number(pausedAt) - Number(failedAgainAt.startedAt)).toBeGreaterThan(
+    1_000,
+  );
   const failing = { kind: "failing", outageId: open?.id };
   const parts = [
     { ...failing, startedAt: open?.startedAt, endedAt: pauseEndedAt },
-    { ...failing, startedAt: page?.since, endedAt: null },
+    { ...failing, startedAt: failedAgainAt.startedAt, endedAt: null },
   ];
+  // It is still the same outage, so the app has been failing since its start.
   expect((await owner.table()).apps).toMatchObject([
-    { state: "failing", since: page?.since, rows: [{ parts }] },
+    { state: "failing", since: open?.startedAt, rows: [{ parts }] },
   ]);
 
   // A third pause and a Resume change what the outage tells, not where the marks before them begin.
@@ -716,6 +725,8 @@ test("Not sent is in no count, a sender turned off has no row, and Stuck and Wai
   const { senderId } = (await owner.routesTo(app.url))[0] ?? {};
   await owner.untick(senderId ?? "");
   expect(await counts()).toEqual([shopify]);
+  // Its stuck event still needs her, so the app did not go without a failed delivery.
+  expect((await owner.table()).apps).toMatchObject([{ hasStuck: true }]);
   await owner.tick(senderId ?? "");
   expect(await counts()).toEqual([
     ["Stripe", { arrived: 2, delivered: 1, waiting: 0, stuck: 1 }],

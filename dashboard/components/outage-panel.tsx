@@ -9,7 +9,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { tryAppNow } from "@/lib/actions";
-import { SHOWN_AT_A_TIME } from "@/lib/events-address";
+import { eventsHref, SHOWN_AT_A_TIME } from "@/lib/events-address";
 import { homeHref } from "@/lib/home-address";
 import { when } from "@/lib/when";
 import { CodeNote } from "./code-note";
@@ -38,7 +38,7 @@ export function OutagePanel({
     | Pick<ComponentProps<typeof TryNowButton>, "isBeingTried" | "lastReplyAt">
     | undefined;
 }) {
-  const { id, app, overAt, events, customers, stuck, resendable } = outage;
+  const { id, app, overAt, events, customers, resendable } = outage;
   const left = outage.waited - events.length;
   return (
     <SidePanel closeHref={homeHref({ app: onPageOfApp })}>
@@ -62,8 +62,8 @@ export function OutagePanel({
           <Stat label="Delivered" value={outage.delivered} />
           <Stat
             label="Stuck"
-            value={stuck}
-            className={resendable.length > 0 ? "text-trouble" : undefined}
+            value={outage.stuck}
+            className={outage.stillStuck > 0 ? "text-trouble" : undefined}
           />
           <Stat
             label="Customers"
@@ -88,18 +88,17 @@ export function OutagePanel({
           )}
         </div>
         <div className="flex flex-wrap gap-2 empty:hidden">
-          {resendable.length > 0 && (
-            <ResendSelected
-              number={resendable.length}
-              selection={{
-                filters: { state: "stuck", appId: app.id },
-                eventIds: resendable,
-              }}
-              size="default"
-            >
-              Re-send {resendable.length.toLocaleString("en-IN")} stuck
-            </ResendSelected>
-          )}
+          {/* Always here, so that its answer stays when nothing is left to re-send. */}
+          <ResendSelected
+            number={resendable.length}
+            selection={{
+              filters: { state: "stuck", appId: app.id },
+              eventIds: resendable,
+            }}
+            size="default"
+          >
+            Re-send {resendable.length.toLocaleString("en-IN")} stuck
+          </ResendSelected>
           {tryNow && (
             <TryNowButton
               isBeingTried={tryNow.isBeingTried}
@@ -126,7 +125,17 @@ export function OutagePanel({
           ))}
         </ol>
         <section>
-          <h3 className="mb-1 font-medium">Events</h3>
+          <div className="mb-1 flex flex-wrap items-baseline justify-between gap-x-3">
+            <h3 className="font-medium">Events</h3>
+            <Link
+              href={eventsHref({ outage: id, app: app.id })}
+              prefetch={false}
+              className="inline-flex items-center gap-1.5 text-xs underline underline-offset-2"
+            >
+              {outage.openAll}
+              <LinkSpinner />
+            </Link>
+          </div>
           <ul className="divide-y border-y text-xs">
             {events.map((event) => (
               <li key={event.id}>

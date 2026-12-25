@@ -2,10 +2,12 @@
 SET statement_timeout = 0;
 
 -- The new column needs the table for itself for a moment, and every save waits behind it. So it gives up at once when the
--- table is not free, and tries again a second later.
-CREATE OR REPLACE PROCEDURE "add_delivery_received_at"() LANGUAGE plpgsql SET lock_timeout = '200ms' AS $$
+-- table is not free, and tries again a second later. Each fifth try waits longer, because Postgres stops its own clean-up
+-- of the table only for somebody who has waited for 1 second.
+CREATE OR REPLACE PROCEDURE "add_delivery_received_at"() LANGUAGE plpgsql AS $$
 BEGIN
   FOR attempt IN 1..60 LOOP
+    PERFORM set_config('lock_timeout', CASE WHEN attempt % 5 = 0 THEN '1500ms' ELSE '200ms' END, true);
     BEGIN
       ALTER TABLE "Delivery" ADD COLUMN IF NOT EXISTS "receivedAt" TIMESTAMPTZ(3);
       RETURN;

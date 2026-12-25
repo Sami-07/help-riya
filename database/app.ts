@@ -94,7 +94,7 @@ export async function findApp(
     ownerPauses: [ownerPause],
     ...own
   } = app;
-  const hasNotAnswered = lastOutage !== null && lastOutage.overAt === null;
+  const hasNotAnswered = lastOutage !== null && lastOutage.worksSince === null;
   // An ID begins with the time at which it was made.
   const addedAt = parseInt(appId.replace("-", "").slice(0, 12), 16);
   return {
@@ -105,7 +105,7 @@ export async function findApp(
     since:
       app.pausedByOwnerAt ??
       (failing.length > 0 || hasNotAnswered
-        ? (lastOutage?.failingSince ?? null)
+        ? (lastOutage?.startedAt ?? null)
         : null),
     /** Since when it answers: after its last outage or pause, or since it was added. */
     workingSince:
@@ -113,7 +113,7 @@ export async function findApp(
         ? new Date(
             Math.max(
               addedAt,
-              Number(lastOutage?.overAt ?? 0),
+              Number(lastOutage?.worksSince ?? 0),
               Number(ownerPause?.endedAt ?? 0),
             ),
           )

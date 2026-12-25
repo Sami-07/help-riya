@@ -963,8 +963,14 @@ test.each([
         await until(async () => !(await owner.page()).routes[0]?.isOn);
         // Off already, and what is still to be cleared is not told as saved for a Resume.
         const page = await owner.page();
-        expect(page).toMatchObject({ waiting: 3, held: 0 });
+        expect(page).toMatchObject({
+          waiting: 3,
+          held: 0,
+          since: null,
+          workingSince: page.routes[0]?.turnedOffAt,
+        });
         expect(isSendingAgain(page)).toBe(false);
+        expect((await outages()).open).toMatchObject({ waited: 3, waiting: 3 });
         await saving.query("rollback");
       }
       await unticked;
@@ -977,6 +983,7 @@ test.each([
     const sends = app.requests.length;
     if (way === "the worker does the rest") {
       expect((await owner.page()).waiting).toBe(3);
+      expect((await outages()).open).toMatchObject({ waited: 3, waiting: 3 });
       await runWorker();
     }
     await until(async () => (await outages()).open === null);
@@ -1465,6 +1472,68 @@ test("events are accepted without a wait and counted while the database update r
   expect(wrong).toBe(0);
 }, 180_000);
 
+test("the database update gets through while Postgres cleans the tables up, and holds a save up for 1.5 seconds at most", async () => {
+  const owner = await openAppPage(apps.add().url);
+  await owner.post();
+  // As it was before the update. The receiver of today needs the column itself.
+  await pool.query(`
+    alter table "Delivery" drop column "receivedAt";
+    alter table "Delivery" add column "receivedAt" timestamptz(3)`);
+  await pool.query(
+    "delete from _prisma_migrations where migration_name like any($1)",
+    [["%_failed_tries", "%_delivery_received_at_%"]],
+  );
+  // The lock of the clean-up. It goes when somebody has waited for it for 1 second, as Postgres sees to by itself.
+  const cleanUp = async (table: string) => {
+    const cleaner = await pool.connect();
+    await cleaner.query(
+      `begin; lock table "${table}" in share update exclusive mode`,
+    );
+    return async () => {
+      try {
+        await until(async () => {
+          const { rowCount } = await pool.query(
+            `select from pg_locks where relation = $1::regclass and mode = 'AccessExclusiveLock'
+              and waitstart < clock_timestamp() - interval '1 second'`,
+            [`"${table}"`],
+          );
+          return rowCount !== 0;
+        }, 90_000);
+      } finally {
+        await cleaner.query("rollback");
+        cleaner.release();
+      }
+    };
+  };
+  const ends = [await cleanUp("Try"), await cleanUp("Delivery")];
+  const updated = new AbortController();
+  let accepted = 1;
+  let longest = 0;
+  const posting = (async () => {
+    while (!updated.signal.aborted) {
+      const postedAt = performance.now();
+      await owner.post();
+      longest = Math.max(longest, performance.now() - postedAt);
+      accepted += 1;
+    }
+  })();
+  const updating = promisify(exec)("pnpm --filter database run migrate", {
+    env: { ...process.env, DIRECT_URL: databaseUrl, DO_NOT_TRACK: "1" },
+  }).finally(() => {
+    updated.abort();
+  });
+  const results = await Promise.allSettled([
+    updating,
+    posting,
+    ...ends.map((end) => end()),
+  ]);
+  for (const result of results)
+    if (result.status === "rejected") throw result.reason;
+  expect(longest).toBeGreaterThan(900);
+  expect(longest).toBeLessThan(2_000);
+  expect((await owner.page()).last24Hours.arrived).toBe(accepted);
+}, 180_000);
+
 test("the page counts only what came in for its own app", async () => {
   const [app, other] = [apps.add(), apps.add()];
   const owner = await openAppPage(app.url, other.url);
@@ -1937,6 +2006,51 @@ test("an event that is being saved while its failing sender is unticked is count
   expect(await outages()).toMatchObject({
     last24Hours: [{ waited: 2, waiting: 0, delivered: 0, stuck: 0 }],
   });
+});
+
+test.each(["the only one", "one of two"])(
+  "the page says Working as soon as the failing sender is unticked, also while an event of it is on its way (%s)",
+  async (senders) => {
+    const { app, owner, outages, outage } = await openFailingApp(3, {
+      secondsBetweenChecks: 1,
+    });
+    if (senders === "one of two") await owner.addPoster("shopify");
+    app.answer = () => ({ status: 500, afterMs: 3_000 });
+    await until(() => app.open === 1);
+    await owner.untick();
+    const page = await owner.page();
+    expect((await outages()).open).toMatchObject({ id: outage.id });
+    const turnedOffAt = page.routes[0]?.turnedOffAt ?? new Date(0);
+    expect(page).toMatchObject({
+      state: "working",
+      since: null,
+      workingSince: turnedOffAt,
+      waiting: 1,
+    });
+    expect(isSendingAgain(page)).toBe(false);
+    expect(tellState(page, "Asia/Kolkata")).toBe(
+      `Working since ${when(turnedOffAt, "Asia/Kolkata")}.`,
+    );
+    await until(async () => (await outages()).open === null);
+  },
+);
+
+test("Failing since stays the first failed try when the app is paused by hand, resumed and fails again in the same outage", async () => {
+  const { app, owner, outages, outage } = await openFailingApp(1);
+  const zone = "Asia/Kolkata";
+  await owner.pause();
+  await sleep(1_100);
+  const before = app.requests.length;
+  await owner.resume();
+  expect((await owner.page()).since).toEqual(outage.startedAt);
+  await until(() => app.requests.length > before);
+  await owner.failing();
+  const page = await owner.page();
+  expect((await outages()).open).toMatchObject({ id: outage.id });
+  expect(page.since).toEqual(outage.startedAt);
+  expect(tellState(page, zone)).toBe(
+    `Failing since ${when(outage.startedAt, zone)}. We try again every minute.`,
+  );
 });
 
 test("unticking a sender whose events are going out again ends the outage", async () => {

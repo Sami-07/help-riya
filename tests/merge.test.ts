@@ -597,13 +597,13 @@ test("when GitHub told us about the repository only shortly before, or after, th
   await link("riya-shop/orders");
   expect(await codeLine()).toEqual({
     form: "not_known",
-    line: "GitHub first told us about this repository after this started, so we don't know what was merged before.",
+    line: "GitHub first told us about a push to this repository after this started, so we don't know what was merged before.",
     earlier: [],
   });
   await link("riya-shop/analytics");
   expect(await codeLine()).toEqual({
     form: "not_known",
-    line: "GitHub first told us about this repository 3 hours before this started. No code was merged in between.",
+    line: "GitHub first told us about a push to this repository 3 hours before this started. No code was merged in between.",
     earlier: [],
   });
 });
@@ -623,7 +623,7 @@ test("a repository that GitHub sent no push about does not read as one with no m
   moveClockTo(3 * HOUR_MS);
   await hearOf(post);
   expect(await codeLine()).toMatchObject({
-    line: "GitHub first told us about this repository 3 hours before this started. No code was merged in between.",
+    line: "GitHub first told us about a push to this repository 3 hours before this started. No code was merged in between.",
   });
 });
 
@@ -738,6 +738,28 @@ test("an old event does not take a name back from the repository that has it now
   ]);
 });
 
+test("a renamed repository gets its new name from its own event, also when one with its old name came first", async () => {
+  const { accountId, post } = await sendTo([apps.add().url], "github");
+  await ping(post, asOf(5 * HOUR_MS, 1, "riya-shop/orders"));
+  await ping(post, asOf(3 * HOUR_MS, 9, "riya-shop/orders"));
+  await ping(post, asOf(4 * HOUR_MS, 1, "riya-shop/orders-api"));
+  expect(await repositoriesOf(accountId)).toEqual([
+    "riya-shop/orders",
+    "riya-shop/orders-api",
+  ]);
+});
+
+test("a repository first seen under a name that another one has now gets its new name from its own event", async () => {
+  const { accountId, post } = await sendTo([apps.add().url], "github");
+  await ping(post, asOf(3 * HOUR_MS, 9, "riya-shop/orders"));
+  await ping(post, asOf(5 * HOUR_MS, 1, "riya-shop/orders"));
+  await ping(post, asOf(4 * HOUR_MS, 1, "riya-shop/orders-api"));
+  expect(await repositoriesOf(accountId)).toEqual([
+    "riya-shop/orders",
+    "riya-shop/orders-api",
+  ]);
+});
+
 test("a repository that is renamed while the first event of its new name's holder is being saved costs no event", async () => {
   const { accountId, post, events } = await sendTo([apps.add().url], "github");
   await postEvent(post, pushBody({ repository: "riya-shop/analytics" }));
@@ -812,9 +834,9 @@ test("when an app fails again after a Resume, every screen and the message still
   const read = () =>
     prisma.outage.findUniqueOrThrow({ where: { id: outage.id } });
   const worker = await runWorker();
-  await until(async () => (await read()).failingSince > outage.startedAt);
+  await until(async () => (await read()).waitsFrom !== null);
   await worker.stop();
-  const { failingSince, endedAt } = await read();
+  const { waitsFrom, endedAt } = await read();
   expect(endedAt).toBeNull();
 
   const line =
@@ -830,7 +852,7 @@ test("when an app fails again after a Resume, every screen and the message still
     50,
   );
   expect(panel?.code).toEqual({ form: "may_be_related", line, earlier: [] });
-  await lookForMessagesAt(failingSince.getTime() + HOUR_MS);
+  await lookForMessagesAt(Number(waitsFrom) + HOUR_MS);
   const [failing] = await messages();
   expect(failing?.kind).toBe("failing");
   expect(failing?.body).toContain(line);
@@ -1080,15 +1102,15 @@ test.each([
   [DAY_MS, "No code merged in the 24 hours before this."],
   [
     DAY_MS - 1,
-    "GitHub first told us about this repository 23 hours before this started. No code was merged in between.",
+    "GitHub first told us about a push to this repository 23 hours before this started. No code was merged in between.",
   ],
   [
     0,
-    "GitHub first told us about this repository less than a minute before this started. No code was merged in between.",
+    "GitHub first told us about a push to this repository less than a minute before this started. No code was merged in between.",
   ],
   [
     -1,
-    "GitHub first told us about this repository after this started, so we don't know what was merged before.",
+    "GitHub first told us about a push to this repository after this started, so we don't know what was merged before.",
   ],
 ])(
   "no merge in a repository known since %i ms before reads: %s",

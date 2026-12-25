@@ -1,7 +1,14 @@
 "use client";
 
 import type { Selection } from "database/resend";
-import { useState, useTransition, type ComponentProps } from "react";
+import {
+  createContext,
+  useContext,
+  useState,
+  useTransition,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import {
   Dialog,
   DialogClose,
@@ -21,6 +28,25 @@ type Question = Awaited<ReturnType<typeof countResendable>>;
 const list = new Intl.ListFormat("en-GB");
 const inIndia = (number: number) => number.toLocaleString("en-IN");
 
+const KeepNote = createContext<((note: string | undefined) => void) | null>(
+  null,
+);
+
+/** Keeps the answer to a re-send in view. The row with the button goes away once none of its events is stuck. */
+export function KeepResendNote({ children }: { children: ReactNode }) {
+  const [note, setNote] = useState<string>();
+  return (
+    <KeepNote value={setNote}>
+      {note && (
+        <p role="alert" className="text-sm text-trouble">
+          {note}
+        </p>
+      )}
+      {children}
+    </KeepNote>
+  );
+}
+
 /** Asks how many events go to each app, and then sends exactly those. */
 export function ResendSelected({
   number,
@@ -38,6 +64,7 @@ export function ResendSelected({
   const [problem, setProblem] = useState<string>();
   const [isCounting, startCounting] = useTransition();
   const [isSending, startSending] = useTransition();
+  const keepNote = useContext(KeepNote);
   const { apps = [], limit } = question ?? {};
   const asked = apps.reduce((sum, app) => sum + app.count, 0);
   const paused = apps.flatMap(({ app }) =>
@@ -51,6 +78,7 @@ export function ResendSelected({
   const ask = () => {
     startCounting(async () => {
       setProblem(undefined);
+      keepNote?.(undefined);
       try {
         setQuestion(await countResendable(selection));
         setIsOpen(true);
@@ -67,12 +95,14 @@ export function ResendSelected({
         const { deliveryIds, askedAt } = question;
         const resent = await resendDeliveries(deliveryIds, askedAt);
         onSent?.();
+        const note = `${inIndia(resent)} of ${inIndia(asked)} re-sent. The other ${inIndia(asked - resent)} had been re-sent already or had changed in the meantime.${aboutPaused}`;
         if (resent === asked) setIsOpen(false);
-        else {
+        else if (keepNote) {
+          setIsOpen(false);
+          keepNote(note);
+        } else {
           setQuestion(undefined);
-          setProblem(
-            `${inIndia(resent)} of ${inIndia(asked)} re-sent. The other ${inIndia(asked - resent)} had changed in the meantime.${aboutPaused}`,
-          );
+          setProblem(note);
         }
       } catch {
         setProblem(

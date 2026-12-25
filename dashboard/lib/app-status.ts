@@ -27,9 +27,7 @@ const tellSince = (at: Date | null, timeZone: string | null) =>
 /** What was held goes out, or nothing has shown yet that the app works again. */
 export const isSendingAgain = ({ state, workingSince, routes }: App) =>
   state === "working" &&
-  routes.some(({ isOn, isSendingAgain }) =>
-    workingSince ? isSendingAgain : isOn,
-  );
+  (!workingSince || routes.some(({ isSendingAgain }) => isSendingAgain));
 
 /** When we still try one of its senders, it is Failing. */
 export const hasStoppedTrying = ({ state, routes }: App) =>

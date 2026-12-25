@@ -99,15 +99,14 @@ async function nameRepository(
             ? `ID ${holder.id}`
             : `GitHub ID ${String(holder.githubId)}`,
         ),
-        namedAt,
       },
     });
-  const name = isTakenSince
-    ? {
-        fullName: oldName(fullName, `GitHub ID ${String(githubId)}`),
-        namedAt: holder.namedAt,
-      }
-    : { fullName, namedAt };
+  const name = {
+    fullName: isTakenSince
+      ? oldName(fullName, `GitHub ID ${String(githubId)}`)
+      : fullName,
+    namedAt,
+  };
   return current
     ? tx.repository.update({ where: { id: current.id }, data: name })
     : tx.repository.create({ data: { ...seen, ...name } });
@@ -226,7 +225,7 @@ export function tellCode(
   if (!newest && knownForMs < LOOK_BACK_MS)
     return {
       form: "not_known" as const,
-      line: `GitHub first told us about this repository ${knownForMs < 0 ? "after this started, so we don't know what was merged before." : `${span(knownForMs)} before this started. No code was merged in between.`}`,
+      line: `GitHub first told us about a push to this repository ${knownForMs < 0 ? "after this started, so we don't know what was merged before." : `${span(knownForMs)} before this started. No code was merged in between.`}`,
       earlier: [],
     };
   if (!newest)
