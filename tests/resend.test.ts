@@ -11,7 +11,7 @@ import { openQueue } from "database/open-queue";
 import { findOutage } from "database/outage";
 import { countResendable, resendDeliveries } from "database/resend";
 import { rules } from "database/rules";
-import { afterAll, expect, test } from "vitest";
+import { afterAll, expect, test, vi } from "vitest";
 import {
   apps,
   openJobs,
@@ -684,3 +684,36 @@ test("an old event that is re-sent during the catch-up is not in the outage when
     last24Hours: [{ waited: 3 }],
   });
 }, 30_000);
+
+test("the worker still sends when the dashboard goes silent while it saves a re-send", async () => {
+  const app = apps.add();
+  const { accountId, post, events, finished } = await sendTo([app.url]);
+  await runWorker();
+  await post("1");
+  await finished();
+  const [first] = await events();
+  // The route is locked by then, and nothing more is heard until the next event has been sent.
+  let endSilence: (error: Error) => void = () => undefined;
+  const silence = new Promise<never>((_, reject) => {
+    endSilence = reject;
+  });
+  const silent = vi.spyOn(boss, "insert").mockReturnValue(silence);
+  try {
+    const resending = expect(
+      resend(
+        accountId,
+        (first?.deliveries ?? []).map(({ id }) => id),
+      ),
+    ).rejects.toThrow();
+    await until(() => silent.mock.calls.length === 1);
+    await post("2");
+    // Without a limit on the silence the route stays locked for 5 seconds.
+    await until(() => app.requests.length === 2, 3_500);
+    endSilence(new Error("The dashboard is gone"));
+    await resending;
+  } finally {
+    silent.mockRestore();
+  }
+  // Nothing of the re-send was saved.
+  expect((await events())[0]?.deliveries).toEqual(first?.deliveries);
+}, 20_000);
