@@ -366,7 +366,7 @@ async function sendEmails(prisma: Database) {
     });
     if (count === 0) continue;
     const answer = isTooLate
-      ? { outcome: "refused" as const, refusal: "Resend did not answer" }
+      ? { outcome: "refused" as const }
       : await askResend(message);
     // Resend cannot be reached now, so the rest waits for the next look.
     if (!answer) return;
