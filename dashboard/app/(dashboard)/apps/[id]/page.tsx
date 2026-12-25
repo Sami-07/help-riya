@@ -75,7 +75,7 @@ export default keepLastGood(async function AppPage({
         </div>
         <Status
           app={app}
-          workingSince={outages[0]?.overAt}
+          lastOutage={outages[0]}
           message={failingMessage}
           timeZone={timeZone}
         />
@@ -215,6 +215,7 @@ export default keepLastGood(async function AppPage({
 
 type App = NonNullable<Awaited<ReturnType<typeof findApp>>>;
 type Route = App["routes"][number];
+type Outage = Awaited<ReturnType<typeof findOutages>>[number];
 type FailingMessage = Awaited<ReturnType<typeof findFailingMessage>>;
 
 const STATUS_OF = {
@@ -246,12 +247,12 @@ function Stat({
 
 function Status({
   app,
-  workingSince,
+  lastOutage,
   message,
   timeZone,
 }: {
   app: App;
-  workingSince: Date | null | undefined;
+  lastOutage: Outage | undefined;
   message: FailingMessage;
   timeZone: string | null;
 }) {
@@ -265,7 +266,7 @@ function Status({
     <section className="rounded-lg border p-3 text-sm">
       <h2 className="font-medium">
         {state === "working" ? (
-          <Working app={app} since={workingSince} timeZone={timeZone} />
+          <Working app={app} lastOutage={lastOutage} timeZone={timeZone} />
         ) : (
           <>
             {STATUS_OF[state]}
@@ -350,16 +351,20 @@ const hasStoppedTrying = ({ state, routes }: App) =>
 
 function Working({
   app: { routes, last24Hours },
-  since,
+  lastOutage,
   timeZone,
 }: {
   app: App;
-  since: Date | null | undefined;
+  lastOutage: Outage | undefined;
   timeZone: string | null;
 }) {
+  // She pressed Resume, and the app has not answered since.
+  if (lastOutage && !lastOutage.overAt)
+    return <StatusWord status="Trying again" />;
   if (routes.some(({ isSendingAgain }) => isSendingAgain))
     return <StatusWord status="Sending again" />;
-  if (since) return `Working since ${when(since, timeZone)}.`;
+  if (lastOutage?.overAt)
+    return `Working since ${when(lastOutage.overAt, timeZone)}.`;
   if (last24Hours.hasFailedTry) return "Working.";
   return "Working. No failed delivery in the last 24 hours.";
 }

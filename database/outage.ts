@@ -113,7 +113,8 @@ function tell(
     pausesEndedAt !== null &&
     ofRoutes.some(({ answeredAt }) => answeredAt) &&
     ofRoutes.every(
-      ({ answeredAt, isOn }) => answeredAt || !isOn || outage.endedAt,
+      ({ answeredAt, isTurnedOff }) =>
+        answeredAt || isTurnedOff || outage.endedAt,
     );
   const recoveredAt = hasAnswered
     ? latest(
@@ -132,6 +133,9 @@ function tell(
     pausesEndedAt,
     /** When the app answered again. Events that waited can still be on their way after that. */
     recoveredAt,
+    /** Every sender whose events were held got through again. Not so when the owner turned one off before that. */
+    isAllAnswered:
+      recoveredAt !== null && ofRoutes.every(({ answeredAt }) => answeredAt),
     /** The same, or the end of an outage in which it never answered again. */
     overAt,
     /** How long the app failed. */
@@ -154,15 +158,18 @@ function findAnswers(prisma: PrismaClient, outageIds: string[]) {
   return prisma.$queryRaw<
     {
       outageId: string;
-      isOn: boolean;
+      isTurnedOff: boolean;
       pauseEndedAt: Date | null;
       answeredAt: Date | null;
     }[]
   >`
-    select pause."outageId", route."isOn", pause."endedAt" as "pauseEndedAt", (
+    select pause."outageId", pause."endedAt" as "pauseEndedAt",
+      -- Its owner may have turned it on again since.
+      coalesce(route."turnedOffAt" >= pause."endedAt", false) as "isTurnedOff", (
       select min("finishedAt") from "Try"
       where "routeId" = route.id and outcome = 'success' and "finishedAt" >= pause."startedAt"
         and "finishedAt" <= coalesce(outage."endedAt", 'infinity')
+        and "finishedAt" <= case when route."turnedOffAt" >= pause."endedAt" then route."turnedOffAt" else 'infinity' end
         -- One that was on its way when the pause began says nothing about the app since.
         and (kind = 'check' or "finishedAt" >= pause."endedAt")
     ) as "answeredAt"

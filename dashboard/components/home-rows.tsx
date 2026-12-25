@@ -298,6 +298,7 @@ function Numbers({
 }: Pick<Handled, "waited" | "delivered" | "stuck" | "stillStuck"> & {
   waiting: number;
 }) {
+  const notSent = waited - delivered - waiting - stuck;
   return (
     <p className="flex flex-wrap gap-x-4 text-sm tabular-nums sm:pt-0.5">
       <span>{waited.toLocaleString("en-IN")} waited</span>
@@ -316,6 +317,7 @@ function Numbers({
           {stuck.toLocaleString("en-IN")} stuck
         </span>
       )}
+      {notSent > 0 && <span>{notSent.toLocaleString("en-IN")} not sent</span>}
     </p>
   );
 }

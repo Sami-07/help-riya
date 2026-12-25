@@ -79,7 +79,7 @@ export async function findHome(
         facts: [
           recoveredAt
             ? `Answers again since ${clock(recoveredAt, timeZone)}. We are sending what waited.`
-            : `We are sending what waited again since ${clock(pausesEndedAt, timeZone)}. We don't know yet if the app works.`,
+            : `Since ${clock(pausesEndedAt, timeZone)} we are sending again what waited. We don't know yet if the app works.`,
         ],
         outageId,
         waited,
@@ -229,14 +229,13 @@ async function findHandled(
   timeZone: string | null,
 ) {
   const ended = outages.filter(({ endedAt }) => endedAt).toReversed();
-  const [resendable, resumes] = await Promise.all([
+  const [resendable, presses] = await Promise.all([
     findResendable(
       prisma,
       ended.filter(({ stuck }) => stuck > 0).map(({ id }) => id),
     ),
     prisma.ownerRestart.findMany({
       where: {
-        button: "resume",
         appId: { in: apps.map(({ id }) => id) },
         at: {
           gte: new Date(
@@ -249,8 +248,8 @@ async function findHandled(
       },
     }),
   ]);
-  const isResumed = ({ appId, startedAt, endedAt }: (typeof ended)[number]) =>
-    resumes.some(
+  const hasPressed = ({ appId, startedAt, endedAt }: (typeof ended)[number]) =>
+    presses.some(
       (press) =>
         press.appId === appId &&
         press.at >= startedAt &&
@@ -289,13 +288,13 @@ async function findHandled(
         {
           kind: "recovered" as const,
           app: { id, name },
-          // It never took an event again when its owner turned the failing sender off.
-          status: last.recoveredAt
+          // One of its senders never got through again when its owner turned that one off.
+          status: last.isAllAnswered
             ? ("Recovered" as const)
             : ("Ended" as const),
-          /** No press of hers ended one of them. */
+          /** She pressed neither Resume nor Try now, and turned no sender off. */
           isWithoutYou: over.every(
-            (outage) => outage.recoveredAt && !isResumed(outage),
+            (outage) => outage.isAllAnswered && !hasPressed(outage),
           ),
           title: isOne
             ? `${name} failed for ${last.lasted}`
@@ -442,12 +441,13 @@ async function findStuck(prisma: PrismaClient, accountId: string, apps: App[]) {
   const rows = await Promise.all(
     apps.map(async ({ id, name, routes }) => {
       const isOn = (routeId: string) => routes.some(({ id }) => id === routeId);
-      const [stuck, left] = [true, false].map((on) =>
-        counts
-          .filter(({ appId, routeId }) => appId === id && isOn(routeId) === on)
-          .reduce((sum, { _count }) => sum + _count, 0),
-      );
-      if (!stuck) return [];
+      const its = counts.filter(({ appId }) => appId === id);
+      const sum = (some: typeof its) =>
+        some.reduce((total, { _count }) => total + _count, 0);
+      const stuck = sum(its.filter(({ routeId }) => isOn(routeId)));
+      if (stuck === 0) return [];
+      const left = sum(its) - stuck;
+      const isOneOff = its.filter(({ routeId }) => !isOn(routeId)).length === 1;
       const [{ events }, newest] = await Promise.all([
         findEvents(
           prisma,
@@ -482,11 +482,9 @@ async function findStuck(prisma: PrismaClient, accountId: string, apps: App[]) {
               ? `${failed} Last reply: ${replyInWords(lastReply)}.`
               : failed,
             // "Look at them first" lists these as well.
-            ...(left
+            ...(left > 0
               ? [
-                  left === 1
-                    ? "1 more is from a sender you turned off, so it can't be re-sent."
-                    : `${left.toLocaleString("en-IN")} more are from senders you turned off, so they can't be re-sent.`,
+                  `${left.toLocaleString("en-IN")} more ${left === 1 ? "is" : "are"} from ${isOneOff ? "a sender" : "senders"} you turned off, so ${left === 1 ? "it" : "they"} can't be re-sent until you turn ${isOneOff ? "the sender" : "them"} on again.`,
                 ]
               : []),
           ],
