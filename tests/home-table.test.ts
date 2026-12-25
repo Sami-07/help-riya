@@ -209,12 +209,15 @@ test("an app that failed 6 times has 6 marks, each with the times that Home tell
   expect(handled[0]?.outages.map(({ id }) => id)).toEqual(
     outages.map(({ id }) => id),
   );
-  const marks = outages.map(({ id, startedAt, recoveredAt }) => ({
+  const marks = outages.map(({ id, startedAt, pausesEndedAt }) => ({
     kind: "failing",
     outageId: id,
     startedAt,
-    endedAt: recoveredAt,
+    endedAt: pausesEndedAt,
   }));
+  // Home tells the time of the app's answer, and the mark ends with the pause, which that answer ended.
+  for (const { overAt, pausesEndedAt } of outages)
+    expect(Number(pausesEndedAt) - Number(overAt)).toBeLessThan(2_000);
   expect(marks).toHaveLength(6);
   expect((await owner.table()).apps).toMatchObject([
     { ...WORKING, rows: [{ parts: marks, arrived: 6, delivered: 6 }] },

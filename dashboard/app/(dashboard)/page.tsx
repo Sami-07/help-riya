@@ -60,7 +60,7 @@ export default keepLastGood(async function Home({
       )}
       <div className="mt-10 space-y-8">
         <HomeRows home={home} timeZone={timeZone} />
-        <HomeTable table={table} timeZone={timeZone} />
+        <HomeTable table={table} home={home} timeZone={timeZone} />
       </div>
       {outage && !event && (
         <OutagePanel

@@ -1,3 +1,4 @@
+import type { findHome } from "database/home";
 import type { findHomeTable } from "database/home-table";
 import {
   clock,
@@ -18,7 +19,9 @@ import {
 } from "@/components/ui/tooltip";
 import { eventsHref } from "@/lib/events-address";
 import { homeHref } from "@/lib/home-address";
+import { StatusDot, type Status } from "./status-word";
 
+type Home = Awaited<ReturnType<typeof findHome>>;
 type Table = Awaited<ReturnType<typeof findHomeTable>>;
 type App = Table["apps"][number];
 type Row = App["rows"][number];
@@ -35,11 +38,15 @@ const HATCHED =
 /** One group for each app and one row for each sender that goes to it: how its last 24 hours went. */
 export function HomeTable({
   table: { from, to, apps },
+  home,
   timeZone,
 }: {
   table: Table;
+  home: Home;
   timeZone: string;
 }) {
+  // Home's sentence above says that there are none.
+  if (apps.length === 0) return null;
   const day = { from, to, timeZone };
   const isPausedByOwner = apps.some(({ rows }) =>
     rows.some(({ parts }) =>
@@ -74,7 +81,12 @@ export function HomeTable({
         </div>
         <TooltipProvider>
           {apps.map((app) => (
-            <AppRows key={app.id} app={app} day={day} />
+            <AppRows
+              key={app.id}
+              app={app}
+              status={statusOf(app, home)}
+              day={day}
+            />
           ))}
         </TooltipProvider>
       </div>
@@ -143,19 +155,26 @@ function placeOf(at: Date, { from, to }: Pick<Day, "from" | "to">) {
   return Math.min(100, Math.max(0, place));
 }
 
-const STATES = {
-  working: { dot: "bg-good-dot", text: "Working" },
-  failing: { dot: "bg-warn", text: "Failing" },
-  paused_by_owner: { dot: "bg-trouble", text: "Paused by you" },
-};
+/** The same word as in the rows above the table. */
+function statusOf({ id, state }: App, home: Home): Status {
+  if (state === "paused_by_owner") return "Paused by you";
+  const kinds = [...home.needsYou, ...home.happeningNow]
+    .filter(({ app }) => app.id === id)
+    .map(({ kind }) => kind);
+  if (state === "failing")
+    return kinds.includes("stopped") && !kinds.includes("failing")
+      ? "Stopped trying"
+      : "Failing";
+  if (kinds.includes("trying_again")) return "Trying again";
+  return kinds.includes("sending_again") ? "Sending again" : "Working";
+}
 
-function AppRows({ app, day }: { app: App; day: Day }) {
-  const { dot, text } = STATES[app.state];
+function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
   return (
     <div className="border-b last:border-b-0">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 bg-muted/40 px-3 py-2">
         <span className="flex max-w-full min-w-0 items-center gap-3">
-          <span className={cn("size-2 shrink-0 rounded-full", dot)} />
+          <StatusDot status={status} />
           <Link
             href={`/apps/${app.id}`}
             title={app.name}
@@ -165,7 +184,8 @@ function AppRows({ app, day }: { app: App; day: Day }) {
           </Link>
         </span>
         <span className="text-muted-foreground">
-          {text}
+          {status}
+          {status === "Stopped trying" && ", failing"}
           {app.since && ` since ${clock(app.since, day.timeZone)}`}
         </span>
         {app.kind === "test_app" && (
