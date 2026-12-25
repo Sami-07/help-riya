@@ -27,6 +27,7 @@ const receiver = createReceiver(databaseUrl);
 let served: Awaited<ReturnType<typeof serve>>;
 export let apps: Awaited<ReturnType<typeof playApps>>;
 export let resend: Awaited<ReturnType<typeof playResend>>;
+let resendPort = 0;
 export let worker: Awaited<ReturnType<typeof startWorker>> | undefined;
 
 beforeAll(async () => {
@@ -56,7 +57,9 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   apps = await playApps();
-  resend = await playResend();
+  // At the same address in every test of a file, because the code that asks it reads the address only once.
+  resend = await playResend(resendPort);
+  resendPort = resend.port;
 });
 
 afterEach(async () => {
