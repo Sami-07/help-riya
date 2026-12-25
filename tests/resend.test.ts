@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { turnRouteOff, turnRouteOn } from "database/controls";
+import {
+  pauseApp,
+  resumeApp,
+  turnRouteOff,
+  turnRouteOn,
+} from "database/controls";
 import { findEvents, type EventFilters } from "database/events";
 import { openQueue } from "database/open-queue";
 import { findOutage } from "database/outage";
-import {
-  countResendable,
-  resendDeliveries,
-  resendSelected,
-} from "database/resend";
+import { countResendable, resendDeliveries } from "database/resend";
 import { rules } from "database/rules";
 import { afterAll, expect, test } from "vitest";
 import {
@@ -46,12 +47,14 @@ const askAndResend = async (
   accountId: string,
   filters: EventFilters = {},
   eventIds?: string[],
+  beforeThePress?: () => Promise<unknown>,
 ) => {
-  const selection = { filters, eventIds };
-  const { finishedUpTo } = await countResendable(prisma, accountId, selection);
-  return finishedUpTo
-    ? resendSelected(prisma, boss, accountId, selection, finishedUpTo)
-    : 0;
+  const { deliveryIds, askedAt } = await countResendable(prisma, accountId, {
+    filters,
+    eventIds,
+  });
+  await beforeThePress?.();
+  return resendDeliveries(prisma, boss, accountId, deliveryIds, askedAt);
 };
 
 // Fails one event alone without pausing its route, and quickly.
@@ -150,7 +153,7 @@ test("another account's event is never offered or re-sent", async () => {
   expect(theirs.requests).toHaveLength(1);
 });
 
-test("300 events are re-sent in one step, and each app gets each of them exactly once more", async () => {
+test("60 events to 5 apps, 300 deliveries, are re-sent in one step, and each app gets each event exactly once more", async () => {
   const five = Array.from({ length: 5 }, () => apps.add());
   const { accountId, post, finished } = await sendTo(
     five.map(({ url }) => url),
@@ -172,6 +175,36 @@ test("300 events are re-sent in one step, and each app gets each of them exactly
     expect([...times.values()]).toEqual(Array(60).fill(2));
   }
 }, 60_000);
+
+test("one re-send takes at most its limit, and the question says so", async () => {
+  const app = apps.add();
+  const { accountId, post, finished } = await sendTo([app.url]);
+  const limitOf = async (eventIds?: string[]) =>
+    (await countResendable(prisma, accountId, { filters: {}, eventIds })).limit;
+  await runWorker();
+  for (const body of ["1", "2", "3"]) {
+    await post(body);
+    await finished();
+  }
+  expect(await limitOf()).toBeNull();
+  const { deliveriesPerResend } = rules;
+  rules.deliveriesPerResend = 2;
+  try {
+    expect(await limitOf()).toBe(2);
+    expect(await counts(accountId)).toEqual([["Orders app", 2]]);
+    expect(await askAndResend(accountId)).toBe(2);
+  } finally {
+    rules.deliveriesPerResend = deliveriesPerResend;
+  }
+  await finished();
+  expect(app.requests.map(({ body }) => body.toString()).toSorted()).toEqual([
+    "1",
+    "1",
+    "2",
+    "2",
+    "3",
+  ]);
+});
 
 test("a re-send that needs longer than one save may take still gets everything out", async () => {
   const app = apps.add();
@@ -222,6 +255,61 @@ test("an event re-sent into a paused route waits with the held ones and goes out
   await finished();
   expect(sent()).toBe(2);
   expect((await routeTo(app.url)).state).toBe("sending");
+});
+
+test("a re-send into an app the owner paused is held until Resume, and the question says that the app is paused", async () => {
+  const [paused, other] = [apps.add(), apps.add()];
+  const { accountId, post, finished, events, routeTo } = await sendTo([
+    paused.url,
+    other.url,
+  ]);
+  await runWorker();
+  await post();
+  await finished();
+  const press = [
+    prisma,
+    boss,
+    accountId,
+    (await routeTo(paused.url)).appId,
+  ] as const;
+  const isPaused = async () =>
+    (await countResendable(prisma, accountId, { filters: {} })).apps.map(
+      ({ app }) => app.isPausedByOwner,
+    );
+  expect(await isPaused()).toEqual([false, false]);
+  await pauseApp(...press);
+  expect(await isPaused()).toEqual([true, false]);
+
+  expect(await askAndResend(accountId)).toBe(2);
+  await until(async () => (await openJobs()).length === 0);
+  expect(other.requests).toHaveLength(2);
+  expect(paused.requests).toHaveLength(1);
+  const [event] = await events();
+  expect(event?.deliveries).toMatchObject([
+    { state: "waiting", triesLeft: 5, tries: [{ resend: 0 }] },
+    { state: "delivered" },
+  ]);
+  expect(await routeTo(paused.url)).toMatchObject({ waiting: 1 });
+
+  await resumeApp(...press);
+  await finished();
+  expect(paused.requests).toHaveLength(2);
+});
+
+test("never more than 3 re-sends are open for each app", async () => {
+  const app = apps.add();
+  const { accountId, post, finished } = await sendTo([app.url]);
+  const first = await runWorker();
+  await Promise.all(Array.from({ length: 9 }, () => post()));
+  await finished();
+  await first.stop();
+  app.mostOpen = 0;
+  app.answer = () => ({ status: 200, afterMs: 1_000 });
+  expect(await askAndResend(accountId)).toBe(9);
+  await runWorker();
+  await finished();
+  expect(app.requests).toHaveLength(18);
+  expect(app.mostOpen).toBe(3);
 });
 
 test("a re-sent event goes out behind an older one that is due and ahead of a newer one", async () => {
@@ -300,27 +388,59 @@ test("a re-send of ticked events takes only what the filters show, and names eac
 test("a re-send of everything that matches takes nothing that finished after the question", async () => {
   const app = apps.add();
   const { accountId, post, finished, events } = await sendTo([app.url]);
+  const resends = async () =>
+    (await events()).map(({ deliveries: [one] }) => one?.resentAt.length);
   await runWorker();
   await post("asked about");
   await finished();
-  const selection = { filters: {} };
-  const { apps: asked, finishedUpTo } = await countResendable(
-    prisma,
-    accountId,
-    selection,
-  );
-  expect(asked).toMatchObject([{ count: 1 }]);
-  await post("later");
+  const later = await askAndResend(accountId, {}, undefined, async () => {
+    await post("later");
+    await finished();
+  });
+  expect(later).toBe(1);
   await finished();
-  if (!finishedUpTo) throw new Error("Nothing was offered");
+  expect(await resends()).toEqual([1, 0]);
+
+  const inAnotherTab = await askAndResend(
+    accountId,
+    {},
+    undefined,
+    async () => {
+      const [first] = await events();
+      await resend(accountId, [first?.deliveries[0]?.id ?? ""]);
+      await finished();
+    },
+  );
+  expect(inAnotherTab).toBe(1);
+  await finished();
+  expect(await resends()).toEqual([2, 1]);
+});
+
+test("a re-send takes nothing that the question did not count, also when a sender is ticked again in between", async () => {
+  const app = apps.add();
+  const { accountId, post, addPoster, finished, routesTo } = await sendTo([
+    app.url,
+  ]);
+  const postFromShopify = await addPoster("shopify");
+  await postFromShopify("turned off");
+  const [, shopify] = await routesTo(app.url);
+  const { appId = "", senderId = "" } = shopify ?? {};
+  await turnRouteOff(prisma, boss, accountId, appId, senderId);
+  await runWorker();
+  await post("asked about");
+  await finished();
+
+  expect(await counts(accountId)).toEqual([["Orders app", 1]]);
   expect(
-    await resendSelected(prisma, boss, accountId, selection, finishedUpTo),
+    await askAndResend(accountId, {}, undefined, () =>
+      turnRouteOn(prisma, boss, accountId, appId, senderId),
+    ),
   ).toBe(1);
   await finished();
-  const resends = (await events()).map(
-    ({ deliveries: [one] }) => one?.resentAt.length,
-  );
-  expect(resends).toEqual([1, 0]);
+  expect(app.requests.map(({ body }) => body.toString())).toEqual([
+    "asked about",
+    "asked about",
+  ]);
 });
 
 test("a Not sent event can be re-sent only while its route is on", async () => {
@@ -337,7 +457,7 @@ test("a Not sent event can be re-sent only while its route is on", async () => {
   expect(await counts(accountId)).toEqual([]);
   expect(await resend(accountId, [delivery.id])).toBe(0);
   expect((await onlyDelivery()).delivery.state).toBe("not_sent");
-  await turnRouteOn(prisma, accountId, appId, senderId);
+  await turnRouteOn(prisma, boss, accountId, appId, senderId);
   expect(await counts(accountId)).toEqual([["Orders app", 1]]);
   expect(await resend(accountId, [delivery.id])).toBe(1);
   await finished();

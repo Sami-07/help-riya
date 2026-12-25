@@ -11,6 +11,7 @@ export const rules = {
   deliveriesPerCatchUpStep: 1_000,
   // The dashboard turns a route off in such steps. When it stops in the middle, the worker does the rest.
   secondsBeforeWorkerClears: 30,
+  deliveriesPerResend: 10_000,
   openTriesPerApp: 3,
   openTriesInTotal: 33,
   testAppSlowSeconds: 5,

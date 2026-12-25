@@ -40,7 +40,7 @@ export function EventPanel({
   position: string | null;
 }) {
   return (
-    <SidePanel id={event.id} closeHref={closeHref}>
+    <SidePanel closeHref={closeHref}>
       <SheetHeader className="pr-12">
         <SheetDescription className="break-words">
           {event.sender.name} sent{" "}
@@ -88,8 +88,16 @@ export function EventPanel({
         </TabsContent>
         <TabsContent value="payload" className="pt-2">
           {event.payload ? (
-            // A new event starts cut short again.
-            <Payload key={event.id} text={event.payload} />
+            <>
+              {event.isTooDeepToLayOut && (
+                <p className="mb-2 text-muted-foreground">
+                  This payload is nested too deep to lay out line by line, so it
+                  is shown as it arrived.
+                </p>
+              )}
+              {/* A new event starts cut short again. */}
+              <Payload key={event.id} text={event.payload} />
+            </>
           ) : (
             <p className="text-muted-foreground">
               {event.payload === null

@@ -12,15 +12,14 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { countResendable, resendEvents } from "@/lib/actions";
+import { countResendable, resendDeliveries } from "@/lib/actions";
 import { count } from "@/lib/count";
 import { WorkingButton } from "./working-button";
 
-type Question = Awaited<ReturnType<typeof countResendable>> & {
-  selection: Selection;
-};
+type Question = Awaited<ReturnType<typeof countResendable>>;
 
 const list = new Intl.ListFormat("en-GB");
+const inIndia = (number: number) => number.toLocaleString("en-IN");
 
 /** Asks how many events go to each app, and then sends exactly those. */
 export function ResendSelected({
@@ -37,15 +36,21 @@ export function ResendSelected({
   const [problem, setProblem] = useState<string>();
   const [isCounting, startCounting] = useTransition();
   const [isSending, startSending] = useTransition();
-  const { apps = [], finishedUpTo } = question ?? {};
+  const { apps = [], limit } = question ?? {};
   const asked = apps.reduce((sum, app) => sum + app.count, 0);
+  const paused = apps.flatMap(({ app }) =>
+    app.isPausedByOwner ? [app.name] : [],
+  );
+  const aboutPaused =
+    paused.length > 0
+      ? ` You paused ${list.format(paused)}. We send ${paused.length === 1 ? "it" : "them"} nothing until you press Resume.`
+      : "";
 
   const ask = () => {
     startCounting(async () => {
       setProblem(undefined);
       try {
-        const counted = await countResendable(selection);
-        setQuestion({ ...counted, selection });
+        setQuestion(await countResendable(selection));
         setIsOpen(true);
       } catch {
         setProblem("No answer came back. Try again.");
@@ -53,18 +58,19 @@ export function ResendSelected({
     });
   };
   const send = () => {
-    if (!question || !finishedUpTo) return;
+    if (!question) return;
     startSending(async () => {
       setProblem(undefined);
       try {
-        const resent = await resendEvents(question.selection, finishedUpTo);
+        const { deliveryIds, askedAt } = question;
+        const resent = await resendDeliveries(deliveryIds, askedAt);
         if (resent === asked) {
           setIsOpen(false);
           onSent();
         } else {
           setQuestion(undefined);
           setProblem(
-            `${count(resent, "event")} re-sent. The other ${String(asked - resent)} had changed in the meantime.`,
+            `${inIndia(resent)} of ${inIndia(asked)} re-sent. The other ${inIndia(asked - resent)} had changed in the meantime.${aboutPaused}`,
           );
         }
       } catch {
@@ -84,7 +90,7 @@ export function ResendSelected({
           workingText="Counting"
           onClick={ask}
         >
-          Re-send {number.toLocaleString("en-IN")}
+          Re-send {inIndia(number)}
         </WorkingButton>
       )}
       {problem && !isOpen && (
@@ -108,10 +114,12 @@ export function ResendSelected({
                   : "None of these can be re-sent"}
             </DialogTitle>
             <DialogDescription>
+              {limit &&
+                `One re-send takes at most ${inIndia(limit)}, so this takes the ones that finished longest ago. `}
               {asked > 0 &&
                 "Each one goes back into normal sending with a fresh 5 tries. It keeps the same event ID, so the app can skip any it has already handled. "}
               {!problem &&
-                "Events that are still on their way, or turned off for an app, are left out."}
+                `Events that are still on their way, or turned off for an app, are left out.${aboutPaused}`}
             </DialogDescription>
           </DialogHeader>
           {problem && (

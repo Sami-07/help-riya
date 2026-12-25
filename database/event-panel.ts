@@ -1,5 +1,5 @@
 import { STATUS_CODES } from "node:http";
-import { customerOf, titleOf } from "./event-title.ts";
+import { customerOf, LARGEST_BODY_NAMED, titleOf } from "./event-title.ts";
 import { findEvent } from "./event.ts";
 import type { PrismaClient } from "./generated/client.ts";
 import { readJson } from "./json.ts";
@@ -17,15 +17,19 @@ export async function findEventPanel(
 ) {
   const event = await findEvent(prisma, accountId, eventId);
   if (!event) return null;
-  const { sender, type, bodyText, receivedAt } = event;
+  const { sender, type, body, bodyText, receivedAt } = event;
+  const namedBy =
+    type !== null && body.length <= LARGEST_BODY_NAMED ? bodyText : null;
+  const isJson = bodyText !== null && readJson(bodyText) !== undefined;
+  const laidOut = isJson ? layOut(bodyText) : null;
   return {
     id: event.id,
     receivedAt,
     sender,
     type,
-    title: titleOf(sender, type, bodyText),
+    title: titleOf(sender, type, namedBy),
     senderEventId: event.senderEventId,
-    customer: customerOf(event, bodyText),
+    customer: customerOf(event, namedBy),
     deliveries: event.deliveries.map((delivery) => {
       const route = `${sender.name} → ${delivery.app.name}`;
       return {
@@ -34,29 +38,33 @@ export async function findEventPanel(
         route,
         isRouteOn: delivery.route.isOn,
         state: delivery.state,
-        isSendingAgain: isSendingAgain(delivery, receivedAt),
+        isSendingAgain: isSendingAgain(delivery),
         history: historyOf(delivery, route, timeZone),
       };
     }),
     /** Null when the body is not text. */
-    payload:
-      bodyText !== null && readJson(bodyText) !== undefined
-        ? layOut(bodyText)
-        : bodyText,
+    payload: laidOut ?? bodyText,
+    isTooDeepToLayOut: isJson && laidOut === null,
     headers: pairs(event.headers),
   };
 }
 
 /** Whether it was held, the pause of its route is over, and its app has not answered it since. */
-function isSendingAgain(
-  { state, app, route, resentAt, tries }: Delivery,
-  receivedAt: Date,
-) {
-  const { pauseEndedAt } = route;
-  if (state !== "waiting" || !pauseEndedAt) return false;
-  if (route.state === "paused" || app.pausedByOwnerAt) return false;
+function isSendingAgain({
+  number,
+  state,
+  app,
+  route,
+  resentAt,
+  tries,
+}: Delivery) {
+  const { heldUpTo, pauseEndedAt } = route;
+  if (state !== "waiting" || !heldUpTo || !pauseEndedAt) return false;
+  if (!route.isOn || route.state === "paused" || app.pausedByOwnerAt)
+    return false;
   return (
-    pauseEndedAt > (resentAt.at(-1) ?? receivedAt) &&
+    number <= heldUpTo &&
+    !resentAt.some((at) => at > pauseEndedAt) &&
     !tries.some(({ finishedAt }) => finishedAt && finishedAt > pauseEndedAt)
   );
 }
@@ -64,7 +72,7 @@ function isSendingAgain(
 const NO_REPLY = { ms: null, replyText: null, isResult: false };
 
 function historyOf(
-  { state, tries, resentAt, finishedAt }: Delivery,
+  { state, tries, resentAt, finishedAt, earlierRuns }: Delivery,
   route: string,
   timeZone: string,
 ) {
@@ -73,7 +81,8 @@ function historyOf(
     minute: "2-digit",
     timeZone,
   });
-  const runs = [null, ...resentAt].flatMap((at, resend) => [
+  const lastRun = { resend: resentAt.length, state, finishedAt };
+  return [null, ...resentAt].flatMap((at, resend) => [
     ...(at
       ? [
           {
@@ -96,14 +105,19 @@ function historyOf(
         replyText: one.replyText,
         isResult: one.outcome === "success" || one.outcome === "failure",
       })),
+    ...[...earlierRuns, lastRun].flatMap(
+      ({ resend: run, state, finishedAt }) =>
+        run === resend && state === "not_sent" && finishedAt
+          ? [
+              {
+                at: finishedAt,
+                words: `Not sent. You turned off ${route} at ${time.format(finishedAt)}.`,
+                ...NO_REPLY,
+              },
+            ]
+          : [],
+    ),
   ]);
-  if (state === "not_sent" && finishedAt)
-    runs.push({
-      at: finishedAt,
-      words: `Not sent. You turned off ${route} at ${time.format(finishedAt)}.`,
-      ...NO_REPLY,
-    });
-  return runs;
 }
 
 function inWords(
@@ -134,14 +148,18 @@ const nth = (number: number) =>
   FIRST_ONES[number - 1] ??
   `${String(number)}${ENDINGS[ordinals.select(number)]}`;
 
-/** Puts each value of a JSON text on its own line. Parsing it would change long numbers and drop repeated names. */
+/**
+ * Puts each value of a JSON text on its own line. Parsing it would change long numbers and drop repeated names. Null when
+ * it is nested so deep that the spaces before its lines would be most of the text.
+ */
 function layOut(json: string) {
+  const longest = 100_000 + 5 * json.length;
   const parts =
     json.match(/"[^"\\]*(?:\\.[^"\\]*)*"|[{}[\],:]|[^\s{}[\],:"]+/g) ?? [];
   let text = "";
   let depth = 0;
   const newLine = () => `\n${"  ".repeat(depth)}`;
-  parts.forEach((part, index) => {
+  for (const [index, part] of parts.entries()) {
     if (part === "{" || part === "[") {
       depth += 1;
       text += part;
@@ -153,7 +171,8 @@ function layOut(json: string) {
       text += part;
     } else if (part === ",") text += part + newLine();
     else text += part === ":" ? ": " : part;
-  });
+    if (text.length > longest) return null;
+  }
   return text;
 }
 

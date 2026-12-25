@@ -121,13 +121,13 @@ async function findWaited(prisma: PrismaClient, { id }: OutageOfApp) {
       tries: { where: { outcome: null }, select: { id: true } },
     },
   });
-  const waitedRuns = await prisma.waitedRun.findMany({
+  const earlierRuns = await prisma.earlierRun.findMany({
     where: { outageId: id },
     orderBy: { resend: "asc" },
     include: { delivery: { select: { number: true, event } } },
   });
   const runs = [
-    ...waitedRuns.map(({ deliveryId, delivery, state, finishedAt }) => ({
+    ...earlierRuns.map(({ deliveryId, delivery, state, finishedAt }) => ({
       ...delivery,
       id: deliveryId,
       state,
@@ -152,7 +152,7 @@ async function findPausesAndChecks(prisma: PrismaClient, { id }: OutageOfApp) {
   const tries = await prisma.try.findMany({
     where: {
       delivery: {
-        OR: [{ outageId: id }, { waitedRuns: { some: { outageId: id } } }],
+        OR: [{ outageId: id }, { earlierRuns: { some: { outageId: id } } }],
       },
       outcome: { not: null },
       OR: [{ pausedRoute: true }, { kind: "check" }],
@@ -171,7 +171,7 @@ async function findPausesAndChecks(prisma: PrismaClient, { id }: OutageOfApp) {
           route: { select: { sender: { select: { name: true } } } },
           outageId: true,
           resentAt: true,
-          waitedRuns: { where: { outageId: id }, select: { resend: true } },
+          earlierRuns: { where: { outageId: id }, select: { resend: true } },
         },
       },
     },
@@ -180,9 +180,9 @@ async function findPausesAndChecks(prisma: PrismaClient, { id }: OutageOfApp) {
     tries
       // The other runs of the same delivery did not wait in this outage.
       .filter(
-        ({ resend, delivery: { outageId, resentAt, waitedRuns } }) =>
+        ({ resend, delivery: { outageId, resentAt, earlierRuns } }) =>
           (outageId === id && resend === resentAt.length) ||
-          waitedRuns.some((run) => run.resend === resend),
+          earlierRuns.some((run) => run.resend === resend),
       )
       // One that was lost with our worker has no end.
       .map(({ delivery: { route }, ...one }) => ({

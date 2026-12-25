@@ -1,6 +1,10 @@
 import type { SenderKind } from "./generated/client.ts";
 import { at, readJson } from "./json.ts";
 
+// The list is read every few seconds, so a large body is left where it is and its event is named by its type, here and in
+// the panel.
+export const LARGEST_BODY_NAMED = 20_000;
+
 /** What an event says in plain words, where that is cheap to read. Otherwise its type. */
 export function titleOf(
   sender: { kind: SenderKind },

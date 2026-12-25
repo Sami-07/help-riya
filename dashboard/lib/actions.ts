@@ -5,6 +5,7 @@ import { findUrlProblem } from "database/app-url";
 import type { TestAppSwitch } from "database/client";
 import * as controls from "database/controls";
 import * as resend from "database/resend";
+import { rules } from "database/rules";
 import * as testApp from "database/test-app";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
@@ -171,28 +172,16 @@ export async function countResendable(selected: resend.Selection) {
   return resend.countResendable(prisma, accountId, selection.parse(selected));
 }
 
-/** Without event IDs it sends every event that matches, so the browser never has to send thousands of IDs. */
-export async function resendEvents(
-  selected: resend.Selection,
-  finishedUpTo: Date,
-) {
+/** With the time of the question it leaves out what was re-sent since. */
+export async function resendDeliveries(deliveryIds: string[], askedAt?: Date) {
   const { id: accountId } = await getAccount();
-  const resent = await resend.resendSelected(
+  const resent = await resend.resendDeliveries(
     prisma,
     queue,
     accountId,
-    selection.parse(selected),
-    z.date().parse(finishedUpTo),
+    z.array(z.uuid()).max(rules.deliveriesPerResend).parse(deliveryIds),
+    z.date().optional().parse(askedAt),
   );
-  revalidatePath("/", "layout");
-  return resent;
-}
-
-export async function resendDelivery(deliveryId: string) {
-  const { id: accountId } = await getAccount();
-  const resent = await resend.resendDeliveries(prisma, queue, accountId, [
-    z.uuid().parse(deliveryId),
-  ]);
   revalidatePath("/", "layout");
   return resent;
 }

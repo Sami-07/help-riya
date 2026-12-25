@@ -184,7 +184,7 @@ model Event {
   deliveries    Delivery[]
 
   @@index([senderId, receivedAt(sort: Desc)])
-  @@index([accountId, receivedAt, id])
+  @@index([accountId, receivedAt, id, senderId])
 }
 
 /// The index of the ones that have a time to go out is only in the migration, written by hand.
@@ -209,10 +209,11 @@ model Delivery {
   outageId   String?       @db.Uuid
   outage     Outage?       @relation(fields: [outageId], references: [id])
   tries      Try[]
-  waitedRuns WaitedRun[]
+  earlierRuns EarlierRun[]
 
   @@unique([eventId, routeId])
   @@index([routeId, state, number])
+  @@index([appId, state, eventId])
   @@index([outageId, state])
   @@index([jobId])
 }
@@ -228,20 +229,20 @@ model Outage {
   endedAt    DateTime?  @db.Timestamptz(3)
   routes     Route[]
   deliveries Delivery[]
-  waitedRuns WaitedRun[]
+  earlierRuns EarlierRun[]
 
   @@index([appId])
 }
 
-/// How a delivery that waited in an outage had ended there when the owner re-sent it. The delivery itself only tells
-/// about the run that goes on since then.
-model WaitedRun {
+/// How a delivery had ended when the owner re-sent it. The delivery itself only tells about the run since then.
+model EarlierRun {
   deliveryId String        @db.Uuid
   delivery   Delivery      @relation(fields: [deliveryId], references: [id])
   /// Which re-send the run was. 0 is the first run.
   resend     Int
-  outageId   String        @db.Uuid
-  outage     Outage        @relation(fields: [outageId], references: [id])
+  /// The outage it waited in.
+  outageId   String?       @db.Uuid
+  outage     Outage?       @relation(fields: [outageId], references: [id])
   state      DeliveryState
   finishedAt DateTime      @db.Timestamptz(3)
 

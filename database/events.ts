@@ -3,10 +3,7 @@ import type {
   Prisma,
   PrismaClient,
 } from "./generated/client.ts";
-import { customerOf, titleOf } from "./event-title.ts";
-
-// The page reads its list every few seconds, so a large body is left where it is and its event is named by its type.
-const LARGEST_BODY_READ = 20_000;
+import { customerOf, LARGEST_BODY_NAMED, titleOf } from "./event-title.ts";
 
 export type EventFilters = {
   state?: DeliveryState;
@@ -44,7 +41,7 @@ export async function findEvents(
   const bodies = await prisma.$queryRaw<{ id: string; bodyText: string }[]>`
     select id, "bodyText" from "Event"
     where id = any(${events.map(({ id }) => id)}::uuid[])
-      and type is not null and octet_length(body) <= ${LARGEST_BODY_READ}`;
+      and type is not null and octet_length(body) <= ${LARGEST_BODY_NAMED}`;
   const bodyOf = new Map(bodies.map(({ id, bodyText }) => [id, bodyText]));
   return {
     count,
@@ -134,6 +131,10 @@ export function matching(
   return {
     accountId,
     senderId,
-    deliveries: state || appId ? { some: { state, appId } } : undefined,
+    // An event only goes to apps of its own account. Naming the account keeps Postgres from reading everyone's deliveries.
+    deliveries:
+      state || appId
+        ? { some: { state, appId, app: { accountId } } }
+        : undefined,
   } satisfies Prisma.EventWhereInput;
 }

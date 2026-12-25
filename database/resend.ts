@@ -1,6 +1,6 @@
 import { fromPrisma, type PgBoss } from "pg-boss";
 import { matching, type EventFilters } from "./events.ts";
-import type { Prisma, PrismaClient } from "./generated/client.ts";
+import { Prisma, type PrismaClient } from "./generated/client.ts";
 import { DELIVERY_QUEUE, type DeliveryJob } from "./queue.ts";
 import { rules } from "./rules.ts";
 
@@ -8,53 +8,40 @@ import { rules } from "./rules.ts";
 export type Selection = { filters: EventFilters; eventIds?: string[] };
 
 /**
- * What a re-send of these events would send: how many to each app, and when the last of them finished. The re-send
- * takes that time, so that it sends what was asked about and nothing that finished later.
+ * What a re-send of these events would send: how many to each app, and exactly which deliveries. The press sends these
+ * and nothing else, whatever has changed by then.
  */
 export async function countResendable(
   prisma: PrismaClient,
   accountId: string,
   selection: Selection,
 ) {
-  const perApp = await prisma.delivery.groupBy({
-    by: ["appId"],
+  const askedAt = new Date();
+  const limit = rules.deliveriesPerResend;
+  const matches = await prisma.delivery.findMany({
     where: resendable(accountId, selection),
-    orderBy: { appId: "asc" },
-    _count: true,
-    _max: { finishedAt: true },
+    orderBy: [{ finishedAt: "asc" }, { number: "asc" }],
+    take: limit + 1,
+    select: { id: true, number: true, appId: true },
   });
+  const deliveries = matches
+    .slice(0, limit)
+    .sort((one, other) => one.number - other.number);
   const apps = await prisma.app.findMany({
-    where: { id: { in: perApp.map(({ appId }) => appId) } },
-    select: { id: true, name: true },
+    where: { id: { in: deliveries.map(({ appId }) => appId) } },
+    orderBy: { id: "asc" },
+    select: { id: true, name: true, pausedByOwnerAt: true },
   });
-  const finished = perApp.map(({ _max }) => Number(_max.finishedAt));
   return {
-    apps: perApp.flatMap(({ appId, _count: count }) => {
-      const app = apps.find(({ id }) => id === appId);
-      return app ? [{ app, count }] : [];
-    }),
-    finishedUpTo: finished.length > 0 ? new Date(Math.max(...finished)) : null,
+    apps: apps.map(({ id, name, pausedByOwnerAt }) => ({
+      app: { id, name, isPausedByOwner: pausedByOwnerAt !== null },
+      count: deliveries.filter(({ appId }) => appId === id).length,
+    })),
+    deliveryIds: deliveries.map(({ id }) => id),
+    askedAt,
+    /** The most that one re-send takes, when more than that match. The ones that finished longest ago are taken. */
+    limit: matches.length > limit ? limit : null,
   };
-}
-
-/** Sends them again, oldest first, and returns how many. */
-export async function resendSelected(
-  prisma: PrismaClient,
-  boss: PgBoss,
-  accountId: string,
-  selection: Selection,
-  finishedUpTo: Date,
-) {
-  const deliveries = await prisma.delivery.findMany({
-    where: {
-      ...resendable(accountId, selection),
-      finishedAt: { lte: finishedUpTo },
-    },
-    orderBy: { number: "asc" },
-    select: { id: true },
-  });
-  const ids = deliveries.map(({ id }) => id);
-  return resendDeliveries(prisma, boss, accountId, ids);
 }
 
 /** Of each event only the deliveries that match, so "Stuck" never re-sends a Delivered one beside it. */
@@ -69,14 +56,16 @@ function resendable(accountId: string, { filters, eventIds }: Selection) {
 }
 
 /**
- * Sends finished deliveries again, each with a fresh 5 tries, and returns how many. One that is still on its way, whose
- * route is off or that belongs to another account is left as it is. On a paused route the worker holds them.
+ * Sends finished deliveries again, each with a fresh 5 tries, and returns how many. One that is still on its way, that
+ * was re-sent since the owner was asked, whose route is off or that belongs to another account is left as it is. On a
+ * paused route the worker holds them.
  */
 export async function resendDeliveries(
   prisma: PrismaClient,
   boss: PgBoss,
   accountId: string,
   deliveryIds: string[],
+  askedAt = new Date(),
 ) {
   await boss.start();
   let resent = 0;
@@ -87,6 +76,7 @@ export async function resendDeliveries(
       boss,
       accountId,
       deliveryIds.slice(from, from + step),
+      askedAt,
     );
   return resent;
 }
@@ -96,6 +86,7 @@ function resendStep(
   boss: PgBoss,
   accountId: string,
   deliveryIds: string[],
+  askedAt: Date,
 ) {
   return prisma.$transaction(
     async (tx) => {
@@ -108,14 +99,14 @@ function resendStep(
         order by route.id
         for no key update of route`;
       const routesOn = routes.filter(({ isOn }) => isOn).map(({ id }) => id);
+      const canBeResent = Prisma.sql`id = any(${deliveryIds}::uuid[]) and "routeId" = any(${routesOn}::uuid[])
+        and state <> 'waiting' and ("resentAt"[cardinality("resentAt")] > ${askedAt}) is not true`;
 
-      // The outage it waited in keeps how it ended there. The new run may wait in another one.
+      // The history and the outage it waited in keep how it ended. The new run may wait in another outage.
       await tx.$executeRaw`
-        insert into "WaitedRun" ("deliveryId", resend, "outageId", state, "finishedAt")
+        insert into "EarlierRun" ("deliveryId", resend, "outageId", state, "finishedAt")
         select id, coalesce(cardinality("resentAt"), 0), "outageId", state, "finishedAt"
-        from "Delivery"
-        where id = any(${deliveryIds}::uuid[]) and "routeId" = any(${routesOn}::uuid[]) and state <> 'waiting'
-          and "outageId" is not null`;
+        from "Delivery" where ${canBeResent}`;
       const now = new Date();
       const queued = await tx.$queryRaw<
         { id: string; number: number; appId: string; jobId: string }[]
@@ -124,7 +115,7 @@ function resendStep(
         set state = 'waiting', "triesLeft" = ${rules.triesPerDelivery}, "nextTryAt" = ${now}, "finishedAt" = null,
           "resentAt" = "resentAt" || ${now}::timestamptz(3), "jobId" = gen_random_uuid(),
           "outageId" = null
-        where id = any(${deliveryIds}::uuid[]) and "routeId" = any(${routesOn}::uuid[]) and state <> 'waiting'
+        where ${canBeResent}
         returning id, number, "appId", "jobId"`;
       await boss.insert(
         DELIVERY_QUEUE,

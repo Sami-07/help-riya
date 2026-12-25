@@ -308,12 +308,22 @@ test.each<{ kind: SenderKind; body: object; customer: string }>([
   { kind: "shopify", body: {}, customer: "no email in this event" },
   {
     kind: "github",
-    body: { repository: { full_name: "riya/shop" } },
+    body: { ref: "refs/heads/main", repository: { full_name: "riya/shop" } },
     customer: "riya/shop",
   },
   {
     kind: "github",
     body: { sender: { email: "dev@example.com" } },
+    customer: "not about a customer",
+  },
+  // The list does not read a body this large, and the panel must not say something else.
+  {
+    kind: "github",
+    body: {
+      repository: { full_name: "riya/shop" },
+      ref: "refs/heads/main",
+      diff: "x".repeat(20_000),
+    },
     customer: "not about a customer",
   },
   // We read no email from this kind, so we cannot say that there is none.
@@ -323,15 +333,15 @@ test.each<{ kind: SenderKind; body: object; customer: string }>([
     customer: "customer not known",
   },
 ])(
-  "the list and the panel say whose event of $kind it is: $customer",
+  "the list and the panel give an event of $kind the same name, and say whose it is: $customer",
   async ({ kind, body, customer }) => {
     const { accountId, post } = await sendTo([], kind);
     await post(JSON.stringify(body), { "X-GitHub-Event": "push" });
     const { events } = await findEvents(prisma, accountId, {}, 50);
     expect(events).toMatchObject([{ customer }]);
-    const id = events[0]?.id ?? "";
+    const { id = "", title } = events[0] ?? {};
     expect(
       await findEventPanel(prisma, accountId, id, "Asia/Kolkata"),
-    ).toMatchObject({ customer });
+    ).toMatchObject({ customer, title });
   },
 );

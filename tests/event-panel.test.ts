@@ -68,7 +68,7 @@ async function setUp(kind: SenderKind = "stripe") {
     pause: () => pauseApp(...press),
     resume: () => resumeApp(...press),
     untick: () => turnRouteOff(...press, senderId),
-    tick: () => turnRouteOn(prisma, accountId, appId, senderId),
+    tick: () => turnRouteOn(prisma, boss, accountId, appId, senderId),
   };
 }
 
@@ -183,6 +183,91 @@ test("a Not sent delivery says when its route was turned off", async () => {
     state: "not_sent",
     isRouteOn: false,
   });
+});
+
+test("a Not sent delivery that is re-sent keeps the line that says so, before the re-send", async () => {
+  const { accountId, post, finished, lines, onlyDelivery, untick, tick } =
+    await setUp();
+  const press = async () => {
+    await tick();
+    const { id } = (await onlyDelivery()).delivery;
+    expect(await resendDeliveries(prisma, boss, accountId, [id])).toBe(1);
+  };
+  const turnOff = async () => {
+    await untick();
+    const { finishedAt } = (await onlyDelivery()).delivery;
+    return `Not sent. You turned off Stripe → Orders app at ${timeInIndia(finishedAt)}.`;
+  };
+  await post();
+  const first = await turnOff();
+  await press();
+  const second = await turnOff();
+  await press();
+  await runWorker();
+  await finished();
+  const { resentAt } = (await onlyDelivery()).delivery;
+  expect(await lines()).toEqual([
+    first,
+    `Re-sent by you at ${timeInIndia(resentAt[0])}`,
+    second,
+    `Re-sent by you at ${timeInIndia(resentAt[1])}`,
+    "First try: 200 OK in N ms",
+  ]);
+});
+
+test("the panel tells for each app of an event how it went there", async () => {
+  const [orders, inventory] = [apps.add(), apps.add()];
+  orders.answer = () => ({ status: 200, body: "Saved" });
+  inventory.answer = () => ({ status: 500, body: "Out of memory" });
+  const { accountId, post, finished, events } = await sendTo([
+    orders.url,
+    inventory.url,
+  ]);
+  await prisma.app.updateMany({
+    where: { url: inventory.url },
+    data: { name: "Inventory app" },
+  });
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    failuresInARowBeforePause: 100,
+  });
+  await post();
+  await finished();
+  const [event] = await events();
+  const open = async () =>
+    (await findEventPanel(prisma, accountId, event?.id ?? "", "Asia/Kolkata"))
+      ?.deliveries ?? [];
+  const failed = { words: expect.stringContaining("failed, 500") as string };
+  const delivered = {
+    route: "Stripe → Orders app",
+    state: "delivered",
+    history: [{ words: "First try: 200 OK", replyText: "Saved" }],
+  };
+  expect(await open()).toMatchObject([
+    delivered,
+    {
+      route: "Stripe → Inventory app",
+      state: "stuck",
+      history: Array(5).fill({ ...failed, replyText: "Out of memory" }),
+    },
+  ]);
+
+  inventory.answer = undefined;
+  const [, stuck] = await open();
+  await resendDeliveries(prisma, boss, accountId, [stuck?.id ?? ""]);
+  await finished();
+  expect(await open()).toMatchObject([
+    delivered,
+    {
+      state: "delivered",
+      history: [
+        ...Array<object>(5).fill(failed),
+        { words: expect.stringMatching(/^Re-sent by you at/) as string },
+        { words: "First try: 200 OK" },
+      ],
+    },
+  ]);
+  expect(orders.requests).toHaveLength(1);
 });
 
 test("an event held by the owner's pause is being sent again after Resume, until its app has answered", async () => {
@@ -314,7 +399,20 @@ test.each([
 ])("the payload of $body is laid out to be read", async ({ body, payload }) => {
   const { post, onlyPanel } = await setUp();
   await post(body);
-  expect((await onlyPanel()).panel.payload).toBe(payload);
+  expect((await onlyPanel()).panel).toMatchObject({
+    payload,
+    isTooDeepToLayOut: false,
+  });
+});
+
+test("a payload that is nested very deep is shown as it arrived", async () => {
+  const { post, onlyPanel } = await setUp();
+  // Laid out, it would be 200 million characters long.
+  const body = "[".repeat(10_000) + "]".repeat(10_000);
+  await post(body);
+  const { payload, isTooDeepToLayOut } = (await onlyPanel()).panel;
+  expect(payload?.length).toBe(body.length);
+  expect(isTooDeepToLayOut).toBe(true);
 });
 
 test("the panel shows the event and its headers as they arrived, and only to its own account", async () => {
