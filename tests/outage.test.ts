@@ -102,8 +102,9 @@ test("three failures in a row open one outage, and it is over once everything th
   expect(over?.endedAt?.getTime()).toBeGreaterThanOrEqual(
     delivery.finishedAt?.getTime() ?? Infinity,
   );
+  expect(over?.recoveredAt).toEqual(delivery.tries.at(-1)?.finishedAt);
   expect(over?.lastedMs).toBe(
-    Number(over?.endedAt) - Number(firstTry?.startedAt),
+    Number(over?.recoveredAt) - Number(firstTry?.startedAt),
   );
 });
 
@@ -909,7 +910,7 @@ test("the steps of an outage tell in time order when we paused, what each check 
   expect(outage?.steps.map(({ text }) => text)).toEqual([
     "3 failed tries in a row. We paused Stripe → Orders app and started holding its events.",
     "3 failed tries in a row. We paused Shopify → Orders app and started holding its events.",
-    "We tried Stripe → Orders app again. The app's reply: no answer within 0.5 seconds.",
+    "We tried Stripe → Orders app again, and it failed: no answer within 0.5 seconds.",
     "We tried Shopify → Orders app again. The app's reply: 200 OK. The events we held started going out.",
     "We tried Stripe → Orders app again. The app's reply: 200 OK. The events we held started going out.",
     "Everything that waited was dealt with.",
@@ -1004,8 +1005,5 @@ test("the outages of an app are the open one and those of the last 24 hours, and
 
   expect((await findOutage(prisma, accountId, first.id))?.id).toBe(first.id);
   expect(await findOutage(prisma, stranger.accountId, first.id)).toBeNull();
-  expect(await findOutages(prisma, stranger.accountId, first.app.id)).toEqual({
-    open: null,
-    last24Hours: [],
-  });
+  expect(await findOutages(prisma, stranger.accountId)).toEqual([]);
 }, 20_000);

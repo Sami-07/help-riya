@@ -151,40 +151,57 @@ model OwnerRestart {
 }
 
 model Route {
-  id                String     @id @default(uuid(7)) @db.Uuid
-  senderId          String     @db.Uuid
-  sender            Sender     @relation(fields: [senderId], references: [id])
-  appId             String     @db.Uuid
-  app               App        @relation(fields: [appId], references: [id])
-  isOn              Boolean    @default(true)
-  turnedOffAt       DateTime?  @db.Timestamptz(3)
+  id                String       @id @default(uuid(7)) @db.Uuid
+  senderId          String       @db.Uuid
+  sender            Sender       @relation(fields: [senderId], references: [id])
+  appId             String       @db.Uuid
+  app               App          @relation(fields: [appId], references: [id])
+  isOn              Boolean      @default(true)
+  turnedOffAt       DateTime?    @db.Timestamptz(3)
   /// Paused by us. A pause by the owner is on the app.
-  state             RouteState @default(sending)
-  failuresInARow    Int        @default(0)
+  state             RouteState   @default(sending)
+  failuresInARow    Int          @default(0)
   /// When the first of the failures in a row was sent.
-  firstFailedAt     DateTime?  @db.Timestamptz(3)
-  pausedAt          DateTime?  @db.Timestamptz(3)
+  firstFailedAt     DateTime?    @db.Timestamptz(3)
+  pausedAt          DateTime?    @db.Timestamptz(3)
   /// Goes up at every pause.
-  pauseNumber       Int        @default(0)
+  pauseNumber       Int          @default(0)
   /// The one pg-boss job that may act on this route next: its next check, or the rest of its catch-up.
-  jobId             String?    @db.Uuid
+  jobId             String?      @db.Uuid
   /// The number of the held delivery that was checked last.
   lastCheckedNumber Int?
   /// Checking stops when a pause has lasted too long.
-  checkingStoppedAt DateTime?  @db.Timestamptz(3)
+  checkingStoppedAt DateTime?    @db.Timestamptz(3)
   /// The open outage it belongs to: from its pause until everything it held has a job again.
-  outageId          String?    @db.Uuid
-  outage            Outage?    @relation(fields: [outageId], references: [id])
+  outageId          String?      @db.Uuid
+  outage            Outage?      @relation(fields: [outageId], references: [id])
   /// Set when the owner started the checking again after it had stopped. Empty: it goes on since the pause.
-  checkingSince     DateTime?  @db.Timestamptz(3)
+  checkingSince     DateTime?    @db.Timestamptz(3)
   /// The number of the newest delivery that was held when the last pause ended.
   heldUpTo          Int?
   /// When the last pause ended. Turning the route off empties both.
-  pauseEndedAt      DateTime?  @db.Timestamptz(3)
+  pauseEndedAt      DateTime?    @db.Timestamptz(3)
   deliveries        Delivery[]
   tries             Try[]
+  pauses            RoutePause[]
 
   @@unique([senderId, appId])
+}
+
+/// One pause of a route by us. It is kept after it ends, and has no end while it is on.
+model RoutePause {
+  id                String     @id @default(uuid(7)) @db.Uuid
+  routeId           String     @db.Uuid
+  route             Route      @relation(fields: [routeId], references: [id])
+  outageId          String     @db.Uuid
+  outage            Outage     @relation(fields: [outageId], references: [id])
+  startedAt         DateTime   @db.Timestamptz(3)
+  endedAt           DateTime?  @db.Timestamptz(3)
+  /// The times we stopped checking because it had lasted too long. Try now starts the checking again.
+  checkingStoppedAt DateTime[] @db.Timestamptz(3)
+
+  @@index([routeId, startedAt])
+  @@index([outageId])
 }
 
 model Event {
@@ -260,6 +277,8 @@ model Outage {
   deliveries   Delivery[]
   earlierRuns  EarlierRun[]
   messages     Message[]
+  pauses       RoutePause[]
+  tries        Try[]
 
   @@index([appId])
 }
@@ -309,6 +328,7 @@ model Message {
   @@index([outcome])
 }
 
+/// The index that finds the tries that are open is only in the migration, written by hand.
 model Try {
   id          String      @id @default(uuid(7)) @db.Uuid
   deliveryId  String      @db.Uuid
@@ -333,7 +353,11 @@ model Try {
   replyText   String?
   /// This failure was the last of those in a row that made us pause the route.
   pausedRoute Boolean     @default(false)
+  /// The outage that it is a step of: a check, or the failure that made us pause the route. Empty for every other try.
+  outageId    String?     @db.Uuid
+  outage      Outage?     @relation(fields: [outageId], references: [id])
 
   @@index([deliveryId])
   @@index([routeId, finishedAt])
+  @@index([outageId])
 }

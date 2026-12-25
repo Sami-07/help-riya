@@ -11,8 +11,9 @@ export function TryNowButton({
   action,
   isBeingTried,
   lastReplyAt,
-  variant,
-}: Pick<ComponentProps<typeof ActionButton>, "action" | "variant"> & {
+  ...props
+}: Pick<ComponentProps<typeof ActionButton>, "variant" | "size"> & {
+  action: () => Promise<void>;
   isBeingTried: boolean;
   lastReplyAt: string;
 }) {
@@ -28,7 +29,7 @@ export function TryNowButton({
   }, [pressedAfter]);
   return (
     <ActionButton
-      variant={variant}
+      {...props}
       isWorking={isBeingTried || pressedAfter === lastReplyAt}
       workingText="Trying"
       action={() => {

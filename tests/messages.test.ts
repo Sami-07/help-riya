@@ -519,7 +519,9 @@ describe("looked for at the times that count", () => {
         const looks = look();
         await until(async () => {
           const { rowCount } = await pool.query(
-            `select from pg_stat_activity where wait_event_type = 'Lock' and query like '%"Event"%'`,
+            `select from pg_locks
+             where database = (select oid from pg_database where datname = current_database())
+               and relation = '"Event"'::regclass and not granted`,
           );
           return rowCount !== 0;
         });

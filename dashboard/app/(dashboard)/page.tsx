@@ -1,50 +1,122 @@
+import { findEventPanel } from "database/event-panel";
+import { cn } from "cn";
+import { findNewerAndOlder, matching } from "database/events";
+import { findHome } from "database/home";
+import { findBesideInOutage } from "database/outage";
+import { findOutagePanel } from "database/outage-panel";
 import Link from "next/link";
-import type { ReactNode } from "react";
+import { EventPanel } from "@/components/event-panel";
+import { HomeRows } from "@/components/home-rows";
+import { OutagePanel } from "@/components/outage-panel";
 import { buttonVariants } from "@/components/ui/button";
-import { getSendersAndApps } from "@/lib/account";
+import { getAccount, getSendersAndApps, prisma } from "@/lib/account";
+import { homeHref, readHomeAddress } from "@/lib/home-address";
 import { keepLastGood } from "@/lib/keep-last-good";
-import { lastEvent } from "@/lib/last-event";
 
-export default keepLastGood(async function Home() {
+export default keepLastGood(async function Home({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
+  const {
+    outage: outageId,
+    event: eventId,
+    show,
+  } = readHomeAddress(await searchParams);
   const { senders, apps } = await getSendersAndApps();
   if (senders.length === 0 && apps.length === 0) return <NothingSetUp />;
+  const { id: accountId, timeZone: savedTimeZone } = await getAccount();
+  // The browser's is saved the moment a new account first opens the dashboard.
+  const timeZone = savedTimeZone ?? "UTC";
+  const [home, outage, event] = await Promise.all([
+    findHome(prisma, accountId, timeZone),
+    outageId
+      ? findOutagePanel(prisma, accountId, outageId, timeZone, show)
+      : null,
+    eventId ? findEventPanel(prisma, accountId, eventId, timeZone) : null,
+  ]);
+  const beside = event && (await findBeside(accountId, event.id, outage));
+  const hrefTo = (id: string | null | undefined) =>
+    id ? homeHref({ outage: outageId, show, event: id }) : null;
   return (
-    <div className="space-y-8">
-      <h1 className="sr-only">Home</h1>
-      <Group title="Your apps">
-        {apps.map((app) => (
-          <Row
-            key={app.id}
-            href={`/apps/${app.id}`}
-            name={app.name}
-            label={app.kind === "test_app" ? "Test app" : undefined}
-          >
-            <span className="font-mono text-xs">{app.url}</span>
-          </Row>
-        ))}
-        {apps.length === 0 && (
-          <Empty>
-            No apps yet. Events are saved, and sent on from when you add an app.
-          </Empty>
-        )}
-      </Group>
-      <Group title="Your senders">
-        {senders.map((sender) => (
-          <Row
-            key={sender.id}
-            href={`/senders/${sender.id}`}
-            name={sender.name}
-          >
-            {lastEvent(sender.lastEventAt)}
-          </Row>
-        ))}
-        {senders.length === 0 && (
-          <Empty>No senders yet. Add one to get its receiving URL.</Empty>
-        )}
-      </Group>
+    <div className="pt-4 pb-3">
+      <p className="text-sm text-muted-foreground">{now(timeZone)}</p>
+      <h1 className="mt-2 text-4xl leading-[1.1] font-semibold tracking-tight text-balance break-words sm:text-5xl">
+        {home.sentence}
+      </h1>
+      <p className="mt-4 text-lg break-words text-muted-foreground">
+        {home.under}
+      </p>
+      {apps.length === 0 && (
+        <Link
+          href="/apps/new"
+          className={cn(buttonVariants({ size: "lg" }), "mt-8")}
+        >
+          Add your own app
+        </Link>
+      )}
+      <div className="mt-10 space-y-8">
+        <HomeRows home={home} timeZone={timeZone} />
+      </div>
+      {outage && !event && (
+        <OutagePanel
+          outage={outage}
+          timeZone={timeZone}
+          show={show}
+          tryNow={home.happeningNow
+            .filter((row) => row.kind === "failing")
+            .find((row) => row.outageId === outage.id)}
+        />
+      )}
+      {event && (
+        <EventPanel
+          event={event}
+          timeZone={timeZone}
+          closeHref={homeHref({ outage: outage?.id, show })}
+          newerHref={hrefTo(beside?.newer)}
+          olderHref={hrefTo(beside?.older)}
+          position={
+            beside?.place
+              ? `${beside.place.toLocaleString("en-IN")} of ${beside.count.toLocaleString("en-IN")}`
+              : null
+          }
+        />
+      )}
     </div>
   );
 });
+
+/** The events next to this one in the list that it was opened from: those of the outage, or else the stuck ones. */
+async function findBeside(
+  accountId: string,
+  eventId: string,
+  outage: Awaited<ReturnType<typeof findOutagePanel>>,
+) {
+  if (outage) return findBesideInOutage(prisma, outage.id, eventId);
+  const stuck = { state: "stuck", isRouteOn: true } as const;
+  const [beside, count] = await Promise.all([
+    findNewerAndOlder(prisma, accountId, stuck, eventId),
+    prisma.event.count({ where: matching(accountId, stuck) }),
+  ]);
+  return { ...beside, count };
+}
+
+/** "Thursday 24 December, 08:52" */
+function now(timeZone: string) {
+  const at = new Date();
+  const day = at.toLocaleDateString("en-GB", {
+    timeZone,
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+  });
+  const time = at.toLocaleTimeString("en-GB", {
+    timeZone,
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  return `${day.replace(",", "")}, ${time}`;
+}
 
 function NothingSetUp() {
   return (
@@ -70,48 +142,4 @@ function NothingSetUp() {
       </div>
     </div>
   );
-}
-
-function Group({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section>
-      <h2 className="mb-3 text-base font-semibold">{title}</h2>
-      <ul className="divide-y rounded-lg border text-sm">{children}</ul>
-    </section>
-  );
-}
-
-function Row({
-  href,
-  name,
-  label,
-  children,
-}: {
-  href: string;
-  name: string;
-  label?: string | undefined;
-  children: ReactNode;
-}) {
-  return (
-    <li>
-      <Link
-        href={href}
-        className="flex flex-col gap-1 px-3 py-3 hover:bg-muted/30 sm:flex-row sm:items-baseline sm:justify-between sm:gap-6"
-      >
-        <span className="flex min-w-0 gap-2 sm:max-w-1/2 sm:shrink-0">
-          <span className="truncate font-medium">{name}</span>
-          {label && (
-            <span className="shrink-0 text-muted-foreground">{label}</span>
-          )}
-        </span>
-        <span className="min-w-0 truncate text-muted-foreground">
-          {children}
-        </span>
-      </Link>
-    </li>
-  );
-}
-
-function Empty({ children }: { children: string }) {
-  return <li className="px-3 py-3 text-muted-foreground">{children}</li>;
 }
