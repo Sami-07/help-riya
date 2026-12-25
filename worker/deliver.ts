@@ -208,24 +208,25 @@ async function openTry(
   route: Route,
   delivery: Prisma.DeliveryGetPayload<{ include: typeof TO_SEND }>,
 ) {
+  const { pauseNumber } = route;
   const { id: tryId } = await tx.try.create({
     data: {
       deliveryId: delivery.id,
       kind,
       resend: delivery.resentAt.length,
-      pauseNumber: route.pauseNumber,
+      pauseNumber,
       startedAt: new Date(),
     },
     select: { id: true },
   });
-  return { tryId, kind, delivery };
+  return { tryId, kind, pauseNumber, delivery };
 }
 
 function finish(
   prisma: ReturnType<typeof createPrisma>,
   boss: PgBoss,
   job: Job<DeliveryJob | RouteJob>,
-  { tryId, kind, delivery }: Started,
+  { tryId, kind, pauseNumber, delivery }: Started,
   result: Awaited<ReturnType<typeof send>>,
 ) {
   return prisma.$transaction(async (tx) => {
@@ -240,13 +241,15 @@ function finish(
 
     const where = { id: delivery.id };
     const { finishedAt } = result;
+    // The route was paused after this try started, so its reply says nothing about the route any more.
+    const isLate = pauseNumber !== route.pauseNumber;
     if (result.outcome === "success") {
       await tx.delivery.update({
         where,
         data: { state: "delivered", finishedAt, jobId: null },
       });
       if (kind === "check") await resume(tx, boss, route);
-      else
+      else if (!isLate)
         await tx.route.update({
           where: { id: route.id },
           data: { failuresInARow: 0 },
@@ -256,6 +259,11 @@ function finish(
 
     if (kind === "check") {
       await queueCheck(tx, boss, route, result.startedAt);
+      return;
+    }
+    if (isLate) {
+      if (route.state === "paused") await hold(tx, delivery.id);
+      else await queueDelivery(tx, boss, delivery, rules.triesPerDelivery, 0);
       return;
     }
 

@@ -193,3 +193,86 @@ test("a catch-up that needs longer than one save may take still gets everything 
     await pool.query("drop function slow cascade");
   }
 }, 60_000);
+
+test("replies that come after the pause are saved on their tries and change nothing about the route", async () => {
+  const app = apps.add();
+  app.answer = ({ body }) => {
+    if (body.toString() === "late success")
+      return { status: 200, afterMs: 2_000 };
+    if (body.toString() === "late failure")
+      return { status: 500, afterMs: 2_000 };
+    return { status: 500 };
+  };
+  const { post, events, routeTo } = await sendTo([app.url]);
+  await runWorker({ secondsBetweenChecks: 600, openTriesPerApp: 5 });
+  for (const body of ["late success", "late failure"]) await post(body);
+  await until(() => app.open === 2);
+  for (const body of ["1", "2", "3"]) await post(body);
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  expect(app.open).toBe(2);
+  const atThePause = await routeTo(app.url);
+  await until(async () =>
+    (await events())
+      .slice(0, 2)
+      .every(({ deliveries }) => deliveries[0]?.tries[0]?.outcome),
+  );
+
+  const [success, failure] = (await events()).map(
+    ({ deliveries: [one] }) => one,
+  );
+  expect(success).toMatchObject({
+    state: "delivered",
+    tries: [{ outcome: "success", pauseNumber: 0 }],
+  });
+  expect(failure).toMatchObject({
+    state: "waiting",
+    tries: [{ outcome: "failure", replyCode: 500, pauseNumber: 0 }],
+  });
+  const { lastReply, ...route } = await routeTo(app.url);
+  expect(route).toMatchObject({ state: "paused", failuresInARow: 3, held: 4 });
+  // One of the 5 that were held is Delivered by now.
+  expect(atThePause).toMatchObject({ ...route, held: 5 });
+  expect(lastReply?.finishedAt).toEqual(
+    [success, failure]
+      .map((one) => one?.tries[0]?.finishedAt)
+      .toSorted((one, other) => Number(other) - Number(one))[0],
+  );
+});
+
+test("a late failure on a route that is sending again gives its event a fresh 5 tries", async () => {
+  const app = apps.add();
+  app.answer = ({ body }) =>
+    body.toString() === "late" && app.requests.length === 1
+      ? { status: 500, afterMs: 4_000 }
+      : { status: 500 };
+  const { post, onlyDelivery, events, finished, routeTo } = await sendTo([
+    app.url,
+  ]);
+  await runWorker({
+    secondsBetweenTries: [600, 600, 600, 600],
+    secondsBetweenChecks: 1,
+    openTriesPerApp: 5,
+  });
+  await post("late");
+  await until(() => app.open === 1);
+  const { delivery } = await onlyDelivery();
+  for (const body of ["1", "2", "3"]) await post(body);
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  app.answer = undefined;
+  await until(async () => (await routeTo(app.url)).state === "sending");
+  expect(app.open).toBe(1);
+  await finished();
+
+  const [late] = (await events()).map(({ deliveries: [one] }) => one);
+  expect(late).toMatchObject({
+    id: delivery.id,
+    state: "delivered",
+    triesLeft: 4,
+    tries: [{ outcome: "failure" }, { outcome: "success" }],
+  });
+  expect(await routeTo(app.url)).toMatchObject({
+    state: "sending",
+    failuresInARow: 0,
+    pauseNumber: 1,
+  });
+});
