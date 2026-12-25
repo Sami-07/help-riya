@@ -1,137 +1,22 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
-import { addApp, addSender, createAccount } from "database/account";
-import { createPrisma, type SenderKind } from "database/client";
-import { findEvent } from "database/event";
-import type { rules } from "database/rules";
-import pg from "pg";
-import { createReceiver } from "receiver/receive";
-import { serve } from "receiver/serve";
+import type { SenderKind } from "database/client";
+import { expect, test } from "vitest";
 import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  expect,
-  test,
-} from "vitest";
-import { checkNothingDisagrees } from "./check-nothing-disagrees.ts";
+  apps,
+  databaseUrl,
+  openJobs,
+  pool,
+  prisma,
+  runWorker,
+  sendTo,
+  until,
+  worker,
+} from "./event-path.ts";
 import { openGate } from "./gate.ts";
-import { createOwnDatabase } from "./own-database.ts";
 import { playApps } from "./play-apps.ts";
-import { startWorker } from "./start-worker.ts";
-
-const databaseUrl = await createOwnDatabase();
-const pool = new pg.Pool({ connectionString: databaseUrl });
-const prisma = createPrisma(pool);
-const receiver = createReceiver(databaseUrl);
-let served: Awaited<ReturnType<typeof serve>>;
-let apps: Awaited<ReturnType<typeof playApps>>;
-let worker: Awaited<ReturnType<typeof startWorker>> | undefined;
-
-beforeAll(async () => {
-  served = await serve(receiver.fetch);
-});
-
-beforeEach(async () => {
-  apps = await playApps();
-});
-
-afterEach(async () => {
-  await worker?.stop();
-  worker = undefined;
-  try {
-    await checkNothingDisagrees(prisma, pool, apps);
-  } finally {
-    await apps.close();
-    await pool.query('truncate "Account" cascade; delete from pgboss.job');
-  }
-});
-
-afterAll(async () => {
-  await served.close();
-  await receiver.close();
-  await prisma.$disconnect();
-  await pool.end();
-});
-
-/** An account with one sender whose events go to each of the given URLs. */
-async function sendTo(urls: string[], kind: SenderKind = "stripe") {
-  const account = await createAccount(prisma, {
-    clerkUserId: `user_${randomUUID()}`,
-    email: "riya@shop.in",
-    hasRealInbox: true,
-  });
-  const sender = await addSender(prisma, {
-    accountId: account.id,
-    kind,
-    name: "A sender",
-  });
-  for (const url of urls)
-    await addApp(prisma, { accountId: account.id, name: "An app", url });
-
-  const post = async (
-    body: string | Uint8Array<ArrayBuffer> = "{}",
-    headers: Record<string, string> = {},
-  ) => {
-    const reply = await fetch(`${served.url}/${kind}/${sender.token}`, {
-      method: "POST",
-      body,
-      headers,
-    });
-    expect(reply.status).toBe(200);
-  };
-  const events = async () => {
-    const saved = await prisma.event.findMany({
-      where: { accountId: account.id },
-      orderBy: { id: "asc" },
-      select: { id: true },
-    });
-    return Promise.all(
-      saved.map(async ({ id }) => {
-        const event = await findEvent(prisma, account.id, id);
-        if (!event) throw new Error("The event is gone");
-        return event;
-      }),
-    );
-  };
-  return {
-    post,
-    events,
-    /** The only delivery of the only event. */
-    onlyDelivery: async () => {
-      const [event] = await events();
-      const [delivery] = event?.deliveries ?? [];
-      if (!event || !delivery) throw new Error("There is no delivery");
-      return { event, delivery };
-    },
-    /** Waits until no delivery of the account is Waiting. */
-    finished: () =>
-      until(async () => {
-        const waiting = await prisma.delivery.count({
-          where: { event: { accountId: account.id }, state: "waiting" },
-        });
-        return waiting === 0;
-      }),
-  };
-}
-
-async function runWorker(changedRules: Partial<typeof rules> = {}) {
-  worker = await startWorker(databaseUrl, changedRules);
-  return worker;
-}
-
-const until = (isTrue: () => boolean | Promise<boolean>, timeout = 12_000) =>
-  expect.poll(isTrue, { timeout, interval: 50 }).toBe(true);
-
-const openJobs = async () => {
-  const { rows } = await pool.query<{ id: string }>(
-    "select id from pgboss.job where state < 'completed'",
-  );
-  return rows;
-};
 
 test("an event reaches its app in one request and is then Delivered", async () => {
   const app = apps.add();
@@ -604,7 +489,7 @@ test("a reply is still saved when the database was away for longer than the 20 s
   const gate = await openGate(databaseUrl);
   const answer = { status: 200, afterMs: 500 };
   app.answer = lastTry.answer = () => answer;
-  worker = await startWorker(gate.url);
+  const running = await runWorker({}, gate.url);
   try {
     await until(() => app.open + lastTry.open === 2);
     gate.shut();
@@ -622,7 +507,7 @@ test("a reply is still saved when the database was away for longer than the 20 s
   }
   await finished();
   await until(async () => (await openJobs()).length === 0);
-  await worker.stop();
+  await running.stop();
   await gate.close();
 
   expect([app.requests.length, lastTry.requests.length]).toEqual([1, 1]);
@@ -643,7 +528,7 @@ test("a reply is saved although the connection that was saving it went silent", 
     gate.silenceNextThatSends('"Delivery"');
     return undefined;
   };
-  worker = await startWorker(gate.url);
+  const running = await runWorker({}, gate.url);
   await post();
   await until(async () => {
     const { rows } = await pool.query(
@@ -656,7 +541,7 @@ test("a reply is saved although the connection that was saving it went silent", 
     25_000,
   );
   await finished();
-  await worker.stop();
+  await running.stop();
   await gate.close();
 
   expect(app.requests).toHaveLength(1);
@@ -670,13 +555,13 @@ test("a stop signal right after a long time without the database still saves the
     gate.shut();
     return undefined;
   };
-  worker = await startWorker(gate.url);
+  const running = await runWorker({}, gate.url);
   await post();
   await until(() => app.requests.length === 1);
   await sleep(22_000);
   gate.open();
-  worker.signalStop();
-  expect(await worker.exited).toBe(0);
+  running.signalStop();
+  expect(await running.exited).toBe(0);
   await gate.close();
 
   expect((await onlyDelivery()).delivery).toMatchObject({
