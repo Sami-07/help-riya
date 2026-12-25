@@ -307,12 +307,7 @@ async function findStillFailing(
       },
       select: { id: true },
     });
-    const code = await findCodeLine(
-      prisma,
-      app.accountId,
-      outage.id,
-      "failingSince",
-    );
+    const code = await findCodeLine(prisma, app.accountId, outage.id);
     return {
       id: failingId,
       kind: "failing",

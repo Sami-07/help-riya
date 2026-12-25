@@ -129,7 +129,7 @@ async function failingApp() {
     events,
     post,
     messages,
-    codeLine: () => findCodeLine(prisma, accountId, outage.id, "failingSince"),
+    codeLine: () => findCodeLine(prisma, accountId, outage.id),
     link: async (fullName = "riya-shop/orders") => {
       const repository = (await findRepositories(prisma, accountId)).find(
         (one) => one.fullName === fullName,
@@ -425,7 +425,7 @@ test("accounts do not share a repository of the same name, and cannot link or re
   ).rejects.toThrow();
   expect(await riya.codeLine()).toEqual(FORMS.none);
   expect(
-    await findCodeLine(prisma, other.accountId, riya.outage.id, "failingSince"),
+    await findCodeLine(prisma, other.accountId, riya.outage.id),
   ).toBeNull();
 });
 
@@ -579,7 +579,7 @@ test("no two repositories of an account have one name, also before the renamed o
   expect(await codeLine()).toMatchObject({ earlier: [] });
 });
 
-test("when an app fails again after a Resume, Home and the message count from then, and the outage's panel from its start", async () => {
+test("when an app fails again after a Resume, every screen and the message still count from the start of the outage", async () => {
   const { accountId, appId, outage, post, link, moveClockTo, messages } =
     await failingApp();
   moveClockTo(2 * MINUTE_MS);
@@ -598,7 +598,7 @@ test("when an app fails again after a Resume, Home and the message count from th
   expect(endedAt).toBeNull();
 
   const line =
-    "Code merged less than a minute before this started: 'after the Resume' by arjun-dev. It may be related.";
+    "Code merged 2 minutes before this started: 'before the outage' by arjun-dev. It may be related.";
   expect(
     (await findHome(prisma, accountId, "Asia/Kolkata")).happeningNow,
   ).toMatchObject([{ kind: "failing", code: { line } }]);
@@ -609,13 +609,12 @@ test("when an app fails again after a Resume, Home and the message count from th
     "Asia/Kolkata",
     50,
   );
-  expect(panel?.code?.line).toBe(
-    "Code merged 2 minutes before this started: 'before the outage' by arjun-dev. It may be related.",
-  );
+  expect(panel?.code).toEqual({ form: "may_be_related", line, earlier: [] });
   await lookForMessagesAt(failingSince.getTime() + HOUR_MS);
   const [failing] = await messages();
   expect(failing?.kind).toBe("failing");
   expect(failing?.body).toContain(line);
+  expect(failing?.body).not.toContain("after the Resume");
 }, 30_000);
 
 test("of 4 merges in the 30 minutes before, the newest 3 are shown", async () => {
