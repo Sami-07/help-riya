@@ -1,4 +1,4 @@
-import type { Outage, PrismaClient, TryOutcome } from "./generated/client.ts";
+import type { PrismaClient, TryOutcome } from "./generated/client.ts";
 import { findOutages, findResendable } from "./outage.ts";
 
 const DAY_MS = 86_400_000;
@@ -6,7 +6,8 @@ const DAY_MS = 86_400_000;
 type Stretch = { startedAt: Date; endedAt: Date | null };
 type Pause = Stretch & {
   outageId: string;
-  outage: Pick<Outage, "startedAt" | "pausedAt" | "failingSince" | "waitsFrom">;
+  firstFailedAt: Date;
+  outage: { startedAt: Date };
 };
 
 /** Each app of the account with one row for each sender that goes to it: how its last 24 hours went. */
@@ -38,14 +39,8 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
               select: {
                 ...stretch,
                 outageId: true,
-                outage: {
-                  select: {
-                    startedAt: true,
-                    pausedAt: true,
-                    failingSince: true,
-                    waitsFrom: true,
-                  },
-                },
+                firstFailedAt: true,
+                outage: { select: { startedAt: true } },
               },
             },
             sender: { select: { id: true, kind: true, name: true } },
@@ -123,16 +118,10 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
 /** What the bar draws over the green, the oldest first. No two of them overlap. */
 function partsOf(pauses: Pause[], ownerPauses: Stretch[], from: Date) {
   const failing = pauses
-    .map(({ outageId, outage, endedAt, ...pause }) => {
-      const isAt = (at: Date | null) =>
-        at?.getTime() === pause.startedAt.getTime();
-      // Home and the app's page tell a failure from its first failed try on. The outage has that time for the pause that
-      // opened it and for the one that started its wait again.
-      const startedAt = isAt(outage.pausedAt)
-        ? outage.startedAt
-        : isAt(outage.waitsFrom)
-          ? outage.failingSince
-          : pause.startedAt;
+    .map(({ outageId, outage, firstFailedAt, endedAt }) => {
+      // An outage never begins before the end of the one before it.
+      const startedAt =
+        firstFailedAt < outage.startedAt ? outage.startedAt : firstFailedAt;
       // Nothing is sent from then on, so nothing fails. Resume ends both pauses.
       const byOwner = ownerPauses.find(
         (one) =>
