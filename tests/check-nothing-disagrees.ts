@@ -143,7 +143,7 @@ export async function checkNothingDisagrees(
 /** The words of a message as the text of its email has them: each link's address stands behind its sentence. */
 const textOf = ({ appId, body }: { appId: string; body: string }) =>
   `${body.replaceAll(
-    /(See the current list here|Re-send (?:it|them) in Catchup when the app is ready)\.$/gm,
+    /(See the current list here)\.$/gm,
     `$1: https://catchup.test/events?state=stuck&app=${appId}`,
   )}: https://catchup.test/apps/${appId}`;
 

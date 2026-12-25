@@ -247,7 +247,7 @@ Open Orders app in Catchup`,
 
 Last reply from the app: 422 Unprocessable Entity, No such order.
 
-The event is saved. Re-send it in Catchup when the app is ready: ${STUCK_LINK}
+The event is saved. Re-send it in Catchup when the app is ready.
 
 Open Orders app in Catchup`,
   },
@@ -284,10 +284,7 @@ Open Orders app in Catchup`,
     expect(rowsOf(email.html)).toEqual(rows);
     expect(linksOf(email.html)).toEqual([
       ...(kind === "stuck_events"
-        ? [
-            ["See the current list here", STUCK_LINK],
-            ["Re-send it in Catchup", STUCK_LINK],
-          ]
+        ? [["See the current list here", STUCK_LINK]]
         : []),
       ["Open Orders app in Catchup", LINK],
     ]);
@@ -350,17 +347,11 @@ test("a paragraph that only some messages have is in the HTML too", async () => 
   });
   const last =
     "This is the last email today. Further messages are in the product.";
-  const { html, text } = await send("working_again", {
+  const { html } = await send("working_again", {
     subject,
     paragraphs: [...paragraphs, last],
   });
-  expect(linksOf(html)).toEqual([
-    ["Re-send them in Catchup", STUCK_LINK],
-    ["Open Orders app in Catchup", LINK],
-  ]);
-  expect(text).toContain(
-    `Re-send them in Catchup when the app is ready: ${STUCK_LINK}\n`,
-  );
+  expect(linksOf(html)).toEqual([["Open Orders app in Catchup", LINK]]);
   for (const text of [
     "Orders app is working again. 28 delivered, 2 are stuck, 1 was not sent",
     "Orders app is working again since 12:45. 28 delivered, 2 are stuck, 1 was not sent.",

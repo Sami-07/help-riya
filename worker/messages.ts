@@ -41,9 +41,6 @@ const TRANSACTION = { maxWait: 5_000, timeout: 5_000 };
 const LAST_EMAIL_TODAY =
   "This is the last email today. Further messages are in the product.";
 
-// Outages that were over without the app having worked again, because the owner turned its failing senders off.
-const endedByOwner = new Set<string>();
-
 /** Saves every message that is due and has Resend send the ones that go out by email. */
 export async function lookForMessages(prisma: Database) {
   for (const { id } of await findAppsToLookAt(prisma)) {
@@ -191,7 +188,9 @@ async function findWorkingAgain(
   now: Date,
 ): Promise<Due | undefined> {
   for (const outage of app.outages) {
-    if (outage.endedAt === null || endedByOwner.has(outage.id)) continue;
+    if (outage.endedAt === null) continue;
+    const recoveredAt = await findRecovery(prisma, outage);
+    if (!recoveredAt) continue;
     const over = await findOutage(prisma, app.accountId, outage.id);
     if (!over) continue;
     const { waited, delivered, stuck, waiting, events, lastReply } = over;
@@ -206,11 +205,6 @@ async function findWorkingAgain(
     const idsNow = (state: DeliveryState) =>
       theirStates.filter((one) => one.state === state).map(({ id }) => id);
     const stuckNow = idsNow("stuck");
-    const recoveredAt = await findRecovery(prisma, outage);
-    if (!recoveredAt) {
-      endedByOwner.add(outage.id);
-      continue;
-    }
     // The last one to fail was turned off by the owner, and from then on nothing failed.
     const since =
       lastReply && lastReply.at > recoveredAt ? outage.endedAt : recoveredAt;
@@ -231,17 +225,20 @@ async function findWorkingAgain(
   }
 }
 
-/** When the last of the senders that recovered got an event through after its own last failure, also one that did not wait. */
+/**
+ * When the last of the senders that recovered got an event through after its own last failure, also one that did not
+ * wait, or that came after the outage when all that waited got stuck. A sender that the owner turned off is left out.
+ */
 async function findRecovery(
   prisma: Database,
-  { id, pausedAt, endedAt }: Outage,
+  { id, appId, pausedAt, endedAt }: Outage,
 ) {
   const [found] = await prisma.$queryRaw<{ at: Date | null }[]>`
     with run as (
-      select id as "deliveryId", "routeId", coalesce(cardinality("resentAt"), 0) as resend
+      select id as "deliveryId", "routeId", coalesce(cardinality("resentAt"), 0) as resend, state
       from "Delivery" where "outageId" = ${id}::uuid
       union all
-      select earlier."deliveryId", delivery."routeId", earlier.resend
+      select earlier."deliveryId", delivery."routeId", earlier.resend, earlier.state
       from "EarlierRun" earlier join "Delivery" delivery on delivery.id = earlier."deliveryId"
       where earlier."outageId" = ${id}::uuid
     ), failed as (
@@ -251,10 +248,14 @@ async function findRecovery(
       group by run."routeId"
     ), recovered as (
       select min(taken."finishedAt") as at
-      from (select distinct "routeId" from run) route
+      from (select "routeId", bool_or(state = 'not_sent') as "wasTurnedOff" from run group by "routeId") route
       left join failed on failed."routeId" = route."routeId"
       join "Try" taken on taken."routeId" = route."routeId" and taken.outcome = 'success'
-      where taken."finishedAt" > coalesce(failed.at, ${pausedAt}) and taken."finishedAt" <= ${endedAt}
+      where taken."finishedAt" > coalesce(failed.at, ${pausedAt})
+        and (taken."finishedAt" <= ${endedAt} or not route."wasTurnedOff")
+        and not exists (
+          select from "Outage" later
+          where later."appId" = ${appId}::uuid and later."pausedAt" > ${pausedAt} and later."startedAt" < taken."finishedAt")
       group by route."routeId"
     )
     select max(at) as at from recovered`;

@@ -7,8 +7,7 @@ import type {
 import { rules } from "./rules.ts";
 
 /** The words that lead to the app's stuck events. A text that is split at them keeps them, at every odd place. */
-export const STUCK_LINK =
-  /(See the current list here|Re-send (?:it|them) in Catchup)/;
+export const STUCK_LINK = /(See the current list here)/;
 
 /** The key of a message about an outage. An outage that goes on after we had stopped trying can have each kind again. */
 export function outageMessageId(

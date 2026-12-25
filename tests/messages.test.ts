@@ -66,8 +66,12 @@ async function look() {
 afterAll(() => vi.unstubAllEnvs());
 
 /** An account in India with one app, and what its owner can read and press. */
-async function openAccount(url: string, minutesBeforeFailingMessage = 1) {
-  const account = await sendTo([url]);
+async function openAccount(
+  url: string,
+  minutesBeforeFailingMessage = 1,
+  hasRealInbox = true,
+) {
+  const account = await sendTo([url], "stripe", hasRealInbox);
   const { accountId } = account;
   await saveTimeZone(prisma, accountId, "Asia/Kolkata");
   const { id: appId } = await prisma.app.findFirstOrThrow({
@@ -584,7 +588,7 @@ We will email you when it is working again.`);
         body: `Orders app has failed for 3 days and we have stopped trying. 2 events are saved. Press Resume when the app is fixed.
 
 That is 2 from Stripe.
-Last reply from the app: 503 Service Unavailable.
+Last reply from the app: 503 Service Unavailable, <html>Busy</html>.
 
 New events are still saved. When you press Resume, we will send everything that is saved.
 
@@ -674,6 +678,38 @@ Open Orders app in Catchup`,
       expect((await owner.lastMessage()).body).toContain(
         `Orders app is working again since ${inIndia(Number(finishedAt), first + MINUTE)}. 0 delivered, 1 is stuck.`,
       );
+    }, 30_000);
+
+    test("the working again message of an outage in which nothing got through comes when the app takes its next event", async () => {
+      const app = apps.add();
+      app.switch = "failing";
+      const owner = await openAccount(app.url);
+      // An event is stuck after one failed try, and two of those in a row pause the app.
+      await runWorker({
+        secondsBetweenTries: [],
+        secondsBetweenChecks: 600,
+        failuresInARowBeforePause: 2,
+      });
+      await owner.post("1");
+      await until(async () => (await owner.page()).stuck === 1);
+      await owner.post("2");
+      const first = (await owner.failing()) + MINUTE;
+      expect(await owner.lookAt(first)).toContain(FAILING);
+      await owner.resume();
+      await owner.isOver();
+      expect(await owner.outage()).toMatchObject({ delivered: 0, stuck: 1 });
+      expect(await owner.lookAt(first + MINUTE)).toEqual([]);
+      app.switch = "working";
+      await owner.post("3");
+      await until(
+        async () =>
+          (await prisma.delivery.count({ where: { state: "delivered" } })) ===
+          1,
+      );
+      expect(await owner.lookAt(first + HOUR)).toEqual([
+        "Orders app is working again. 0 delivered, 1 is stuck",
+      ]);
+      expect(await owner.lookAt(first + 9 * HOUR)).toEqual([]);
     }, 30_000);
 
     test("the next message about stuck events comes a day after the last one, and only when new ones got stuck", async () => {
@@ -911,7 +947,10 @@ Open Orders app in Catchup`,
       for (const app of both) app.switch = "failing";
       const owner = await sendTo(both.map(({ url }) => url));
       const postFromShopify = await owner.addPoster("shopify");
-      await prisma.app.updateMany({ data: { minutesBeforeFailingMessage: 1 } });
+      for (const { id } of await prisma.app.findMany())
+        await updateApp(prisma, owner.accountId, id, {
+          minutesBeforeFailingMessage: 1,
+        });
       await owner.post("1");
       for (const body of ["2", "3"]) await postFromShopify(body);
       for (const { url } of both)
@@ -1321,11 +1360,8 @@ Open Orders app in Catchup`,
       const saved = await prisma.app.findMany({ orderBy: { id: "asc" } });
       // 19 messages after a minute, the 20th after 5 and the 21st after 15.
       for (const [index, { id }] of saved.entries())
-        await prisma.app.update({
-          where: { id },
-          data: {
-            minutesBeforeFailingMessage: index < 19 ? 1 : index === 19 ? 5 : 15,
-          },
+        await updateApp(prisma, accountId, id, {
+          minutesBeforeFailingMessage: index < 19 ? 1 : index === 19 ? 5 : 15,
         });
       await post();
       await until(
@@ -1389,11 +1425,7 @@ Open Orders app in Catchup`,
     test("an account with no real inbox gets every message in the product, and Resend is asked nothing", async () => {
       const app = apps.add();
       app.switch = "failing";
-      const owner = await openAccount(app.url);
-      await prisma.account.update({
-        where: { id: owner.accountId },
-        data: { hasRealInbox: false },
-      });
+      const owner = await openAccount(app.url, 1, false);
       await owner.post();
       const first = (await owner.failing()) + MINUTE;
       const said = { isEmailed: false };

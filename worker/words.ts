@@ -178,11 +178,9 @@ function lastReplyIs(reply: Reply | null) {
   const { replyCode, reason, replyText } = reply;
   const code = `${String(replyCode)} ${STATUS_CODES[replyCode ?? 0] ?? ""}`;
   const shown = cut(replyText ?? "");
-  // The code of a web page tells nobody anything.
-  const isReadable = shown !== "" && !shown.startsWith("<");
   const inWords =
     reason === null
-      ? `${code.trim()}${isReadable ? `, ${shown}` : ""}`
+      ? `${code.trim()}${shown === "" ? "" : `, ${shown}`}`
       : cut(reason);
   return `Last reply from the app: ${inWords}.`;
 }
