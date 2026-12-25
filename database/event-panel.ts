@@ -1,5 +1,6 @@
 import { STATUS_CODES } from "node:http";
 import { customerOf, LARGEST_BODY_NAMED, titleOf } from "./event-title.ts";
+import { headersOf, textOf } from "./event-text.ts";
 import { findEvent } from "./event.ts";
 import type { PrismaClient } from "./generated/client.ts";
 import { readJson } from "./json.ts";
@@ -17,7 +18,8 @@ export async function findEventPanel(
 ) {
   const event = await findEvent(prisma, accountId, eventId);
   if (!event) return null;
-  const { sender, type, body, bodyText, receivedAt } = event;
+  const { sender, type, body, receivedAt } = event;
+  const bodyText = textOf(event);
   const namedBy =
     type !== null && body.length <= LARGEST_BODY_NAMED ? bodyText : null;
   const isJson = bodyText !== null && readJson(bodyText) !== undefined;
@@ -45,7 +47,7 @@ export async function findEventPanel(
     /** Null when the body is not text. */
     payload: laidOut ?? bodyText,
     isTooLongLaidOut: isJson && laidOut === null,
-    headers: pairs(event.headers),
+    headers: headersOf(event),
   };
 }
 
@@ -184,12 +186,3 @@ function layOut(json: string) {
 }
 
 const isEnd = (part: string | undefined) => part === "}" || part === "]";
-
-function pairs(headers: Event["headers"]) {
-  return (Array.isArray(headers) ? headers : []).flatMap((pair) => {
-    const [name, value] = Array.isArray(pair) ? pair : [];
-    return typeof name === "string" && typeof value === "string"
-      ? [{ name, value }]
-      : [];
-  });
-}

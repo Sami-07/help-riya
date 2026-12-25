@@ -1,6 +1,6 @@
 import { fromPrisma, type PgBoss } from "pg-boss";
 import { inShortSave } from "./controls.ts";
-import { matching, type EventFilters } from "./events.ts";
+import { inTime, matching, type EventFilters } from "./events.ts";
 import { Prisma, type PrismaClient } from "./generated/client.ts";
 import { DELIVERY_QUEUE, type DeliveryJob } from "./queue.ts";
 import { rules } from "./rules.ts";
@@ -19,12 +19,14 @@ export async function countResendable(
 ) {
   const askedAt = new Date();
   const limit = rules.deliveriesPerResend;
-  const matches = await prisma.delivery.findMany({
-    where: resendable(accountId, selection),
-    orderBy: [{ finishedAt: "asc" }, { number: "asc" }],
-    take: limit + 1,
-    select: { id: true, number: true, appId: true },
-  });
+  const matches = await inTime(prisma, selection.filters, (tx) =>
+    tx.delivery.findMany({
+      where: resendable(accountId, selection),
+      orderBy: [{ finishedAt: "asc" }, { number: "asc" }],
+      take: limit + 1,
+      select: { id: true, number: true, appId: true },
+    }),
+  );
   const deliveries = matches
     .slice(0, limit)
     .sort((one, other) => one.number - other.number);

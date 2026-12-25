@@ -1,5 +1,5 @@
 import { exec } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { Agent, request as httpRequest, type IncomingMessage } from "node:http";
 import { connect, createServer, type Socket } from "node:net";
@@ -124,7 +124,7 @@ test("an event is saved with one delivery per app and one job per delivery, and 
   expect(others).toEqual([]);
   expect(event).toMatchObject({
     accountId: account.id,
-    bodyText: body,
+    bodyText: body.toLowerCase(),
     type: "payment_intent.succeeded",
     senderEventId: "evt_1",
     customerEmail: "meera@shop.in",
@@ -222,7 +222,7 @@ test("a body that is not JSON, an event with no email and a repeated event are e
       event.customerEmail,
     ]),
   ).toEqual([
-    ["not JSON", null, null],
+    ["not json", null, null],
     ['{"id":"evt_2","type":"payout.paid"}', "evt_2", null],
     ['{"id":"evt_2","type":"payout.paid"}', "evt_2", null],
     ["", null, null],
@@ -230,6 +230,25 @@ test("a body that is not JSON, an event with no email and a repeated event are e
   expect(
     await jobsOf(events.flatMap((event) => event.deliveries)),
   ).toHaveLength(4);
+});
+
+test("the largest body that Vercel lets through is saved whole and in time", async () => {
+  const { sender } = await newRoute("other");
+  // Random, because it is the most work for the search's index.
+  const body = randomBytes(3_375_000).toString("base64");
+  expect(body).toHaveLength(4_500_000);
+  expect((await post(`/other/${sender.token}`, body)).status).toBe(200);
+  const [event] = await eventsOf(sender.id);
+  expect(event && Buffer.from(event.body).equals(Buffer.from(body))).toBe(true);
+});
+
+test("an event whose sender's ID is very long is saved", async () => {
+  const { sender } = await newRoute();
+  // Random, because Postgres would make a repeated letter small enough for any index.
+  const id = randomBytes(6_000).toString("base64");
+  const reply = await post(`/stripe/${sender.token}`, JSON.stringify({ id }));
+  expect(reply.status).toBe(200);
+  expect(await eventsOf(sender.id)).toMatchObject([{ senderEventId: id }]);
 });
 
 test("only a POST to the receiving URL of a sender is accepted, and nothing else is saved", async () => {

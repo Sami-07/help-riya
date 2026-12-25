@@ -4,6 +4,7 @@ import * as account from "database/account";
 import { findUrlProblem } from "database/app-url";
 import type { TestAppSwitch } from "database/client";
 import * as controls from "database/controls";
+import { SlowSearch } from "database/events";
 import * as merge from "database/merge";
 import * as resend from "database/resend";
 import { rules } from "database/rules";
@@ -11,7 +12,7 @@ import * as testApp from "database/test-app";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
-import { getAccount, prisma, queue } from "./account";
+import { getAccount, prisma, prismaFor, queue } from "./account";
 import { getReceiverUrl } from "./receiver-url";
 
 const name = z
@@ -49,12 +50,14 @@ const timeZone = z.string().refine((text) => {
     return false;
   }
 });
-const selection = z.object({
-  filters: z.object({
+// Strict: a filter that is dropped here would re-send events that she did not select.
+const selection = z.strictObject({
+  filters: z.strictObject({
     state: z.enum(["stuck", "waiting", "delivered", "not_sent"]).optional(),
     appId: z.uuid().optional(),
     senderId: z.uuid().optional(),
     testBatchId: z.uuid().optional(),
+    search: z.string().optional(),
   }),
   eventIds: z.array(z.uuid()).optional(),
 });
@@ -190,10 +193,20 @@ function testAppsUrl() {
   return TEST_APP_URL;
 }
 
-/** What the question before a re-send says. */
+/** What the question before a re-send says, or in words why there is none. */
 export async function countResendable(selected: resend.Selection) {
   const { id: accountId } = await getAccount();
-  return resend.countResendable(prisma, accountId, selection.parse(selected));
+  const asked = selection.parse(selected);
+  try {
+    return await resend.countResendable(
+      prismaFor(asked.filters),
+      accountId,
+      asked,
+    );
+  } catch (error) {
+    if (error instanceof SlowSearch) return error.message;
+    throw error;
+  }
 }
 
 /** With the time of the question it leaves out what was re-sent since. */
