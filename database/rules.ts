@@ -14,6 +14,23 @@ export const rules = {
   deliveriesPerResend: 10_000,
   openTriesPerApp: 3,
   openTriesInTotal: 33,
+  secondsPerMinuteOfWait: 60,
+  secondsBetweenReminders: 24 * 60 * 60,
+  secondsBetweenStuckMessages: 24 * 60 * 60,
+  ownerPauseMessageAfterSeconds: 60 * 60,
+  // Of one account. The seconds are counted from the first of them.
+  emailsPerAccount: 20,
+  emailCountStartsAgainAfterSeconds: 24 * 60 * 60,
+  secondsBetweenLooksForMessages: 10,
+  // Longer than a request to Resend can take, so the same email is not asked for twice at once.
+  askResendAgainAfterSeconds: 30,
+  // Resend forgets an idempotency key after 24 hours, and would then send the email a second time.
+  stopAskingResendAfterSeconds: 23 * 60 * 60,
   testAppSlowSeconds: 5,
   testAppTooSlowSeconds: 15,
+  // An open page reads them all again every 5 seconds.
+  testAppLinesAtMost: 1_000,
+  eventsListedAtMost: 1_000,
+  // A send is over within 10 seconds, whatever the receiver does.
+  testSendStoppedAfterSeconds: 15,
 };

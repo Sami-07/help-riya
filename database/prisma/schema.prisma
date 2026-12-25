@@ -54,45 +54,78 @@ enum TryOutcome {
   no_reply_recorded
 }
 
+enum MessageKind {
+  failing
+  still_failing
+  stopped_trying
+  working_again
+  stuck_events
+  paused_by_owner
+}
+
+enum MessageOutcome {
+  emailed
+  no_real_inbox
+  limit_reached
+  refused
+}
+
+enum SampleEvent {
+  payment_succeeded
+  checkout_completed
+  refund_created
+  order_created
+  order_updated
+  order_cancelled
+  code_merged
+  code_pushed
+}
+
 model Account {
-  id           String   @id @default(uuid(7)) @db.Uuid
-  clerkUserId  String   @unique
+  id           String      @id @default(uuid(7)) @db.Uuid
+  clerkUserId  String      @unique
   email        String
   timeZone     String?
   hasRealInbox Boolean
   senders      Sender[]
   apps         App[]
   events       Event[]
+  messages     Message[]
+  testBatches  TestBatch[]
 }
 
 model Sender {
-  id        String     @id @default(uuid(7)) @db.Uuid
-  accountId String     @db.Uuid
-  account   Account    @relation(fields: [accountId], references: [id])
-  kind      SenderKind
-  name      String
-  token     String     @unique
-  routes    Route[]
-  events    Event[]
+  id          String      @id @default(uuid(7)) @db.Uuid
+  accountId   String      @db.Uuid
+  account     Account     @relation(fields: [accountId], references: [id])
+  kind        SenderKind
+  name        String
+  token       String      @unique
+  routes      Route[]
+  events      Event[]
+  testBatches TestBatch[]
 }
 
 model App {
-  id                          String         @id @default(uuid(7)) @db.Uuid
-  accountId                   String         @db.Uuid
-  account                     Account        @relation(fields: [accountId], references: [id])
+  id                          String           @id @default(uuid(7)) @db.Uuid
+  accountId                   String           @db.Uuid
+  account                     Account          @relation(fields: [accountId], references: [id])
   name                        String
   kind                        AppKind
   url                         String
-  testAppToken                String?        @unique
+  testAppToken                String?          @unique
   testAppSwitch               TestAppSwitch?
-  minutesBeforeFailingMessage Int            @default(30)
-  pausedByOwnerAt             DateTime?      @db.Timestamptz(3)
+  minutesBeforeFailingMessage Int              @default(30)
+  pausedByOwnerAt             DateTime?        @db.Timestamptz(3)
   routes                      Route[]
   deliveries                  Delivery[]
   outages                     Outage[]
   testAppReceipts             TestAppReceipt[]
   ownerPauses                 OwnerPause[]
   ownerRestarts               OwnerRestart[]
+  /// When a message last told the owner about stuck events of this app.
+  toldOfStuckAt               DateTime?        @db.Timestamptz(3)
+  messages                    Message[]
 }
 
 /// What a test app wrote down: one row for each event it acted on, however often the event came in.
@@ -131,40 +164,72 @@ model OwnerRestart {
 }
 
 model Route {
-  id                String     @id @default(uuid(7)) @db.Uuid
-  senderId          String     @db.Uuid
-  sender            Sender     @relation(fields: [senderId], references: [id])
-  appId             String     @db.Uuid
-  app               App        @relation(fields: [appId], references: [id])
-  isOn              Boolean    @default(true)
-  turnedOffAt       DateTime?  @db.Timestamptz(3)
+  id                String       @id @default(uuid(7)) @db.Uuid
+  senderId          String       @db.Uuid
+  sender            Sender       @relation(fields: [senderId], references: [id])
+  appId             String       @db.Uuid
+  app               App          @relation(fields: [appId], references: [id])
+  createdAt         DateTime     @default(now()) @db.Timestamptz(3)
+  isOn              Boolean      @default(true)
+  turnedOffAt       DateTime?    @db.Timestamptz(3)
   /// Paused by us. A pause by the owner is on the app.
-  state             RouteState @default(sending)
-  failuresInARow    Int        @default(0)
+  state             RouteState   @default(sending)
+  failuresInARow    Int          @default(0)
   /// When the first of the failures in a row was sent.
-  firstFailedAt     DateTime?  @db.Timestamptz(3)
-  pausedAt          DateTime?  @db.Timestamptz(3)
+  firstFailedAt     DateTime?    @db.Timestamptz(3)
+  pausedAt          DateTime?    @db.Timestamptz(3)
   /// Goes up at every pause.
-  pauseNumber       Int        @default(0)
+  pauseNumber       Int          @default(0)
   /// The one pg-boss job that may act on this route next: its next check, or the rest of its catch-up.
-  jobId             String?    @db.Uuid
+  jobId             String?      @db.Uuid
   /// The number of the held delivery that was checked last.
   lastCheckedNumber Int?
   /// Checking stops when a pause has lasted too long.
-  checkingStoppedAt DateTime?  @db.Timestamptz(3)
+  checkingStoppedAt DateTime?    @db.Timestamptz(3)
   /// The open outage it belongs to: from its pause until everything it held has a job again.
-  outageId          String?    @db.Uuid
-  outage            Outage?    @relation(fields: [outageId], references: [id])
+  outageId          String?      @db.Uuid
+  outage            Outage?      @relation(fields: [outageId], references: [id])
   /// Set when the owner started the checking again after it had stopped. Empty: it goes on since the pause.
-  checkingSince     DateTime?  @db.Timestamptz(3)
+  checkingSince     DateTime?    @db.Timestamptz(3)
   /// The number of the newest delivery that was held when the last pause ended.
   heldUpTo          Int?
   /// When the last pause ended. Turning the route off empties both.
-  pauseEndedAt      DateTime?  @db.Timestamptz(3)
+  pauseEndedAt      DateTime?    @db.Timestamptz(3)
   deliveries        Delivery[]
   tries             Try[]
+  pauses            RoutePause[]
+  offs              RouteOff[]
 
   @@unique([senderId, appId])
+}
+
+/// One time that the owner had the route turned off. It is saved when that time ends.
+model RouteOff {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  routeId   String   @db.Uuid
+  route     Route    @relation(fields: [routeId], references: [id])
+  startedAt DateTime @db.Timestamptz(3)
+  endedAt   DateTime @db.Timestamptz(3)
+
+  @@index([routeId, endedAt])
+}
+
+/// One pause of a route by us. It is kept after it ends, and has no end while it is on.
+model RoutePause {
+  id                String     @id @default(uuid(7)) @db.Uuid
+  routeId           String     @db.Uuid
+  route             Route      @relation(fields: [routeId], references: [id])
+  outageId          String     @db.Uuid
+  outage            Outage     @relation(fields: [outageId], references: [id])
+  /// When the first of the failures in a row that led to it was sent.
+  firstFailedAt     DateTime   @default(now()) @db.Timestamptz(3)
+  startedAt         DateTime   @db.Timestamptz(3)
+  endedAt           DateTime?  @db.Timestamptz(3)
+  /// The times we stopped checking because it had lasted too long. Try now starts the checking again.
+  checkingStoppedAt DateTime[] @db.Timestamptz(3)
+
+  @@index([routeId, startedAt])
+  @@index([outageId])
 }
 
 model Event {
@@ -181,34 +246,60 @@ model Event {
   type          String?
   senderEventId String?
   customerEmail String?
+  /// Only a sample event has one.
+  testBatchId   String?    @db.Uuid
+  testBatch     TestBatch? @relation(fields: [testBatchId], references: [id])
   deliveries    Delivery[]
 
   @@index([senderId, receivedAt(sort: Desc)])
   @@index([accountId, receivedAt, id, senderId])
+  @@index([testBatchId])
+}
+
+/// One press of Send on the "Test" page.
+model TestBatch {
+  id        String      @id @default(uuid(7)) @db.Uuid
+  accountId String      @db.Uuid
+  account   Account     @relation(fields: [accountId], references: [id])
+  senderId  String      @db.Uuid
+  sender    Sender      @relation(fields: [senderId], references: [id])
+  sample    SampleEvent
+  askedFor  Int
+  /// Empty until the last answer is in, as are the two below.
+  accepted  Int?
+  refused   Int?
+  tookMs    Int?
+  sentAt    DateTime    @db.Timestamptz(3)
+  events    Event[]
+
+  @@index([accountId, sentAt])
 }
 
 /// The index of the ones that have a time to go out is only in the migration, written by hand.
 model Delivery {
-  id         String        @id @default(uuid(7)) @db.Uuid
+  id          String        @id @default(uuid(7)) @db.Uuid
   /// Rises with every delivery saved. The lowest is the oldest.
-  number     Int           @unique @default(autoincrement())
-  eventId    String        @db.Uuid
-  event      Event         @relation(fields: [eventId], references: [id])
-  routeId    String        @db.Uuid
-  route      Route         @relation(fields: [routeId], references: [id])
-  appId      String        @db.Uuid
-  app        App           @relation(fields: [appId], references: [id])
-  state      DeliveryState @default(waiting)
-  triesLeft  Int
-  nextTryAt  DateTime?     @db.Timestamptz(3)
-  resentAt   DateTime[]    @db.Timestamptz(3)
+  number      Int           @unique @default(autoincrement())
+  eventId     String        @db.Uuid
+  event       Event         @relation(fields: [eventId], references: [id])
+  routeId     String        @db.Uuid
+  route       Route         @relation(fields: [routeId], references: [id])
+  appId       String        @db.Uuid
+  app         App           @relation(fields: [appId], references: [id])
+  state       DeliveryState @default(waiting)
+  triesLeft   Int
+  nextTryAt   DateTime?     @db.Timestamptz(3)
+  resentAt    DateTime[]    @db.Timestamptz(3)
   /// The one pg-boss job that may send this delivery next.
-  jobId      String?       @db.Uuid
-  finishedAt DateTime?     @db.Timestamptz(3)
+  jobId       String?       @db.Uuid
+  finishedAt  DateTime?     @db.Timestamptz(3)
   /// The outage it waited in.
-  outageId   String?       @db.Uuid
-  outage     Outage?       @relation(fields: [outageId], references: [id])
-  tries      Try[]
+  outageId    String?       @db.Uuid
+  outage      Outage?       @relation(fields: [outageId], references: [id])
+  /// When a message told the owner that it is stuck. It can get stuck again later, after a re-send. The index that finds
+  /// the ones nobody was told about is only in the migration, written by hand.
+  toldAt      DateTime?     @db.Timestamptz(3)
+  tries       Try[]
   earlierRuns EarlierRun[]
 
   @@unique([eventId, routeId])
@@ -220,16 +311,25 @@ model Delivery {
 
 /// At most one per app is open. The unique index for that is only in the migration, written by hand.
 model Outage {
-  id         String     @id @default(uuid(7)) @db.Uuid
-  appId      String     @db.Uuid
-  app        App        @relation(fields: [appId], references: [id])
+  id           String       @id @default(uuid(7)) @db.Uuid
+  appId        String       @db.Uuid
+  app          App          @relation(fields: [appId], references: [id])
   /// When the first of the failures that led to the pause was sent.
-  startedAt  DateTime   @db.Timestamptz(3)
-  pausedAt   DateTime   @db.Timestamptz(3)
-  endedAt    DateTime?  @db.Timestamptz(3)
-  routes     Route[]
-  deliveries Delivery[]
-  earlierRuns EarlierRun[]
+  startedAt    DateTime     @db.Timestamptz(3)
+  pausedAt     DateTime     @db.Timestamptz(3)
+  endedAt      DateTime?    @db.Timestamptz(3)
+  /// The first of the failures that the messages and the app's page tell about. The same as `startedAt`, until `waitsFrom` is set again.
+  failingSince DateTime     @default(now()) @db.Timestamptz(3)
+  /// The owner's wait before the "failing" message counts from here: the first pause. A Resume after the owner's own pause
+  /// or after we had stopped trying empties it. The next pause sets it again, and so does one that comes after the app
+  /// had recovered, when its owner was told nothing yet.
+  waitsFrom    DateTime?    @db.Timestamptz(3)
+  routes       Route[]
+  deliveries   Delivery[]
+  earlierRuns  EarlierRun[]
+  messages     Message[]
+  pauses       RoutePause[]
+  tries        Try[]
 
   @@index([appId])
 }
@@ -250,6 +350,36 @@ model EarlierRun {
   @@index([outageId])
 }
 
+model Message {
+  /// Made of the app, the kind and when what it tells about started. Resend gets it as the idempotency key.
+  id        String          @id
+  accountId String          @db.Uuid
+  account   Account         @relation(fields: [accountId], references: [id])
+  appId     String          @db.Uuid
+  app       App             @relation(fields: [appId], references: [id])
+  outageId  String?         @db.Uuid
+  outage    Outage?         @relation(fields: [outageId], references: [id])
+  kind      MessageKind
+  subject   String
+  /// The last paragraph is the text of the link to the app's page.
+  body      String
+  createdAt DateTime        @db.Timestamptz(3)
+  /// When we last asked Resend to send it.
+  askedAt   DateTime?       @db.Timestamptz(3)
+  /// Empty until Resend has answered.
+  outcome   MessageOutcome?
+  /// Resend's own ID of the email.
+  resendId  String?
+  /// Why Resend refused it. Empty when it gave no answer. With an empty outcome it refused our key, and is asked again.
+  refusal   String?
+
+  @@index([accountId, createdAt])
+  @@index([appId])
+  @@index([outageId])
+  @@index([outcome])
+}
+
+/// The index that finds the tries that are open is only in the migration, written by hand.
 model Try {
   id          String      @id @default(uuid(7)) @db.Uuid
   deliveryId  String      @db.Uuid
@@ -274,7 +404,11 @@ model Try {
   replyText   String?
   /// This failure was the last of those in a row that made us pause the route.
   pausedRoute Boolean     @default(false)
+  /// The outage that it is a step of: a check, or the failure that made us pause the route. Empty for every other try.
+  outageId    String?     @db.Uuid
+  outage      Outage?     @relation(fields: [outageId], references: [id])
 
   @@index([deliveryId])
   @@index([routeId, finishedAt])
+  @@index([outageId])
 }

@@ -241,9 +241,14 @@ async function startCheck(
     await closeOpenTry(tx, open.id, "");
   }
   if (stops) {
+    const checkingStoppedAt = new Date();
     await tx.route.update({
       where: { id: route.id },
-      data: { jobId: null, checkingStoppedAt: new Date() },
+      data: { jobId: null, checkingStoppedAt },
+    });
+    await tx.routePause.updateMany({
+      where: { routeId: route.id, endedAt: null },
+      data: { checkingStoppedAt: { push: checkingStoppedAt } },
     });
     return null;
   }
@@ -305,7 +310,8 @@ async function openTry(
   notSentId?: string,
 ) {
   const { pauseNumber } = route;
-  const start = { kind, pauseNumber, startedAt: new Date() };
+  const outageId = kind === "check" ? route.outageId : null;
+  const start = { kind, pauseNumber, outageId, startedAt: new Date() };
   const select = { id: true };
   const { id: tryId } = notSentId
     ? await tx.try.update({ where: { id: notSentId }, data: start, select })
@@ -387,7 +393,7 @@ function finish(
       await hold(tx, delivery.id, paused);
       await tx.try.update({
         where: { id: tryId },
-        data: { pausedRoute: true },
+        data: { pausedRoute: true, outageId: paused.outageId },
       });
       return;
     }

@@ -2,6 +2,7 @@ import type { createPrisma } from "database/client";
 import type pg from "pg";
 import { expect } from "vitest";
 import type { ReceivedRequest } from "./play-apps.ts";
+import type { playResend } from "./play-resend.ts";
 
 // How far the clock of a request at the app may be from the try it belongs to. Both run on this machine.
 const SLACK_MS = 250;
@@ -137,4 +138,49 @@ export async function checkNothingDisagrees(
     disagreements.push(`An app got ${eventId} and no try says so`);
 
   expect(disagreements).toEqual([]);
+}
+
+/** The words of a message as the text of its email has them: each link's address stands behind its sentence. */
+const textOf = ({ appId, body }: { appId: string; body: string }) =>
+  `${body.replaceAll(
+    /(See the current list here|Re-send (?:it|them) in Catchup when the app is ready)\.$/gm,
+    `$1: https://catchup.test/events?state=stuck&app=${appId}`,
+  )}: https://catchup.test/apps/${appId}`;
+
+/**
+ * Every email that Resend sent is a message with the same words and with links to its own app, and only those messages
+ * say they were emailed.
+ */
+export async function checkMessagesAgree(
+  prisma: ReturnType<typeof createPrisma>,
+  { sent }: Pick<Awaited<ReturnType<typeof playResend>>, "sent">,
+) {
+  const messages = await prisma.message.findMany();
+  const emailed = messages.filter(({ outcome }) => outcome === "emailed");
+  const byKey = <Row extends { key: string }>(rows: Row[]) =>
+    rows.toSorted((one, other) => one.key.localeCompare(other.key));
+  expect(
+    byKey(
+      emailed.map((message) => ({
+        key: message.id,
+        subject: message.subject,
+        text: textOf(message),
+        links: textOf(message).match(/https:\/\/catchup\.test\S+/g),
+        resendId: message.resendId,
+      })),
+    ),
+  ).toEqual(
+    byKey(
+      [...sent].map(([key, { id, email }]) => ({
+        key,
+        subject: email.subject,
+        text: email.text,
+        links: [...email.html.matchAll(/<a [^>]*href="([^"]*)"/g)].map(
+          ([, href]) => href?.replaceAll("&amp;", "&"),
+        ),
+        resendId: id,
+      })),
+    ),
+  );
+  expect(messages.filter(({ outcome }) => outcome === null)).toEqual([]);
 }

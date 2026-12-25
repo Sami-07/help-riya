@@ -1,5 +1,6 @@
 import { setDefaultAutoSelectFamilyAttemptTimeout } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
+import { findUrlProblem } from "database/app-url";
 import {
   connectionTo,
   createPrisma,
@@ -9,12 +10,14 @@ import {
 } from "database/client";
 import {
   DELIVERY_QUEUE,
+  MESSAGE_QUEUE,
   type DeliveryJob,
   type RouteJob,
 } from "database/queue";
 import { rules } from "database/rules";
 import { PgBoss } from "pg-boss";
 import { deliver, underWay } from "./deliver.ts";
+import { lookForMessages } from "./messages.ts";
 
 const LOOK_FOR_DEAD_JOBS_EVERY_MS = 5_000;
 const LAST_SAVES_MS = 8_000;
@@ -22,6 +25,13 @@ const LAST_SAVES_MS = 8_000;
 const connectionString = process.env.DIRECT_URL;
 if (!connectionString) throw new Error("DIRECT_URL is not set");
 const schemas = schemasOf(connectionString);
+for (const name of ["RESEND_API_KEY", "DASHBOARD_URL"])
+  if (!process.env[name]) throw new Error(`${name} is not set`);
+// Node puts the whole key into the error of each request when it cannot be a header.
+if (/\s/.test(process.env.RESEND_API_KEY ?? ""))
+  throw new Error("RESEND_API_KEY has a space in it");
+if (findUrlProblem(process.env.DASHBOARD_URL ?? ""))
+  throw new Error("DASHBOARD_URL is not a full address, with https://");
 
 // With the one connection for the signal these are 11 of the 15 that Supabase's session pooler allows.
 const pool = openPool(connectionString, {
@@ -48,7 +58,10 @@ const boss = new PgBoss({
   ...bossPool,
   schema: schemas.queue,
   migrate: false,
-  schedule: false,
+  schedule: true,
+  // How soon a new worker takes the schedule over from the one before.
+  cronMonitorIntervalSeconds: rules.secondsBetweenLooksForMessages,
+  maintenanceIntervalSeconds: 10 * 60,
   registerInstance: false,
   useListenNotify: true,
   supervise: false,
@@ -79,6 +92,21 @@ await boss.work<DeliveryJob | RouteJob>(
     if (job) await deliver(prisma, boss, job);
   },
 );
+await boss.work(
+  MESSAGE_QUEUE,
+  { pollingIntervalSeconds: 1, notifyPollingIntervalSeconds: 5 },
+  // The next look does what this one did not.
+  () =>
+    lookForMessages(prisma).catch((error: unknown) => {
+      console.error("The look for due messages failed:", error);
+    }),
+);
+await boss.schedule(
+  MESSAGE_QUEUE,
+  `*/${String(rules.secondsBetweenLooksForMessages)} * * * * *`,
+  null,
+  { precision: "second" },
+);
 
 const stopping = new AbortController();
 // Railway may send the signal a second time while the open sends finish.
@@ -93,7 +121,8 @@ console.log("The worker is running");
 // for the next backup look, up to 5 seconds more.
 while (!stopping.signal.aborted) {
   try {
-    await boss.supervise(DELIVERY_QUEUE);
+    for (const queue of [DELIVERY_QUEUE, MESSAGE_QUEUE])
+      await boss.supervise(queue);
     for (const { id } of boss.getWipData()) boss.notifyWorker(id);
   } catch (error) {
     console.error("The look for dead jobs failed:", error);

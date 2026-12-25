@@ -1,16 +1,24 @@
 import { fork } from "node:child_process";
 import { once } from "node:events";
 import type { rules } from "database/rules";
+import { PLAYED_API_KEY } from "./play-resend.ts";
+
+// Nothing listens there. No test may ever reach the real Resend.
+export const NO_RESEND = "http://127.0.0.1:9";
 
 /** Runs the worker as its own process, with some of the numbers of the rules changed. */
 export async function startWorker(
   databaseUrl: string,
   changedRules: Partial<typeof rules> = {},
+  resendUrl = NO_RESEND,
 ) {
   const child = fork(new URL("./worker-process.ts", import.meta.url), {
     env: {
       ...process.env,
       DIRECT_URL: databaseUrl,
+      RESEND_BASE_URL: resendUrl,
+      RESEND_API_KEY: PLAYED_API_KEY,
+      DASHBOARD_URL: "https://catchup.test",
       CHANGED_RULES: JSON.stringify(changedRules),
     },
     execArgv: [],

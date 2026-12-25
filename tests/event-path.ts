@@ -3,28 +3,36 @@ import { addApp, addSender, createAccount } from "database/account";
 import { createPrisma, type SenderKind } from "database/client";
 import { findApp } from "database/app";
 import { findEvent } from "database/event";
-import { findOutages } from "database/outage";
+import { findMessages } from "database/message";
+import { findOutage, findOutages } from "database/outage";
 import type { rules } from "database/rules";
 import pg from "pg";
 import { createReceiver } from "receiver/receive";
 import { serve } from "receiver/serve";
 import { afterAll, afterEach, beforeAll, beforeEach, expect } from "vitest";
-import { checkNothingDisagrees } from "./check-nothing-disagrees.ts";
+import {
+  checkMessagesAgree,
+  checkNothingDisagrees,
+} from "./check-nothing-disagrees.ts";
 import { createOwnDatabase } from "./own-database.ts";
 import { playApps } from "./play-apps.ts";
+import { playResend } from "./play-resend.ts";
 import { startWorker } from "./start-worker.ts";
 
 // What every test of the event's path needs. Each test file that imports this gets its own database.
 export const databaseUrl = await createOwnDatabase();
 export const pool = new pg.Pool({ connectionString: databaseUrl });
 export const prisma = createPrisma(pool);
-const receiver = createReceiver(databaseUrl);
-let served: Awaited<ReturnType<typeof serve>>;
+export const receiver = createReceiver(databaseUrl);
+export let served: Awaited<ReturnType<typeof serve>>;
 export let apps: Awaited<ReturnType<typeof playApps>>;
+export let resend: Awaited<ReturnType<typeof playResend>>;
 export let worker: Awaited<ReturnType<typeof startWorker>> | undefined;
 
 beforeAll(async () => {
   served = await serve(receiver.fetch);
+  // One server for the whole file: the code that asks it reads the address only once, and a port that is given back between two tests can be taken.
+  resend = await playResend();
   // Nothing is ever deleted from our tables. A delete fails here, in every test.
   await pool.query(`
     create function refuse_delete() returns trigger language plpgsql as $$ begin raise 'a row was deleted'; end $$;
@@ -40,6 +48,10 @@ beforeAll(async () => {
       "Try",
       "Outage",
       "EarlierRun",
+      "Message",
+      "RoutePause",
+      "RouteOff",
+      "TestBatch",
     ]
       .map(
         (table) =>
@@ -57,14 +69,17 @@ afterEach(async () => {
   worker = undefined;
   try {
     await checkNothingDisagrees(prisma, pool, apps);
+    await checkMessagesAgree(prisma, resend);
   } finally {
     await apps.close();
+    resend.reset();
     await pool.query('truncate "Account" cascade; delete from pgboss.job');
   }
 });
 
 afterAll(async () => {
   await served.close();
+  await resend.close();
   await receiver.close();
   await prisma.$disconnect();
   await pool.end();
@@ -139,9 +154,24 @@ export async function sendTo(urls: string[], kind: SenderKind = "stripe") {
     accountId: account.id,
     post,
     events,
-    /** The outages of the app with this URL, as Home will show them. */
-    outagesOf: async (url: string) =>
-      findOutages(prisma, account.id, (await appAt(url)).id),
+    /** The outages of the app with this URL, each as its panel will show it. */
+    outagesOf: async (url: string) => {
+      const { id: appId } = await appAt(url);
+      const found = await findOutages(prisma, account.id);
+      const last24Hours = await Promise.all(
+        found
+          .filter(({ app }) => app.id === appId)
+          .map(async ({ id }) => {
+            const outage = await findOutage(prisma, account.id, id);
+            if (!outage) throw new Error("The outage is gone");
+            return outage;
+          }),
+      );
+      const open = last24Hours.find(({ endedAt }) => endedAt === null) ?? null;
+      return { open, last24Hours };
+    },
+    /** The account's messages, the newest first, as the Messages page will show them. */
+    messages: async () => (await findMessages(prisma, account.id)).messages,
     /** Adds a second sender, which goes to the same apps, and returns what posts its events. */
     addPoster,
     routesTo,
@@ -173,7 +203,7 @@ export async function runWorker(
   changedRules: Partial<typeof rules> = {},
   url = databaseUrl,
 ) {
-  worker = await startWorker(url, changedRules);
+  worker = await startWorker(url, changedRules, resend.url);
   return worker;
 }
 
@@ -184,7 +214,7 @@ export const until = (
 
 export const openJobs = async () => {
   const { rows } = await pool.query<{ id: string }>(
-    "select id from pgboss.job where state < 'completed'",
+    "select id from pgboss.job where name = 'deliveries' and state < 'completed'",
   );
   return rows;
 };

@@ -5,12 +5,15 @@ import { PrismaClient } from "./generated/client.ts";
 export type {
   DeliveryState,
   Event,
+  MessageKind,
+  Outage,
   Prisma,
   Route,
   SenderKind,
   TestAppSwitch,
   TryKind,
 } from "./generated/client.ts";
+export { SampleEvent } from "./generated/client.ts";
 
 export function createPrisma(pool: pg.Pool, schema = "public") {
   return new PrismaClient({ adapter: new PrismaPg(pool, { schema }) });

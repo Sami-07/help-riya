@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { attachDatabasePool, waitUntil } from "@vercel/functions";
 import { createPrisma, openPool, schemasOf } from "database/client";
-import { isNeverStored } from "database/host-headers";
+import { isNeverStored, TEST_BATCH_HEADER } from "database/host-headers";
 import { openQueue } from "database/open-queue";
 import { DELIVERY_QUEUE, type DeliveryJob } from "database/queue";
 import { rules } from "database/rules";
@@ -16,6 +16,8 @@ const TRY_POSTGRES_AGAIN_AFTER_MS = 250;
 const ANSWER_WITHIN_MS = 4_500;
 // Earlier than the answer, so that a commit sent at the last moment normally lands before the sender is told 503.
 const COMMIT_WITHIN_MS = 4_000;
+// The database refuses to look for an ID that is not one, and the event would not be saved.
+const UUID = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i;
 // A query config, so that only this query gets the short limit.
 const PING = { text: "select 1", query_timeout: 1_000 };
 
@@ -74,6 +76,13 @@ export function createReceiver(connectionString: string) {
 
     await prisma.$transaction(
       async (tx) => {
+        const named = headers.get(TEST_BATCH_HEADER) ?? "";
+        const testBatch = UUID.test(named)
+          ? await tx.testBatch.findUnique({
+              where: { id: named, accountId: sender.accountId },
+              select: { id: true },
+            })
+          : null;
         const event = await tx.event.create({
           data: {
             accountId: sender.accountId,
@@ -82,6 +91,7 @@ export function createReceiver(connectionString: string) {
             body,
             headers: [...headers].filter(([name]) => !isNeverStored(name)),
             ...readEvent(sender.kind, headers, body),
+            testBatchId: testBatch?.id,
           },
           select: { id: true },
         });

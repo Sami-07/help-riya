@@ -50,14 +50,21 @@ export async function findEventPanel(
 }
 
 /** Whether it was held, the pause of its route is over, and its app has not answered it since. */
-function isSendingAgain({
+export function isSendingAgain({
   number,
   state,
   app,
   route,
   resentAt,
   tries,
-}: Delivery) {
+}: Pick<Delivery, "number" | "state" | "resentAt"> & {
+  app: Pick<Delivery["app"], "pausedByOwnerAt">;
+  route: Pick<
+    Delivery["route"],
+    "isOn" | "state" | "heldUpTo" | "pauseEndedAt"
+  >;
+  tries: Pick<Try, "finishedAt">[];
+}) {
   const { heldUpTo, pauseEndedAt } = route;
   if (state !== "waiting" || !heldUpTo || !pauseEndedAt) return false;
   if (!route.isOn || route.state === "paused" || app.pausedByOwnerAt)

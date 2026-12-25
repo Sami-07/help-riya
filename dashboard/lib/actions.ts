@@ -53,6 +53,8 @@ const selection = z.object({
     state: z.enum(["stuck", "waiting", "delivered", "not_sent"]).optional(),
     appId: z.uuid().optional(),
     senderId: z.uuid().optional(),
+    testBatchId: z.uuid().optional(),
+    olderThan: z.object({ id: z.uuid(), receivedAt: z.date() }).optional(),
   }),
   eventIds: z.array(z.uuid()).optional(),
 });
@@ -96,6 +98,13 @@ export async function addApp(form: FormData) {
         );
   revalidatePath("/", "layout");
   redirect(`/apps/${app.id}`);
+}
+
+export async function setUpTest() {
+  const { id: accountId } = await getAccount();
+  await account.setUpTest(prisma, accountId, testAppsUrl());
+  revalidatePath("/", "layout");
+  redirect("/test");
 }
 
 export async function renameSender(senderId: string, form: FormData) {

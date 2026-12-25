@@ -58,6 +58,12 @@ test("the first sign-in makes the account, and later ones open the same one", as
   expect(again).toEqual(first);
 });
 
+test("a login with a test address of Clerk has no real inbox", async () => {
+  expect(await signIn("user_test", "riya+clerk_test@shop.in")).toMatchObject({
+    hasRealInbox: false,
+  });
+});
+
 test("pages that a new login opens at the same moment all get one account", async () => {
   for (let round = 0; round < 10; round++) {
     const clerkUserId = `user_${randomUUID()}`;
