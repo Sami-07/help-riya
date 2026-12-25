@@ -812,9 +812,9 @@ test("when an app fails again after a Resume, every screen and the message still
   const read = () =>
     prisma.outage.findUniqueOrThrow({ where: { id: outage.id } });
   const worker = await runWorker();
-  await until(async () => (await read()).failingSince > outage.startedAt);
+  await until(async () => (await read()).waitsFrom !== null);
   await worker.stop();
-  const { failingSince, endedAt } = await read();
+  const { waitsFrom, endedAt } = await read();
   expect(endedAt).toBeNull();
 
   const line =
@@ -830,7 +830,7 @@ test("when an app fails again after a Resume, every screen and the message still
     50,
   );
   expect(panel?.code).toEqual({ form: "may_be_related", line, earlier: [] });
-  await lookForMessagesAt(failingSince.getTime() + HOUR_MS);
+  await lookForMessagesAt(Number(waitsFrom) + HOUR_MS);
   const [failing] = await messages();
   expect(failing?.kind).toBe("failing");
   expect(failing?.body).toContain(line);

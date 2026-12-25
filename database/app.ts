@@ -102,7 +102,7 @@ export async function findApp(
         : ("working" as const),
     since:
       app.pausedByOwnerAt ??
-      (failing.length > 0 ? (app.outages[0]?.failingSince ?? null) : null),
+      (failing.length > 0 ? (app.outages[0]?.startedAt ?? null) : null),
     waiting: routes.reduce((sum, route) => sum + route.waiting, 0),
     stuck: routes.reduce((sum, route) => sum + route.stuck, 0),
     last24Hours: {

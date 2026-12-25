@@ -893,14 +893,14 @@ test("the steps of an outage tell in time order when we paused, what each check 
   await post(payment("asha@shop.in"));
   await until(async () => (await outagesOf(app.url)).open !== null);
   await postFromShopify();
-  await until(async () => (await outagesOf(app.url)).open?.steps.length === 2);
+  await until(async () => (await outagesOf(app.url)).open?.steps.length === 3);
   expect((await outagesOf(app.url)).open?.lastReply).toMatchObject({
     replyCode: 503,
     replyText: "Back soon",
   });
   // The first check gets no answer in time. The next ones come 2 seconds later or more.
   app.answer = () => ({ status: 200, afterMs: 10_000 });
-  await until(async () => (await outagesOf(app.url)).open?.steps.length === 3);
+  await until(async () => (await outagesOf(app.url)).open?.steps.length === 4);
   app.answer = undefined;
   await finished();
   await until(async () => (await outagesOf(app.url)).open === null);
@@ -908,19 +908,21 @@ test("the steps of an outage tell in time order when we paused, what each check 
   const [{ id } = { id: "" }] = (await outagesOf(app.url)).last24Hours;
   const outage = await findOutage(prisma, accountId, id);
   expect(outage?.steps.map(({ text }) => text)).toEqual([
+    "First failed try. Orders app replied: 503 Service Unavailable.",
     "3 failed tries in a row. We paused Stripe → Orders app and started holding its events.",
     "3 failed tries in a row. We paused Shopify → Orders app and started holding its events.",
     "We tried Stripe → Orders app again, and it failed: no answer within 0.5 seconds.",
     "We tried Shopify → Orders app again. The app's reply: 200 OK. The events we held started going out.",
     "We tried Stripe → Orders app again. The app's reply: 200 OK. The events we held started going out.",
-    "Everything that waited was dealt with.",
+    "All 2 waiting events delivered.",
   ]);
   const times = outage?.steps.map(({ at }) => at.getTime()) ?? [];
   expect(times).toEqual(times.toSorted((one, other) => one - other));
   const finishes = (await events()).map(({ deliveries: [one] }) =>
     one?.tries.slice(2).map(({ finishedAt }) => finishedAt),
   );
-  expect(outage?.steps.slice(0, -1).map(({ at }) => at)).toEqual([
+  expect(outage?.steps[0]?.at).toEqual(outage?.startedAt);
+  expect(outage?.steps.slice(1, -1).map(({ at }) => at)).toEqual([
     finishes[0]?.[0],
     finishes[1]?.[0],
     finishes[0]?.[1],

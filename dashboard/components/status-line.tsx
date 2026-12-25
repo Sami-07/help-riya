@@ -4,8 +4,9 @@ import type { findStatusLine } from "database/home";
 import { cn } from "cn";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useContext } from "react";
+import { useContext, useEffect, useState } from "react";
 import { count } from "@/lib/count";
+import { keepNewest } from "@/lib/keep-newest";
 import { IsReachable } from "./keep-reading";
 import { IsCurrent } from "./last-good";
 
@@ -15,16 +16,21 @@ const DOTS = {
   good: "bg-good-dot",
 };
 
+type Line = Awaited<ReturnType<typeof findStatusLine>>;
+
 /** What Home's big sentence says, on every page but Home. Without a new read it goes away, because it may not be true any more. */
-export function StatusLine({
-  tone,
-  text,
-  events,
-}: Awaited<ReturnType<typeof findStatusLine>>) {
+export function StatusLine({ status }: { status: Promise<Line | null> }) {
+  const [line, setLine] = useState<Line | null>(null);
+  const [read] = useState(() => keepNewest(setLine));
+  // `use` would hold back every new read of the page until this one has come.
+  useEffect(() => {
+    void read(status);
+  }, [read, status]);
   const isHome = usePathname() === "/";
   const isCurrent = useContext(IsCurrent);
   const isReachable = useContext(IsReachable);
-  if (isHome || !isCurrent || isReachable === false) return null;
+  if (!line || isHome || !isCurrent || isReachable === false) return null;
+  const { tone, text, events } = line;
   return (
     <Link
       href="/"

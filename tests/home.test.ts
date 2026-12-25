@@ -175,6 +175,8 @@ test("stuck events need her, one row per app, until they are re-sent", async () 
         title: "2 events to Orders app",
         facts: ["Failed 5 times each. Last reply: 500 Internal Server Error."],
         stuck: 2,
+        resendable: 2,
+        sendersOff: 0,
         events: [
           expect.objectContaining({
             title: "Payment of ₹1,200 succeeded",
@@ -220,7 +222,7 @@ test("stuck events need her, one row per app, until they are re-sent", async () 
   });
 });
 
-test("a stuck event of a sender she turned off cannot be re-sent, so it does not need her", async () => {
+test("a stuck event of a sender she turned off still needs her, and the row says to turn the sender on", async () => {
   const app = apps.add();
   app.switch = "failing";
   const owner = await openHome(app.url);
@@ -228,28 +230,8 @@ test("a stuck event of a sender she turned off cannot be re-sent, so it does not
   await owner.post();
   await owner.says("1 event needs you.");
   const { senderId } = await owner.routeTo(app.url);
-  await turnRouteOff(prisma, queue, owner.accountId, owner.appId, senderId);
-  expect(await owner.home()).toEqual({
-    ...QUIET,
-    sentence: "Nothing needs you.",
-    under:
-      "The 1 event from the last 24 hours was not delivered. No app failed.",
-  });
-  expect((await owner.line()).text).toBe("Nothing needs you");
-});
-
-test("the Stuck row lists only the events that need her, not newer ones of a sender she turned off", async () => {
-  const app = apps.add();
-  app.switch = "failing";
-  const owner = await openHome(app.url);
-  const postFromShopify = await owner.addPoster("shopify");
-  await runWorker(QUICK_STUCK);
-  await owner.post(payment("asha@shop.in"));
-  await owner.finished();
-  await postFromShopify("{}", { "x-shopify-topic": "orders/paid" });
-  await owner.says("2 events need you.");
-  const off = (await owner.routesTo(app.url)).at(-1)?.senderId ?? "";
-  await turnRouteOff(prisma, queue, owner.accountId, owner.appId, off);
+  const press = [owner.accountId, owner.appId, senderId] as const;
+  await turnRouteOff(prisma, queue, ...press);
   expect(await owner.home()).toMatchObject({
     sentence: "1 event needs you.",
     needsYou: [
@@ -257,13 +239,65 @@ test("the Stuck row lists only the events that need her, not newer ones of a sen
         title: "1 event to Orders app",
         facts: [
           "Failed 5 times. Last reply: 500 Internal Server Error.",
-          "1 more is from a sender you turned off, so it can't be re-sent until you turn the sender on again.",
+          "You turned off Stripe. Turn it on to re-send it.",
         ],
         stuck: 1,
-        events: [{ customer: "asha@shop.in" }],
+        resendable: 0,
+        sendersOff: 1,
+        events: [expect.anything()],
       },
     ],
   });
+  expect(await owner.line()).toMatchObject({
+    tone: "trouble",
+    text: "1 stuck event",
+  });
+  expect(await owner.resendAll(owner.appId)).toEqual([]);
+
+  await turnRouteOn(prisma, queue, ...press);
+  app.switch = "working";
+  expect(await owner.home()).toMatchObject({
+    needsYou: [{ resendable: 1, sendersOff: 0 }],
+  });
+  expect(await owner.resendAll(owner.appId)).toEqual([["Orders app", 1]]);
+  await owner.finished();
+  expect((await owner.home()).sentence).toBe("Nothing needs you.");
+});
+
+test("the Stuck row counts and lists the events of a sender she turned off beside those that can be re-sent", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openHome(app.url);
+  const postFromShopify = await owner.addPoster("shopify");
+  const postFromGitHub = await owner.addPoster("github");
+  await runWorker(QUICK_STUCK);
+  await owner.post(payment("asha@shop.in"));
+  await owner.finished();
+  for (const body of ["{}", "[]"])
+    await postFromShopify(body, { "x-shopify-topic": "orders/paid" });
+  await postFromGitHub("{}", { "x-github-event": "push" });
+  await owner.says("4 events need you.");
+  const [, shopify, github] = await owner.routesTo(app.url);
+  const turnOff = (senderId = "") =>
+    turnRouteOff(prisma, queue, owner.accountId, owner.appId, senderId);
+  await turnOff(shopify?.senderId);
+  const facts = async () => (await owner.home()).needsYou[0]?.facts[1];
+  expect(await facts()).toBe(
+    "2 of them are from Shopify, which you turned off. Turn it on to re-send them.",
+  );
+  await turnOff(github?.senderId);
+  expect(await facts()).toBe(
+    "3 of them are from Shopify and GitHub, which you turned off. Turn them on to re-send them.",
+  );
+  const { sentence, needsYou } = await owner.home();
+  expect(sentence).toBe("4 events need you.");
+  expect(needsYou).toMatchObject([
+    { title: "4 events to Orders app", stuck: 4, resendable: 1, sendersOff: 2 },
+  ]);
+  const [row] = needsYou;
+  expect(row?.kind === "stuck" && row.events).toHaveLength(4);
+  expect(await owner.resendAll(owner.appId)).toEqual([["Orders app", 1]]);
+  await owner.finished();
 });
 
 test("one event that is stuck on its way to two apps is one event that needs her", async () => {
@@ -317,6 +351,7 @@ test("after Resume Home does not say that the app answers before it has", async 
     happeningNow: [
       {
         kind: "trying_again",
+        status: "Sending again",
         app: { id: owner.appId, name: "Orders app" },
         title: "Orders app",
         facts: [
@@ -326,6 +361,7 @@ test("after Resume Home does not say that the app answers before it has", async 
         waited: 1,
         delivered: 0,
         stuck: 0,
+        stillStuck: 0,
         waiting: 1,
       },
     ],
@@ -403,6 +439,8 @@ test("an outage in which one sender got through and she turned the other off end
       },
     ],
   });
+  // That is told on the Events page and in the panels only.
+  expect(JSON.stringify(await owner.home())).not.toMatch(/not.?sent/i);
 });
 
 test("a failing sender that she turned off and on again does not hide that the app answers the other one", async () => {
@@ -543,7 +581,6 @@ test("a sender we stopped trying needs her, also while we still try another one 
   await owner.says("1 thing needs you.");
   const [home, line] = await Promise.all([owner.home(), owner.line()]);
   expect(home).toMatchObject({
-    // It does not promise to send Stripe's events when the app answers.
     under: "Orders app is failing.",
     needsYou: [
       {
@@ -589,12 +626,12 @@ test("a failing app says since when, how often we try and when the message goes 
         title: "Orders app",
         facts: [
           `Failing since ${since}. We try again every minute. If it is still failing at ${dueAt}, we will email you.`,
-          "2 events waiting. Last reply: 500 Internal Server Error.",
+          "2 events waiting, nothing is lost. Last reply: 500 Internal Server Error.",
         ],
         code: NOT_LINKED,
         waiting: 2,
         outageId: open?.id,
-        isTold: false,
+        isTried: true,
         isBeingTried: false,
         lastReplyAt: expect.any(String) as string,
       },
@@ -640,7 +677,148 @@ test("a failing app says since when, how often we try and when the message goes 
   await until(isBeingTried);
   await until(async () => !(await isBeingTried()));
   expect(await lastReplyAt()).not.toEqual(before);
+  expect((await owner.home()).happeningNow[0]?.facts[2]).toBe(
+    "You pressed Try now. Orders app replied: 500 Internal Server Error. Still failing.",
+  );
 }, 30_000);
+
+test("the answer to Try now stays in the row until we try the app again by ourselves", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openHome(app.url);
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    secondsBetweenChecks: 4,
+  });
+  await owner.post();
+  await owner.says("Orders app is failing.");
+  const facts = async () => (await owner.home()).happeningNow[0]?.facts;
+  expect(await facts()).toHaveLength(2);
+  await owner.tryNow();
+  await until(async () => (await facts())?.length === 3);
+  await until(async () => (await facts())?.length === 2);
+  app.switch = "working";
+  await owner.finished();
+}, 30_000);
+
+test("the answer to Try now also shows when another sender of the app got through", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openHome(app.url);
+  const postFromShopify = await owner.addPoster("shopify");
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    secondsBetweenChecks: 600,
+  });
+  const arePaused = (paused: number) =>
+    until(
+      async () =>
+        (await owner.routesTo(app.url)).filter(
+          ({ state }) => state === "paused",
+        ).length === paused,
+    );
+  await owner.post("from Stripe");
+  await postFromShopify("from Shopify");
+  await arePaused(2);
+  app.answer = ({ body }) => ({
+    status: body.toString() === "from Stripe" ? 200 : 500,
+  });
+  await owner.tryNow();
+  await arePaused(1);
+  await until(
+    async () =>
+      (await owner.home()).happeningNow[0]?.facts[2] ===
+      "You pressed Try now. Orders app replied: 500 Internal Server Error. Still failing.",
+  );
+  app.answer = undefined;
+  app.switch = "working";
+  await owner.tryNow();
+  await owner.finished();
+}, 30_000);
+
+test.each([
+  "a sender that failed after the press",
+  "a sender whose check was already on its way at the press",
+])(
+  "a check of our own is not told as the answer to Try now: %s",
+  async (which) => {
+    const isOnItsWay = which.includes("on its way");
+    const app = apps.add();
+    app.switch = "failing";
+    const owner = await openHome(app.url);
+    const postFromShopify = await owner.addPoster("shopify");
+    await runWorker({
+      secondsBetweenTries: [0, 0, 0, 0],
+      secondsBetweenChecks: 4,
+    });
+    const shopify = async () => {
+      const route = (await owner.routesTo(app.url)).at(-1);
+      if (!route) throw new Error("There is no route");
+      return route;
+    };
+    const checks = async () => {
+      const { id: routeId } = await shopify();
+      return prisma.try.findMany({
+        where: { routeId, kind: "check" },
+        orderBy: { startedAt: "asc" },
+      });
+    };
+    const isPaused = async () => (await shopify()).state === "paused";
+    const pressed = async () =>
+      (await owner.home()).happeningNow.some(({ facts }) =>
+        facts.join(" ").includes("You pressed Try now."),
+      );
+
+    let release = () => {};
+    const isReleased = new Promise<void>((done) => (release = done));
+    await owner.post("from Stripe");
+    await owner.post("kept open");
+    await until(
+      async () =>
+        (await owner.routesTo(app.url))[0]?.state === "paused" &&
+        (await owner.outagesOf(app.url)).open?.waiting === 2,
+    );
+    if (isOnItsWay) {
+      await postFromShopify("from Shopify");
+      await until(isPaused);
+    }
+    // At the press Stripe gets through, and its second event keeps the outage open.
+    let isPressed = false;
+    app.answer = ({ body }) => {
+      const event = body.toString();
+      if (event === "from Shopify")
+        return { status: 500, ...(isOnItsWay && { after: isReleased }) };
+      if (!isPressed) return { status: 500 };
+      return {
+        status: 200,
+        ...(event === "kept open" && { after: isReleased }),
+      };
+    };
+    if (isOnItsWay)
+      await until(async () => (await checks()).at(-1)?.finishedAt === null);
+    const before = (await checks()).length;
+    isPressed = true;
+    await owner.tryNow();
+    if (!isOnItsWay) {
+      await until(
+        async () => (await owner.outagesOf(app.url)).open?.delivered === 1,
+      );
+      await postFromShopify("from Shopify");
+      await until(isPaused);
+    } else release();
+    await until(async () => (await checks())[before]?.outcome === "failure");
+    expect(await pressed()).toBe(false);
+    // The next one, which would take the answer away, has not come yet.
+    expect(await checks()).toHaveLength(before + 1);
+
+    release();
+    app.answer = undefined;
+    app.switch = "working";
+    await owner.tryNow();
+    await owner.finished();
+  },
+  40_000,
+);
 
 test("the row of a failing app says when we emailed her, and a stuck event or a second app changes the sentence", async () => {
   const [orders, stock] = [apps.add(), apps.add()];
@@ -659,16 +837,11 @@ test("the row of a failing app says when we emailed her, and a stuck event or a 
     events: 1,
   });
   await lookForMessagesAt(Date.now() + 31 * 60_000);
-  // The message says "Action needed", so Home says the same as its text.
-  const [told] = await owner.messages();
-  const whatNext =
-    "When the app answers, we will send everything that is waiting. You do not need to re-send anything.";
-  expect(told).toMatchObject({
-    subject: "[Action needed] Orders app is failing. 1 event is waiting",
-    body: expect.stringContaining(whatNext) as string,
-  });
-  expect((await owner.home()).under).toBe(whatNext);
-  expect((await owner.line()).text).toBe("Orders app is failing");
+  // Our message is out, and still there is nothing for her to do.
+  expect((await owner.home()).under).toBe("You don't need to do anything yet.");
+  expect((await owner.line()).text).toBe(
+    "Orders app is failing. Nothing needs you yet",
+  );
   const firstFact = async () => (await owner.home()).happeningNow[0]?.facts[0];
   const [message] = await owner.messages();
   expect(await later(32 * 60_000, firstFact)).toMatch(
@@ -680,17 +853,28 @@ test("the row of a failing app says when we emailed her, and a stuck event or a 
   stock.switch = "failing";
   await owner.post();
   await owner.says("2 apps are failing.");
-  // One of the two has been written about.
-  expect((await owner.home()).under).toBe(
-    "When an app answers, we will send everything that is waiting for it. You do not need to re-send anything.",
-  );
+  expect((await owner.home()).under).toBe("You don't need to do anything yet.");
   expect((await owner.home()).happeningNow).toHaveLength(2);
   await owner.pause();
   expect(await owner.home()).toMatchObject({
     sentence: "1 thing needs you.",
-    under: "Orders app is failing.",
+    // It fails as well as before, and nobody tries it.
+    under: "2 apps are failing.",
     needsYou: [{ kind: "paused" }],
-    happeningNow: [{ kind: "failing" }],
+    happeningNow: [
+      {
+        kind: "failing",
+        app: { id: owner.appId },
+        isTried: false,
+        facts: [
+          expect.stringMatching(
+            /^Failing since (yesterday )?\d\d:\d\d\. You paused it, so we don't try it until you press Resume\. We emailed you .*at \d\d:\d\d\.$/,
+          ) as string,
+          "2 events waiting, nothing is lost. Last reply: 500 Internal Server Error.",
+        ],
+      },
+      { kind: "failing", isTried: true },
+    ],
   });
   expect(await owner.line()).toMatchObject({
     tone: "trouble",
@@ -726,6 +910,7 @@ test("an outage that is over is one row with how long the app failed, whose even
     happeningNow: [
       {
         kind: "sending_again",
+        status: "Sending again",
         app: { id: owner.appId, name: "Orders app" },
         title: "Orders app",
         facts: [
@@ -735,6 +920,7 @@ test("an outage that is over is one row with how long the app failed, whose even
         waited: 4,
         delivered: 3,
         stuck: 0,
+        stillStuck: 0,
         waiting: 1,
       },
     ],
@@ -787,6 +973,65 @@ test("an outage that is over is one row with how long the app failed, whose even
   });
   expect(await later(DAY_MS, owner.home)).toMatchObject(QUIET);
 }, 40_000);
+
+test("while an app fails the smaller line still counts a failure that is over", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openHome(app.url);
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    secondsBetweenChecks: 1,
+  });
+  await owner.post();
+  await owner.says("Orders app is failing.");
+  app.switch = "working";
+  await until(async () => (await owner.home()).handled.length === 1);
+  app.switch = "failing";
+  await owner.post();
+  await owner.says("Orders app is failing.");
+  expect((await owner.home()).under).toBe(
+    "You don't need to do anything yet. One failure in the last 24 hours was handled without you.",
+  );
+  app.switch = "working";
+  await owner.finished();
+}, 30_000);
+
+test("while the rest still goes out, a stuck event that she re-sent does not need her any more", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openHome(app.url);
+  for (const body of ["first", "bad", "slow"]) await owner.post(body);
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    secondsBetweenChecks: 600,
+    // One event that fails 5 times does not pause its route.
+    failuresInARowBeforePause: 6,
+  });
+  await owner.says("Orders app is failing.");
+  let badStatus = 500;
+  app.answer = ({ body }) => {
+    const text = body.toString();
+    return {
+      status: text === "bad" ? badStatus : 200,
+      afterMs: text === "slow" ? 8_000 : 0,
+    };
+  };
+  await owner.tryNow();
+  const now = async () => (await owner.home()).happeningNow;
+  await until(async () => {
+    const [row] = await now();
+    return row?.kind === "sending_again" && row.stuck === 1;
+  });
+  expect(await now()).toMatchObject([
+    { kind: "sending_again", waiting: 1, stuck: 1, stillStuck: 1 },
+  ]);
+  badStatus = 200;
+  await owner.resendAll(owner.appId);
+  expect(await now()).toMatchObject([
+    { kind: "sending_again", waiting: 1, stuck: 1, stillStuck: 0 },
+  ]);
+  await owner.finished();
+}, 30_000);
 
 test("an app that failed 6 times is one sentence with the six times", async () => {
   const app = apps.add();
