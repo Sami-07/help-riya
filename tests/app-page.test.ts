@@ -1369,6 +1369,7 @@ test("events are accepted without a wait and counted while the database update r
       });
     } finally {
       updated.abort();
+      await Promise.allSettled([ending]);
       await pool.query("drop function slow cascade");
     }
   })();
@@ -1578,10 +1579,11 @@ test("the page tells how many events are saved for an app that we stopped trying
   expect(tellStoppedTrying(await owner.page())).toBe(
     "Orders app has failed for 0 minutes and we have stopped trying. 5 events are saved. Press Resume when the app is fixed.",
   );
-  await untickHalfWay(owner);
+  const goOn = await untickHalfWay(owner);
   const page = await owner.page();
   expect(page.waiting).toBeGreaterThan(2);
   expect(tellStoppedTrying(page)).toContain(" 2 events are saved.");
+  await goOn();
 }, 40_000);
 
 test("the page offers to re-send exactly the stuck events of the senders that are on", async () => {

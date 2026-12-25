@@ -105,7 +105,7 @@ export async function findApp(
     since:
       app.pausedByOwnerAt ??
       (failing.length > 0 || hasNotAnswered
-        ? (lastOutage?.startedAt ?? null)
+        ? (lastOutage?.failingSince ?? null)
         : null),
     /** Since when it answers: after its last outage or pause, or since it was added. */
     workingSince:
