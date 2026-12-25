@@ -1,0 +1,400 @@
+import { setTimeout as sleep } from "node:timers/promises";
+import {
+  pauseApp,
+  resumeApp,
+  turnRouteOff,
+  turnRouteOn,
+} from "database/controls";
+import { findHomeTable } from "database/home-table";
+import { openQueue } from "database/open-queue";
+import { afterAll, expect, test, vi } from "vitest";
+import { apps, pool, prisma, runWorker, sendTo, until } from "./event-path.ts";
+
+// As the dashboard has it.
+const queue = openQueue(pool, "pgboss");
+afterAll(() => queue.stop());
+
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
+
+/** Does something in this process, such as a press or a look at Home, while the clock stands at this time. */
+async function at<T>(time: number, act: () => Promise<T>) {
+  vi.useFakeTimers({ now: time, toFake: ["Date"] });
+  try {
+    return await act();
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+/** An account with one app at each URL, and the table that its owner sees on Home. */
+async function openHome(...urls: string[]) {
+  const account = await sendTo(urls);
+  const { accountId } = account;
+  const { id: appId } = await prisma.app.findFirstOrThrow({
+    where: { accountId },
+    orderBy: { id: "asc" },
+  });
+  const press = [prisma, queue, accountId, appId] as const;
+  return {
+    ...account,
+    appId,
+    table: () => findHomeTable(prisma, accountId),
+    /** The owner's buttons on the first app. */
+    pause: () => pauseApp(...press),
+    resume: () => resumeApp(...press),
+    untick: (senderId: string) => turnRouteOff(...press, senderId),
+    tick: (senderId: string) => turnRouteOn(prisma, accountId, appId, senderId),
+  };
+}
+
+const WORKING = { state: "working", since: null };
+const POLL = { timeout: 12_000, interval: 50 };
+const QUICK = { secondsBetweenTries: [0, 0, 0, 0], secondsBetweenChecks: 0.5 };
+
+test("on a normal day each app is a group with its address and one row per sender, all delivered and with no mark", async () => {
+  const [orders, analytics] = [apps.add(), apps.add()];
+  const owner = await openHome(orders.url, analytics.url);
+  const postFromOther = await owner.addPoster("other");
+  const stranger = await openHome(orders.url);
+  await runWorker();
+  await owner.post("1");
+  await owner.post("2");
+  await postFromOther("3");
+  await stranger.post("4");
+  await owner.finished();
+  await stranger.finished();
+
+  const row = (name: string, arrived: number) => ({
+    sender: { name },
+    parts: [],
+    arrived,
+    delivered: arrived,
+    waiting: 0,
+    stuck: 0,
+    lastReply: { outcome: "success", replyCode: 200, reason: null },
+  });
+  const rows = [row("Stripe", 2), row("Loyalty points", 1)];
+  expect((await owner.table()).apps).toMatchObject([
+    { ...WORKING, name: "Orders app", url: orders.url, rows },
+    { ...WORKING, name: "Orders app", url: analytics.url, rows },
+  ]);
+  const atAnalytics = (await owner.table()).apps[1];
+  const delivery = (await owner.events())
+    .at(-1)
+    ?.deliveries.find(({ appId }) => appId === atAnalytics?.id);
+  expect(atAnalytics?.rows[1]?.lastReply?.finishedAt).toEqual(
+    delivery?.finishedAt,
+  );
+});
+
+test("an amber mark is the time a sender was paused by us, so two senders that recover apart have marks of their own", async () => {
+  const [orders, analytics] = [apps.add(), apps.add()];
+  const failing = new Set(["from Stripe", "from Shopify"]);
+  orders.answer = ({ body }) => ({
+    status: failing.has(body.toString()) ? 500 : 200,
+  });
+  const owner = await openHome(orders.url, analytics.url);
+  const postFromShopify = await owner.addPoster("shopify");
+  await runWorker(QUICK);
+  await owner.post("from Stripe");
+  await postFromShopify("from Shopify");
+  const routes = () => owner.routesTo(orders.url);
+  const states = async () => (await routes()).map(({ state }) => state);
+  await expect.poll(states, POLL).toEqual(["paused", "paused"]);
+
+  const { open } = await owner.outagesOf(orders.url);
+  const [stripe, shopify] = (await routes()).map(({ pausedAt }) => ({
+    kind: "failing",
+    startedAt: pausedAt,
+    endedAt: null,
+  }));
+  expect((await owner.table()).apps).toMatchObject([
+    {
+      state: "failing",
+      since: open?.startedAt,
+      rows: [
+        { parts: [stripe], arrived: 1, waiting: 1, delivered: 0 },
+        { parts: [shopify], arrived: 1, waiting: 1, delivered: 0 },
+      ],
+    },
+    {
+      ...WORKING,
+      rows: [
+        { parts: [], arrived: 1, delivered: 1, waiting: 0 },
+        { parts: [], arrived: 1, delivered: 1, waiting: 0 },
+      ],
+    },
+  ]);
+  expect((await owner.table()).apps[0]?.rows[0]?.lastReply).toMatchObject({
+    outcome: "failure",
+    replyCode: 500,
+  });
+
+  failing.delete("from Stripe");
+  await expect.poll(states, POLL).toEqual(["sending", "paused"]);
+  const stripeEndedAt = (await routes())[0]?.pauseEndedAt;
+  const stripeOver = { parts: [{ ...stripe, endedAt: stripeEndedAt }] };
+  expect((await owner.table()).apps[0]).toMatchObject({
+    state: "failing",
+    rows: [stripeOver, { parts: [shopify] }],
+  });
+
+  failing.clear();
+  await expect.poll(states, POLL).toEqual(["sending", "sending"]);
+  await owner.finished();
+  const shopifyEndedAt = (await routes())[1]?.pauseEndedAt;
+  expect(Number(shopifyEndedAt)).toBeGreaterThan(Number(stripeEndedAt));
+  expect((await owner.table()).apps[0]).toMatchObject({
+    ...WORKING,
+    rows: [
+      stripeOver,
+      { parts: [{ ...shopify, endedAt: shopifyEndedAt }], delivered: 1 },
+    ],
+  });
+});
+
+test("an app that failed 6 times has 6 marks, the oldest first", async () => {
+  const app = apps.add();
+  const owner = await openHome(app.url);
+  await runWorker(QUICK);
+  const marks: unknown[] = [];
+  for (let failure = 0; failure < 6; failure += 1) {
+    app.switch = "failing";
+    await owner.post();
+    const state = async () => (await owner.routeTo(app.url)).state;
+    await expect.poll(state, POLL).toBe("paused");
+    const { pausedAt } = await owner.routeTo(app.url);
+    app.switch = "working";
+    await expect.poll(state, POLL).toBe("sending");
+    const { pauseEndedAt } = await owner.routeTo(app.url);
+    marks.push({
+      kind: "failing",
+      startedAt: pausedAt,
+      endedAt: pauseEndedAt,
+    });
+  }
+  await owner.finished();
+  expect((await owner.table()).apps).toMatchObject([
+    { ...WORKING, rows: [{ parts: marks, arrived: 6, delivered: 6 }] },
+  ]);
+}, 30_000);
+
+test("each pause by the owner is a hatched part on every row of that app, the ones that ended and the one still on", async () => {
+  const [orders, analytics] = [apps.add(), apps.add()];
+  const owner = await openHome(orders.url, analytics.url);
+  await owner.addPoster("shopify");
+  const now = Date.now();
+  const ago = (minutes: number) => now - minutes * MINUTE;
+  const part = (startedAt: number, endedAt: number | null) => ({
+    kind: "paused_by_owner",
+    startedAt: new Date(startedAt),
+    endedAt: endedAt === null ? null : new Date(endedAt),
+  });
+  await at(ago(300), owner.pause);
+  await at(ago(270), owner.resume);
+  const first = part(ago(300), ago(270));
+  expect((await owner.table()).apps[0]).toMatchObject({
+    ...WORKING,
+    rows: [{ parts: [first] }, { parts: [first] }],
+  });
+
+  await at(ago(120), owner.pause);
+  await at(ago(100), owner.resume);
+  await at(ago(40), owner.pause);
+  await owner.post();
+  const parts = [first, part(ago(120), ago(100)), part(ago(40), null)];
+  expect((await owner.table()).apps).toMatchObject([
+    {
+      state: "paused_by_owner",
+      since: new Date(ago(40)),
+      rows: [
+        { parts, arrived: 1, waiting: 1 },
+        { parts, arrived: 0, waiting: 0 },
+      ],
+    },
+    { ...WORKING, rows: [{ parts: [] }, { parts: [] }] },
+  ]);
+  await runWorker();
+  await until(() => analytics.requests.length === 1);
+  await owner.resume();
+  await owner.finished();
+});
+
+test("a pause by the owner in the middle of a failure ends the amber mark, as nothing is sent from then on", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openHome(app.url);
+  await runWorker(QUICK);
+  await owner.post();
+  const state = async () => (await owner.routeTo(app.url)).state;
+  await expect.poll(state, POLL).toBe("paused");
+  await owner.pause();
+  const { since: pausedAt } = (await owner.table()).apps[0] ?? {};
+  const { pausedAt: failedAt } = await owner.routeTo(app.url);
+  expect(Number(pausedAt)).toBeGreaterThan(Number(failedAt));
+  const failing = { kind: "failing", startedAt: failedAt, endedAt: pausedAt };
+  const byOwner = { kind: "paused_by_owner", startedAt: pausedAt };
+  expect((await owner.table()).apps).toMatchObject([
+    {
+      state: "paused_by_owner",
+      rows: [{ parts: [failing, { ...byOwner, endedAt: null }] }],
+    },
+  ]);
+
+  app.switch = "working";
+  await owner.resume();
+  await owner.finished();
+  expect((await owner.table()).apps).toMatchObject([
+    {
+      ...WORKING,
+      rows: [
+        { parts: [failing, { ...byOwner, endedAt: expect.any(Date) as Date }] },
+      ],
+    },
+  ]);
+});
+
+test("a part is shown until its end is 24 hours ago, and one that began before that keeps its own start", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openHome(app.url);
+  await runWorker(QUICK);
+  await owner.post();
+  const state = async () => (await owner.routeTo(app.url)).state;
+  await expect.poll(state, POLL).toBe("paused");
+  const { pausedAt } = await owner.routeTo(app.url);
+  app.switch = "working";
+  await expect.poll(state, POLL).toBe("sending");
+  const { pauseEndedAt } = await owner.routeTo(app.url);
+  await owner.finished();
+  await owner.pause();
+  const { since } = (await owner.table()).apps[0] ?? {};
+
+  const partsAt = async (time: number) =>
+    (await at(time, owner.table)).apps[0]?.rows[0]?.parts;
+  const failing = {
+    kind: "failing",
+    startedAt: pausedAt,
+    endedAt: pauseEndedAt,
+  };
+  const byOwner = { kind: "paused_by_owner", startedAt: since, endedAt: null };
+  const aDayAfterItsEnd = Number(pauseEndedAt) + DAY;
+  expect(await partsAt(aDayAfterItsEnd - 1)).toEqual([failing, byOwner]);
+  expect(await partsAt(aDayAfterItsEnd)).toEqual([byOwner]);
+  expect(await partsAt(aDayAfterItsEnd + 3 * DAY)).toEqual([byOwner]);
+
+  await owner.resume();
+  const { endedAt } = (await partsAt(Date.now()))?.[1] ?? {};
+  const over = { ...byOwner, endedAt };
+  expect(await partsAt(Number(endedAt) + DAY - 1)).toEqual([over]);
+  expect(await partsAt(Number(endedAt) + DAY)).toEqual([]);
+});
+
+test("Not sent is in no count, a sender turned off has no row, and Stuck and Waiting have their own counts", async () => {
+  const app = apps.add();
+  app.answer = ({ body }) => ({
+    status: body.toString() === "bad" ? 500 : 200,
+  });
+  const owner = await openHome(app.url);
+  const postFromShopify = await owner.addPoster("shopify");
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    failuresInARowBeforePause: 100,
+  });
+  await owner.post("good");
+  await owner.post("bad");
+  await postFromShopify("good");
+  await owner.finished();
+  await owner.pause();
+  await owner.post("waits");
+  await postFromShopify("waits");
+
+  const counts = async () =>
+    (await owner.table()).apps[0]?.rows.map(
+      ({ sender, arrived, delivered, waiting, stuck }) => [
+        sender.name,
+        { arrived, delivered, waiting, stuck },
+      ],
+    );
+  const shopify = [
+    "Shopify",
+    { arrived: 2, delivered: 1, waiting: 1, stuck: 0 },
+  ];
+  expect(await counts()).toEqual([
+    ["Stripe", { arrived: 3, delivered: 1, waiting: 1, stuck: 1 }],
+    shopify,
+  ]);
+
+  const { senderId } = (await owner.routesTo(app.url))[0] ?? {};
+  await owner.untick(senderId ?? "");
+  expect(await counts()).toEqual([shopify]);
+  await owner.tick(senderId ?? "");
+  expect(await counts()).toEqual([
+    ["Stripe", { arrived: 2, delivered: 1, waiting: 0, stuck: 1 }],
+    shopify,
+  ]);
+  await owner.resume();
+  await owner.finished();
+});
+
+test("the counts are of the events that arrived in exactly the last 24 hours", async () => {
+  const app = apps.add();
+  const owner = await openHome(app.url);
+  await runWorker();
+  await owner.post("1");
+  await sleep(20);
+  await owner.post("2");
+  await owner.finished();
+  const [first, second] = (await owner.events()).map(({ receivedAt }) =>
+    Number(receivedAt),
+  );
+  if (!first || !second) throw new Error("There are no two events");
+
+  const countsAt = async (time: number) => {
+    const { from, to, apps } = await at(time, owner.table);
+    expect([Number(from), Number(to)]).toEqual([time - DAY, time]);
+    const { arrived, delivered } = apps[0]?.rows[0] ?? {};
+    return [arrived, delivered];
+  };
+  expect(await countsAt(first + DAY)).toEqual([2, 2]);
+  expect(await countsAt(first + DAY + 1)).toEqual([1, 1]);
+  expect(await countsAt(second + DAY)).toEqual([1, 1]);
+  expect(await countsAt(second + DAY + 1)).toEqual([0, 0]);
+  // What the app answered last is told however long ago that was.
+  expect(
+    (await at(second + 2 * DAY, owner.table)).apps[0]?.rows[0]?.lastReply,
+  ).toMatchObject({ replyCode: 200 });
+});
+
+test("a day of 28,780 deliveries after thousands of older ones is counted exactly, and in less than a second", async () => {
+  const owner = await openHome(apps.add().url, apps.add().url);
+  await owner.addPoster("shopify");
+  // Posting them would take minutes. They are written as the receiver and the worker leave them.
+  await pool.query(
+    `with sent as (
+      select sender.id as "senderId", now() - minutes * interval '1 minute' as "receivedAt"
+      from "Sender" sender, generate_series(1, 1600) minutes, generate_series(1, 5)
+      where "accountId" = $1
+    ), event as (
+      insert into "Event" (id, "accountId", "senderId", "receivedAt", body, headers)
+      select gen_random_uuid(), $1, "senderId", "receivedAt", '', '[]' from sent
+      returning id, "senderId"
+    )
+    insert into "Delivery" (id, "eventId", "routeId", "appId", state, "triesLeft", "finishedAt")
+    select gen_random_uuid(), event.id, route.id, route."appId", 'delivered', 4, now()
+    from event join "Route" route on route."senderId" = event."senderId"`,
+    [owner.accountId],
+  );
+  await pool.query("analyze");
+
+  const startedAt = performance.now();
+  const table = await owner.table();
+  expect(performance.now() - startedAt).toBeLessThan(1_000);
+  // 5 a minute, for each minute of the day but the last, which was over before the table was read.
+  const row = { arrived: 5 * (24 * 60 - 1), delivered: 5 * (24 * 60 - 1) };
+  expect(table.apps).toMatchObject([
+    { rows: [row, row] },
+    { rows: [row, row] },
+  ]);
+}, 60_000);
