@@ -8,7 +8,7 @@
   },
   "scripts": {
     "test": "docker compose up --detach --wait && vitest run",
-    "check:vercel-build": "node tests/check-vercel-build.ts",
+    "check:vercel-build": "docker compose up --detach --wait && VERCEL_BUILD=1 vitest run tests/vercel-build.test.ts",
     "typecheck": "tsc && pnpm --filter dashboard run typecheck",
     "lint": "eslint .",
     "format": "prettier --write .",
@@ -28,6 +28,7 @@
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.77.0",
     "vitest": "^5.1.2",
-    "worker": "workspace:*"
+    "worker": "workspace:*",
+    "zod": "^4.6.7"
   }
 }

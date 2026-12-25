@@ -31,6 +31,9 @@ jobs:
           # Starts the Postgres of compose.yaml itself.
           - name: Tests
             run: pnpm test
+          # Needs the network and no key. Starts Postgres too.
+          - name: Vercel build
+            run: pnpm check:vercel-build
     env:
       DO_NOT_TRACK: "1"
     steps:
