@@ -1,43 +1,43 @@
 import { findApp } from "database/app";
 import { MINUTES_BEFORE_FAILING_MESSAGE } from "database/controls";
+import { findFailingMessage } from "database/message";
 import { findOutages } from "database/outage";
 import { listReceipts } from "database/test-app";
 import { cn } from "cn";
 import { notFound } from "next/navigation";
 import { STATUS_CODES } from "node:http";
-import { z } from "zod";
 import { ActionButton } from "@/components/action-button";
 import { ActionForm } from "@/components/action-form";
+import { readShown, type ShowParams } from "@/components/show-older";
 import { StatusDot, StatusWord, type Status } from "@/components/status-word";
 import { TestAppSwitch } from "@/components/test-app-switch";
 import { NameField, UrlField } from "@/components/text-field";
 import { TickList } from "@/components/tick-list";
 import { TryNowButton } from "@/components/try-now-button";
-import { SHOWN_AT_A_TIME, WhatCameIn } from "@/components/what-came-in";
+import { WhatCameIn } from "@/components/what-came-in";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { WaitPicker } from "@/components/wait-picker";
 import { getAccount, getSendersAndApps, prisma } from "@/lib/account";
 import { changeApp, pauseApp, resumeApp, tryAppNow } from "@/lib/actions";
 import { keepLastGood } from "@/lib/keep-last-good";
-import { count, fromTo, howLong, timeSince, when } from "@/lib/time";
-
-// Whatever cannot be read in the address is left out.
-const shown = z.coerce
-  .number()
-  .int()
-  .positive()
-  .max(1_000_000)
-  .catch(SHOWN_AT_A_TIME);
+import {
+  count,
+  fromTo,
+  happenedAt,
+  howLong,
+  timeSince,
+  when,
+} from "@/lib/time";
 
 export default keepLastGood(async function AppPage({
   params,
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ show?: string | string[] }>;
+  searchParams: ShowParams;
 }) {
   const { id } = await params;
-  const limit = shown.parse((await searchParams).show);
+  const limit = await readShown(searchParams);
   const { id: accountId, timeZone } = await getAccount();
   const app = await findApp(prisma, accountId, id);
   if (!app) notFound();
@@ -50,6 +50,7 @@ export default keepLastGood(async function AppPage({
   // Read here and not in a component below, where `keepLastGood` would not see it fail.
   const receipts =
     app.testAppSwitch && (await listReceipts(prisma, accountId, app.id, limit));
+  const failingMessage = await findFailingMessage(prisma, accountId, app.id);
   return (
     <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_20rem]">
       <div className="min-w-0 space-y-4">
@@ -73,6 +74,7 @@ export default keepLastGood(async function AppPage({
         <Status
           app={app}
           workingSince={outages[0]?.endedAt}
+          message={failingMessage}
           timeZone={timeZone}
         />
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -211,6 +213,7 @@ export default keepLastGood(async function AppPage({
 
 type App = NonNullable<Awaited<ReturnType<typeof findApp>>>;
 type Route = App["routes"][number];
+type FailingMessage = Awaited<ReturnType<typeof findFailingMessage>>;
 
 const STATUS_OF = {
   working: "Working",
@@ -242,10 +245,12 @@ function Stat({
 function Status({
   app,
   workingSince,
+  message,
   timeZone,
 }: {
   app: App;
   workingSince: Date | null | undefined;
+  message: FailingMessage;
   timeZone: string | null;
 }) {
   const { state, since, waiting, lastReply } = app;
@@ -271,6 +276,9 @@ function Status({
             {app.name} has failed for {timeSince(since)} and we have stopped
             trying. {areSaved(waiting)}
           </p>
+        )}
+        {state === "failing" && !hasStopped && message && (
+          <p>{describeMessage(message, timeZone)}</p>
         )}
         {isPaused && (
           <p>
@@ -386,6 +394,18 @@ function describeRoute(
   if (route.state === "paused")
     return { status: "Failing", text: tryAgain(route.secondsBetweenChecks) };
   return { status: route.isSendingAgain ? "Sending again" : "Working" };
+}
+
+/** When the owner of a failing app hears or heard about it. */
+function describeMessage(
+  { dueAt, sentAt, isEmailed }: NonNullable<FailingMessage>,
+  timeZone: string | null,
+) {
+  if (sentAt)
+    return `We ${isEmailed ? "emailed you" : "posted a message here"} ${happenedAt(sentAt, timeZone)}.`;
+  // It goes out at the next look, a few seconds from now.
+  if (dueAt <= new Date()) return null;
+  return `If it is still failing at ${when(dueAt, timeZone)}, we will ${isEmailed ? "email you" : "post a message here"}.`;
 }
 
 const areSaved = (events: number) =>

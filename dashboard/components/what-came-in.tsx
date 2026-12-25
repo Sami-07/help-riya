@@ -1,16 +1,11 @@
 import type { listReceipts } from "database/test-app";
-import Link from "next/link";
-import { LinkSpinner } from "@/components/link-spinner";
-import { buttonVariants } from "@/components/ui/button";
-
-export const SHOWN_AT_A_TIME = 100;
+import { ShowOlder } from "@/components/show-older";
 
 export function WhatCameIn({
   appId,
   total,
   newest,
 }: { appId: string } & Awaited<ReturnType<typeof listReceipts>>) {
-  const left = total - newest.length;
   return (
     <section className="space-y-3">
       <h2 className="text-sm font-semibold">What came in</h2>
@@ -29,19 +24,7 @@ export function WhatCameIn({
           </li>
         )}
       </ul>
-      {left > 0 && (
-        <Link
-          href={`/apps/${appId}?show=${String(newest.length + SHOWN_AT_A_TIME)}`}
-          prefetch={false}
-          scroll={false}
-          className={buttonVariants({ variant: "outline" })}
-        >
-          {left > SHOWN_AT_A_TIME
-            ? `Show ${String(SHOWN_AT_A_TIME)} older of the ${left.toLocaleString("en-IN")} left`
-            : `Show the ${String(left)} older`}
-          <LinkSpinner />
-        </Link>
-      )}
+      <ShowOlder href={`/apps/${appId}`} shown={newest.length} total={total} />
     </section>
   );
 }

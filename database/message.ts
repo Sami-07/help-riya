@@ -43,15 +43,21 @@ export async function findFailingMessage(
       app: { id: appId, accountId, pausedByOwnerAt: null },
       endedAt: null,
     },
-    include: { app: true },
+    include: { app: { include: { account: true } } },
   });
   if (!outage?.waitsFrom) return null;
   const sent = await prisma.message.findUnique({
     where: { id: outageMessageId("failing", outage) },
   });
+  const dueAt = failingMessageDueAt(outage.app, outage.waitsFrom);
+  const { startsAgainAt } = await countEmails(prisma, accountId, dueAt);
   return {
-    dueAt: failingMessageDueAt(outage.app, outage.waitsFrom),
+    dueAt,
     sentAt: sent?.createdAt ?? null,
+    /** Whether it goes out, or went out, by email and not only in the product. */
+    isEmailed: sent
+      ? sent.outcome === "emailed"
+      : outage.app.account.hasRealInbox && startsAgainAt === null,
   };
 }
 

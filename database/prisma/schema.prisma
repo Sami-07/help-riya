@@ -297,7 +297,7 @@ model Message {
   outcome   MessageOutcome?
   /// Resend's own ID of the email.
   resendId  String?
-  /// Why Resend did not take it.
+  /// Why Resend refused it. Empty when it gave no answer.
   refusal   String?
 
   @@index([accountId, createdAt])

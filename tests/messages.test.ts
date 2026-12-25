@@ -187,7 +187,10 @@ test("an app that fails for its wait gets one failing message, and one when it w
   await runWorker(SHORT);
   await owner.post("1");
   const pausedAt = await owner.failing();
-  expect(await owner.failingMessage()).toMatchObject({ sentAt: null });
+  expect(await owner.failingMessage()).toMatchObject({
+    sentAt: null,
+    isEmailed: true,
+  });
   await until(() => resend.sent.size === 1);
   await until(async () => (await owner.lastMessage()).outcome !== null);
 
@@ -198,7 +201,10 @@ test("an app that fails for its wait gets one failing message, and one when it w
     outcome: "emailed",
     app: { id: owner.appId, name: "Orders app" },
   });
-  expect((await owner.failingMessage())?.sentAt).toEqual(failing.createdAt);
+  expect(await owner.failingMessage()).toMatchObject({
+    sentAt: failing.createdAt,
+    isEmailed: true,
+  });
   const waitedMs = Number(failing.createdAt) - pausedAt;
   expect(waitedMs).toBeGreaterThanOrEqual(WAIT_MS);
   expect(waitedMs).toBeLessThan(WAIT_MS + 3_000);
@@ -742,6 +748,11 @@ Open Orders app in Catchup`,
       );
       await at(pausedAt + 5 * MINUTE, look);
       const [twentieth] = (await read()).messages;
+      const last = saved.at(-1)?.id ?? "";
+      expect(await findFailingMessage(prisma, accountId, last)).toMatchObject({
+        sentAt: null,
+        isEmailed: false,
+      });
       expect(twentieth?.outcome).toBe("emailed");
       expect(twentieth?.body).toContain(LAST);
       await at(pausedAt + 15 * MINUTE, look);
@@ -788,7 +799,10 @@ Open Orders app in Catchup`,
       });
       await owner.post();
       const first = (await owner.failing()) + MINUTE;
+      const said = { isEmailed: false };
+      expect(await owner.failingMessage()).toMatchObject(said);
       expect(await owner.lookAt(first)).toEqual([FAILING]);
+      expect(await owner.failingMessage()).toMatchObject(said);
       expect(await owner.lastMessage()).toMatchObject({
         outcome: "no_real_inbox",
         body: expect.stringContaining(
@@ -890,7 +904,7 @@ Open Orders app in Catchup`,
       },
     );
 
-    test("an email that Resend gave no answer for in 23 hours is not asked for again, and says why", async () => {
+    test("an email that Resend gave no answer for in 23 hours is not asked for again, and is kept as not emailed", async () => {
       const app = apps.add();
       app.switch = "failing";
       const owner = await openAccount(app.url);
@@ -904,7 +918,7 @@ Open Orders app in Catchup`,
       expect(resend.asks).toHaveLength(2);
       expect(await owner.lastMessage()).toMatchObject({
         outcome: "refused",
-        refusal: "Resend did not answer",
+        refusal: null,
       });
     });
 
