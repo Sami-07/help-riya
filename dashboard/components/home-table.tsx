@@ -246,10 +246,10 @@ function FailureLabel({ failure, day }: { failure: Failure; day: Day }) {
       scroll={false}
       className="block h-full rounded-md border px-2 py-1 hover:bg-muted/60"
     >
-      <span className="block font-mono @min-[52rem]:inline">
+      <span className="block font-mono @min-[52rem]:mr-1 @min-[52rem]:inline">
         {timesOf(failure, day)}
       </span>{" "}
-      <span className="text-muted-foreground tabular-nums">
+      <span className="text-muted-foreground">
         {count(waited)} waited
         {!endedAt && ", still failing"}
         {endedAt &&
