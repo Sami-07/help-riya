@@ -430,8 +430,14 @@ test("an event that arrives while the check's reply is being saved goes out afte
 test("sending or holding an event reads only a few deliveries, however many are saved, held or due", async () => {
   const [working, failing] = [apps.add(), apps.add()];
   failing.switch = "failing";
-  const toWorking = await sendTo([working.url]);
+  // The paused route has the lower ID, so that its events come first when the look forgets the route.
   const toFailing = await sendTo([failing.url]);
+  const toWorking = await sendTo([working.url]);
+  // What autovacuum reads would be counted as the worker's.
+  await pool.query('alter table "Delivery" set (autovacuum_enabled = false)');
+  onTestFinished(async () => {
+    await pool.query('alter table "Delivery" reset (autovacuum_enabled)');
+  });
   const rules = {
     secondsBetweenTries: [1, 1, 1, 1],
     secondsBetweenChecks: 600,
