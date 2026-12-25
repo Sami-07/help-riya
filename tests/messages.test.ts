@@ -1006,6 +1006,33 @@ Open Orders app in Catchup`,
       );
     });
 
+    test("an event that the app took still starts the wait again when its owner re-sent it before the app failed again", async () => {
+      const app = apps.add();
+      app.switch = "failing";
+      const owner = await openAccount(app.url);
+      for (const body of ["1", "2"]) await owner.post(body);
+      await owner.failing(2);
+      await beginEarlier(owner.appId, 40 * SECOND);
+      let failAgain = () => {};
+      const isResent = new Promise<void>((done) => (failAgain = done));
+      app.answer = ({ body }) =>
+        body.toString() === "1"
+          ? { status: 200 }
+          : { status: 500, after: isResent };
+      await owner.tryNow();
+      await until(async () => (await owner.outage()).delivered === 1);
+      await owner.resend("1");
+      failAgain();
+      await until(
+        async () => ((await owner.page()).routes[0]?.pauseNumber ?? 0) >= 2,
+      );
+      const now = Date.now();
+      const dueAt = Number((await owner.failingMessage())?.dueAt);
+      expect(dueAt).toBeGreaterThan(now + 50 * SECOND);
+      expect(await owner.lookAt(dueAt - 1)).toEqual([]);
+      expect(await owner.lookAt(dueAt)).toEqual([FAILING]);
+    });
+
     test("a Resume of an app that still fails and took nothing in between does not start its wait again", async () => {
       const app = apps.add();
       app.switch = "failing";
