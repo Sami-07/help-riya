@@ -402,6 +402,43 @@ test("a send is counted from the answers: some refused, all refused, or no recei
   expect((await find()).count).toBe(8);
 });
 
+test("a send of 100 is over within 10 seconds when the receiver never answers, or answers only half", async () => {
+  const [none, half] = [await setUp(), await setUp()];
+  const over = new AbortController();
+  const hang = () =>
+    new Promise<Response>((resolve) => {
+      over.signal.addEventListener("abort", () => {
+        resolve(new Response(null, { status: 503 }));
+      });
+    });
+  const asked = { none: 0, half: 0 };
+  const silent = await serve(() => {
+    asked.none += 1;
+    return hang();
+  });
+  const halfSilent = await serve((request) => {
+    asked.half += 1;
+    return asked.half <= 50 ? hang() : receiver.fetch(request);
+  });
+
+  const startedAt = performance.now();
+  const batches = await Promise.all([
+    none.press("payment_succeeded", 100, silent.url),
+    half.press("payment_succeeded", 100, halfSilent.url),
+  ]);
+  const took = performance.now() - startedAt;
+  over.abort();
+  await silent.close();
+  await halfSilent.close();
+
+  expect(took).toBeLessThan(10_000);
+  expect(asked).toEqual({ none: 100, half: 100 });
+  expect(batches).toMatchObject([
+    { askedFor: 100, accepted: 0, refused: 100 },
+    { askedFor: 100, accepted: 50, refused: 50 },
+  ]);
+}, 60_000);
+
 test("an event that is saved although its answer was a refusal is among the events of the send", async () => {
   const { accountId, press, find } = await setUp();
   let asked = 0;
