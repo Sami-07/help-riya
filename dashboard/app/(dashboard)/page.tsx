@@ -84,7 +84,7 @@ export default keepLastGood(async function Home({
           show={show}
           tryNow={home.happeningNow
             .filter((row) => row.kind === "failing")
-            .find((row) => row.outageId === outage.id)}
+            .find((row) => row.isTried && row.outageId === outage.id)}
         />
       )}
       {event && (
@@ -112,7 +112,7 @@ async function findBeside(
   outage: Awaited<ReturnType<typeof findOutagePanel>>,
 ) {
   if (outage) return findBesideInOutage(prisma, outage.id, eventId);
-  const stuck = { state: "stuck", isRouteOn: true } as const;
+  const stuck = { state: "stuck" } as const;
   const [beside, count] = await Promise.all([
     findNewerAndOlder(prisma, accountId, stuck, eventId),
     prisma.event.count({ where: matching(accountId, stuck) }),

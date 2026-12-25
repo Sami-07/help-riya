@@ -8,8 +8,13 @@ import {
   turnRouteOn,
 } from "database/controls";
 import { findEventPanel } from "database/event-panel";
+import {
+  countEventsByState,
+  findEvents,
+  findNewerAndOlder,
+} from "database/events";
 import { openQueue } from "database/open-queue";
-import { findBesideInOutage } from "database/outage";
+import { findBesideInOutage, findOutageTimes } from "database/outage";
 import { findOutagePanel } from "database/outage-panel";
 import { countResendable, resendDeliveries } from "database/resend";
 import { rules } from "database/rules";
@@ -99,7 +104,8 @@ const FAILED =
   "We tried Stripe → Orders app again. The app's reply: 500 Internal Server Error.";
 const ANSWERED =
   "We tried Stripe → Orders app again. The app's reply: 200 OK. The events we held started going out.";
-const OVER = "Everything that waited was dealt with.";
+const FIRST =
+  "First failed try. Orders app replied: 500 Internal Server Error.";
 
 test("the panel of an outage that is over shows its four numbers, the last reply, the steps and the events", async () => {
   const owner = await openPanel();
@@ -110,7 +116,8 @@ test("the panel of an outage that is over shows its four numbers, the last reply
   const { startedAt } = open;
   expect(open).toMatchObject({
     title: `Orders app: ${inIndia(startedAt)} to now`,
-    summary: "Orders app is failing.",
+    summary: `Failing since ${inIndia(startedAt)}. We try again every minute.`,
+    openAll: "Open it in Events",
     waited: 1,
     delivered: 0,
     message: expect.stringMatching(
@@ -120,7 +127,7 @@ test("the panel of an outage that is over shows its four numbers, the last reply
   for (const email of ["asha@shop.in", undefined])
     await owner.post(payment(email));
   await until(
-    async () => (await owner.steps())[1]?.includes(" again 3 times") ?? false,
+    async () => (await owner.steps())[2]?.includes(" again 3 times") ?? false,
   );
   owner.app.switch = "working";
   await owner.finished();
@@ -133,6 +140,7 @@ test("the panel of an outage that is over shows its four numbers, the last reply
     summary: expect.stringMatching(
       /^Orders app failed for \d+ seconds?\.$/,
     ) as string,
+    openAll: "Open all 3 in Events",
     waited: 3,
     delivered: 3,
     stuck: 0,
@@ -150,12 +158,13 @@ test("the panel of an outage that is over shows its four numbers, the last reply
   const steps = await owner.steps();
   // However often we tried, the same failure over and over is one step.
   expect(steps).toEqual([
+    FIRST,
     PAUSED,
     expect.stringMatching(
       /^We tried Stripe → Orders app again \d+ times, until (yesterday )?\d\d:\d\d\. The app's reply each time: 500 Internal Server Error\.$/,
     ),
     ANSWERED,
-    OVER,
+    "All 3 waiting events delivered.",
   ]);
   // The newest first.
   expect(panel.events).toMatchObject([
@@ -236,7 +245,7 @@ test("the panel knows which of the stuck events can still be re-sent", async () 
   await owner.post(payment("bad@shop.in"));
   // It answers again, and one event that waited gets stuck.
   owner.app.answer = ({ body }) => ({
-    status: body.includes("bad") ? 500 : 200,
+    status: body.includes("bad") ? 503 : 200,
   });
   // A success between its failures keeps the route from being paused again.
   while ((await owner.outagesOf(owner.app.url)).open) {
@@ -249,13 +258,32 @@ test("the panel knows which of the stuck events can still be re-sent", async () 
   );
   expect(await owner.panel()).toMatchObject({
     stuck: 1,
+    stillStuck: 1,
     resendable: [bad?.id],
     resentSince: "",
   });
+  const { waited, delivered, lastReply } = await owner.panel();
+  // Which of the two events was tried last while the app was paused is not always the same.
+  const reply = `${lastReply === "503 Service Unavailable" ? "the same" : "a different"} reply: 503 Service Unavailable`;
+  const became = `${String(delivered)} of ${String(waited)} delivered. 1 kept failing with ${reply}.`;
+  const lastSteps = async () => (await owner.steps()).slice(-2);
+  expect(await lastSteps()).toEqual([
+    became,
+    "1 event had failed 5 times. We stopped trying it.",
+  ]);
+  await lookForMessagesAt(Date.now());
+  expect(await lastSteps()).toEqual([
+    became,
+    "1 event had failed 5 times. We stopped trying it and messaged you.",
+  ]);
   // While its sender is off for the app, a re-send would leave it out.
   const { senderId } = await owner.routeTo(owner.app.url);
   await turnRouteOff(prisma, queue, owner.accountId, owner.appId, senderId);
-  expect(await owner.panel()).toMatchObject({ stuck: 1, resendable: [] });
+  expect(await owner.panel()).toMatchObject({
+    stuck: 1,
+    stillStuck: 1,
+    resendable: [],
+  });
   await turnRouteOn(prisma, queue, owner.accountId, owner.appId, senderId);
   owner.app.answer = undefined;
   owner.app.switch = "working";
@@ -273,6 +301,7 @@ test("the panel knows which of the stuck events can still be re-sent", async () 
   // The numbers stay those of the outage, and each event says how it is now.
   expect(panel).toMatchObject({
     stuck: 1,
+    stillStuck: 0,
     resendable: [],
     resentSince: "1 of them was re-sent since: 1 delivered.",
   });
@@ -280,6 +309,82 @@ test("the panel knows which of the stuck events can still be re-sent", async () 
     state: "delivered",
     isSendingAgain: false,
   });
+}, 30_000);
+
+test("the Events page of an outage lists the events that waited in it and no others", async () => {
+  const owner = await openPanel();
+  owner.app.switch = "working";
+  await runWorker(QUICK);
+  await owner.post(payment("before@shop.in"));
+  await owner.finished();
+  owner.app.switch = "failing";
+  await owner.post(payment("first@shop.in"));
+  await owner.isFailing();
+  for (const email of ["second@shop.in", "third@shop.in"])
+    await owner.post(payment(email));
+  const { id: outageId } = await owner.panel();
+  const filters = { outageId, appId: owner.appId };
+  const list = async (limit = 50) => {
+    const { count, events } = await findEvents(
+      prisma,
+      owner.accountId,
+      filters,
+      limit,
+    );
+    return { count, customers: events.map(({ customer }) => customer) };
+  };
+  const times = (accountId = owner.accountId) =>
+    findOutageTimes(prisma, accountId, outageId, "Asia/Kolkata");
+  const { startedAt } = await owner.panel();
+  expect(await times()).toBe(`${inIndia(startedAt)} to now`);
+  const waited = ["third@shop.in", "second@shop.in", "first@shop.in"];
+  expect(await list()).toEqual({ count: 3, customers: waited });
+
+  owner.app.switch = "working";
+  await owner.finished();
+  await owner.isOver();
+  const { recoveredAt } = await owner.panel();
+  expect(await times()).toBe(
+    `${inIndia(startedAt)} to ${inIndia(recoveredAt)}`,
+  );
+  expect(await times((await sendTo([])).accountId)).toBeNull();
+  await owner.post(payment("after@shop.in"));
+  await owner.finished();
+  expect(await list()).toEqual({ count: 3, customers: waited });
+
+  // A re-send does not take an event out of the outage it waited in.
+  const [, , second] = await owner.events();
+  const { deliveryIds, askedAt } = await countResendable(
+    prisma,
+    owner.accountId,
+    { filters, eventIds: [second?.id ?? ""] },
+  );
+  expect(deliveryIds).toHaveLength(1);
+  await resendDeliveries(prisma, queue, owner.accountId, deliveryIds, askedAt);
+  await owner.finished();
+  expect(await list()).toEqual({ count: 3, customers: waited });
+  expect(await list(2)).toEqual({ count: 3, customers: waited.slice(0, 2) });
+  // "Select all" takes the one that was re-sent since as well, and each of them once.
+  const all = await countResendable(prisma, owner.accountId, { filters });
+  const listed = await findEvents(prisma, owner.accountId, filters, 10);
+  expect(all.deliveryIds).toEqual(
+    listed.events
+      .flatMap(({ deliveries }) => deliveries.map(({ id }) => id))
+      .toReversed(),
+  );
+  expect(
+    await countEventsByState(prisma, owner.accountId, filters),
+  ).toMatchObject({ delivered: 3, stuck: 0, waiting: 0 });
+  const [before, first, , third] = await owner.events();
+  const beside = (eventId = "") =>
+    findNewerAndOlder(prisma, owner.accountId, filters, eventId);
+  expect(await beside(second?.id)).toEqual({
+    place: 2,
+    newer: third?.id,
+    older: first?.id,
+  });
+  expect(await beside(first?.id)).toMatchObject({ place: 3, older: null });
+  expect(await beside(before?.id)).toMatchObject({ place: null });
 }, 30_000);
 
 test("while the owner has paused the app the events that still wait are not being sent again", async () => {
@@ -313,16 +418,20 @@ test("what the owner pressed during an outage is among its steps, in time order"
   await owner.post();
   await owner.isFailing();
   await owner.tryNow();
-  await until(async () => (await owner.steps()).length === 3);
+  await until(async () => (await owner.steps()).length === 4);
   await owner.pause();
-  expect((await owner.panel()).message).toBe("");
+  // Nothing is sent while she has it paused, whether it failed before or not.
+  expect(await owner.panel()).toMatchObject({
+    message: "",
+    summary: `Failing since ${inIndia((await owner.panel()).startedAt)}. You paused it, so we don't try it until you press Resume.`,
+  });
   await owner.resume();
   expect(await owner.panel()).toMatchObject({
     title: expect.stringMatching(/ to now$/) as string,
     summary: "Orders app was failing, and we are trying it again.",
   });
   // It is still broken, so we pause it again.
-  await until(async () => (await owner.steps()).length === 6);
+  await until(async () => (await owner.steps()).length === 7);
   owner.app.switch = "working";
   await owner.resume();
   await owner.finished();
@@ -339,6 +448,7 @@ test("what the owner pressed during an outage is among its steps, in time order"
 
   const RESUMED = "You pressed Resume. The events we held started going out.";
   expect(await owner.steps()).toEqual([
+    FIRST,
     PAUSED,
     "You pressed Try now.",
     FAILED,
@@ -346,10 +456,42 @@ test("what the owner pressed during an outage is among its steps, in time order"
     RESUMED,
     PAUSED,
     RESUMED,
-    OVER,
+    "The 1 waiting event was delivered.",
   ]);
   const times = (await owner.panel()).steps.map(({ at }) => at.getTime());
   expect(times).toEqual(times.toSorted((one, other) => one - other));
+}, 30_000);
+
+test("the panel says that she paused the app before it could answer", async () => {
+  const owner = await openPanel();
+  await runWorker(QUICK);
+  await owner.post();
+  await owner.isFailing();
+  owner.app.answer = () => ({ status: 200, afterMs: 5_000 });
+  await owner.resume();
+  await owner.pause();
+  expect((await owner.panel()).summary).toBe(
+    "Orders app was failing. You paused it, so we send it nothing until you press Resume.",
+  );
+  owner.app.answer = undefined;
+  owner.app.switch = "working";
+  await owner.resume();
+  await owner.finished();
+  await owner.isOver();
+}, 30_000);
+
+test("the last step says that events were not sent because she turned their sender off", async () => {
+  const owner = await openPanel();
+  await runWorker({ ...QUICK, secondsBetweenChecks: 600 });
+  await owner.post();
+  await owner.isFailing();
+  await owner.post();
+  const { senderId } = await owner.routeTo(owner.app.url);
+  await turnRouteOff(prisma, queue, owner.accountId, owner.appId, senderId);
+  await owner.isOver();
+  expect((await owner.steps()).at(-1)).toBe(
+    "0 of 2 delivered. 2 were not sent, because you turned their sender off.",
+  );
 }, 30_000);
 
 test("each time we stopped trying is a step", async () => {
@@ -364,6 +506,9 @@ test("each time we stopped trying is a step", async () => {
       ),
     ).length;
   await until(async () => (await stops()) === 1);
+  expect((await owner.panel()).summary).toBe(
+    `Failing since ${inIndia((await owner.panel()).startedAt)}. We have stopped trying.`,
+  );
   await owner.tryNow();
   await until(async () => (await stops()) === 2);
   owner.app.switch = "working";

@@ -1,21 +1,22 @@
 import { findApp } from "./app.ts";
 import { findEvents, matching } from "./events.ts";
-import type { Prisma, PrismaClient } from "./generated/client.ts";
+import type { Outage, Prisma, PrismaClient } from "./generated/client.ts";
 import {
-  countCustomers,
+  countCustomersOfEnded,
+  countStillStuck,
   customersInWords,
   findOutages,
-  findResendable,
+  tellPace,
+  tellReply,
+  tellSince,
 } from "./outage.ts";
 import { findCodeLine } from "./merge.ts";
-import { outageMessageId } from "./message.ts";
 import { findNextMessage } from "./outage-message.ts";
 import { rules } from "./rules.ts";
 import {
   atClock,
   clock,
   count,
-  every,
   fromTo,
   howLong,
   replyInWords,
@@ -23,8 +24,7 @@ import {
 
 const DAY_MS = 86_400_000;
 const STUCK_EVENTS_SHOWN = 5;
-// What is stuck on the way of a sender she turned off cannot be re-sent, so it does not need her.
-const STUCK = { state: "stuck", isRouteOn: true } as const;
+const STUCK = { state: "stuck" } as const;
 
 type Row = Awaited<ReturnType<typeof findStates>>[number];
 const is =
@@ -43,7 +43,7 @@ export async function findHome(
     orderBy: { id: "asc" },
     include: {
       account: true,
-      routes: { where: { isOn: true } },
+      routes: { include: { sender: { select: { name: true } } } },
     },
   });
   if (apps.length === 0)
@@ -61,7 +61,20 @@ export async function findHome(
     findStates(prisma, apps, timeZone),
     findOutages(prisma, accountId),
   ]);
-  const handled = await findHandled(prisma, apps, outages, timeZone);
+  const stillStuck = await countStillStuck(
+    prisma,
+    outages.filter(({ stuck }) => stuck > 0).map(({ id }) => id),
+  );
+  /** The record of an outage stays, so this tells whether its Stuck events still need her. */
+  const stillStuckIn = (outageId: string) =>
+    stillStuck.find((one) => one.outageId === outageId)?.events ?? 0;
+  const handled = await findHandled(
+    prisma,
+    apps,
+    outages,
+    stillStuckIn,
+    timeZone,
+  );
   const paused = states.filter(is("paused"));
   const stopped = states.filter(is("stopped"));
   const failing = states.filter(is("failing"));
@@ -75,6 +88,7 @@ export async function findHome(
         kind: recoveredAt
           ? ("sending_again" as const)
           : ("trying_again" as const),
+        status: "Sending again" as const,
         app,
         title: app.name,
         facts: [
@@ -86,6 +100,7 @@ export async function findHome(
         waited,
         delivered,
         stuck,
+        stillStuck: stillStuckIn(outageId),
         waiting,
       },
     ];
@@ -109,40 +124,38 @@ export async function findHome(
     ? `${isOne ? "was" : "were"} handled without you`
     : `${isOne ? "is" : "are"} over`;
   const under =
-    things === 0 && areFailing
-      ? !failing.some(({ isTold }) => isTold)
+    [
+      things === 0 && areFailing
         ? "You don't need to do anything yet."
-        : `When ${failing.length === 1 ? "the app answers, we will send everything that is waiting" : "an app answers, we will send everything that is waiting for it"}. You do not need to re-send anything.`
-      : [
-          areFailing,
-          tellApps(
-            resumed.filter(({ kind }) => kind === "trying_again"),
-            [
-              "was failing, and we are trying it again",
-              "were failing, and we are trying them again",
-            ],
-          ),
-          tellApps(
-            resumed.filter(({ kind }) => kind === "sending_again"),
-            [
-              "answers again, and we are sending what waited",
-              "answer again, and we are sending what waited",
-            ],
-          ),
-          failures > 0 &&
-            `${isOne ? "One failure" : count(failures, "failure")} in the last 24 hours ${became}.`,
-        ]
-          .filter(Boolean)
-          .join(" ") ||
-        (things > 0
-          ? "Nothing else happened in the last 24 hours."
-          : `${await tellLastDay(prisma, accountId)} No app failed.`);
+        : areFailing,
+      tellApps(
+        resumed.filter(({ kind }) => kind === "trying_again"),
+        [
+          "was failing, and we are trying it again",
+          "were failing, and we are trying them again",
+        ],
+      ),
+      tellApps(
+        resumed.filter(({ kind }) => kind === "sending_again"),
+        [
+          "answers again, and we are sending what waited",
+          "answer again, and we are sending what waited",
+        ],
+      ),
+      failures > 0 &&
+        `${isOne ? "One failure" : count(failures, "failure")} in the last 24 hours ${became}.`,
+    ]
+      .filter(Boolean)
+      .join(" ") ||
+    (things > 0
+      ? "Nothing else happened in the last 24 hours."
+      : `${await tellLastDay(prisma, accountId)} No app failed.`);
   return { sentence, under, needsYou, happeningNow, handled };
 }
 
 /** What Home's big sentence says, in fewer words and with a light read, for the top of every other page. */
 export async function findStatusLine(prisma: PrismaClient, accountId: string) {
-  const [apps, events] = await Promise.all([
+  const [apps, stuck, events] = await Promise.all([
     prisma.app.findMany({
       where: { accountId },
       orderBy: { id: "asc" },
@@ -151,9 +164,9 @@ export async function findStatusLine(prisma: PrismaClient, accountId: string) {
           where: { isOn: true },
           include: { sender: { select: { name: true } } },
         },
-        outages: { where: { endedAt: null, waitsFrom: { not: null } } },
       },
     }),
+    prisma.event.count({ where: matching(accountId, STUCK) }),
     prisma.event.count({
       where: { accountId, receivedAt: { gte: new Date(Date.now() - DAY_MS) } },
     }),
@@ -161,53 +174,37 @@ export async function findStatusLine(prisma: PrismaClient, accountId: string) {
   if (apps.length === 0)
     return { tone: "warn" as const, text: "No apps yet", events };
   const paused = apps.filter(({ pausedByOwnerAt }) => pausedByOwnerAt);
-  const down = apps.flatMap(({ name, pausedByOwnerAt, routes, outages }) => {
+  const down = apps.flatMap(({ name, pausedByOwnerAt, routes }) => {
     const held = routes.filter(({ state }) => state === "paused");
     if (pausedByOwnerAt || held.length === 0) return [];
     const stopped = held.filter(({ checkingStoppedAt }) => checkingStoppedAt);
-    const isTried = stopped.length < held.length;
-    return [{ app: { name }, stopped, isTried, outages }];
+    const isWhole = stopped.length === routes.length;
+    return [{ app: { name }, stopped, isWhole }];
   });
-  const failing = down.filter(({ isTried }) => isTried);
-  const [stuck, told] = await Promise.all([
-    prisma.event.count({ where: matching(accountId, STUCK) }),
-    prisma.message.count({
-      where: {
-        id: {
-          in: failing.flatMap(({ outages }) =>
-            outages.map((outage) => outageMessageId("failing", outage)),
-          ),
-        },
-      },
-    }),
-  ]);
   const needs = [
     ...(stuck > 0 ? [count(stuck, "stuck event")] : []),
     ...paused.map(({ name }) => `${name} paused by you`),
-    ...down.flatMap(({ app, stopped, isTried }) => {
+    ...down.flatMap(({ app, stopped, isWhole }) => {
       if (stopped.length === 0) return [];
-      return isTried
-        ? `${app.name} is failing and we stopped trying ${tellSenders(stopped)}`
-        : `${app.name} has failed and we stopped trying`;
+      return isWhole
+        ? `${app.name} has failed and we stopped trying`
+        : `${app.name} is failing and we stopped trying ${tellSenders(stopped)}`;
     }),
   ];
   if (needs.length > 0)
     return { tone: "trouble" as const, text: needs.join(", "), events };
-  const areFailing = tellApps(failing, ["is failing", "are failing"]);
+  const areFailing = tellApps(down, ["is failing", "are failing"]);
   if (areFailing)
     return {
       tone: "warn" as const,
-      text:
-        told === 0
-          ? `${areFailing} Nothing needs you yet`
-          : areFailing.replace(/\.$/, ""),
+      text: `${areFailing} Nothing needs you yet`,
       events,
     };
   return { tone: "good" as const, text: "Nothing needs you", events };
 }
 
 /** "Stripe" or "Stripe and GitHub" */
-const tellSenders = (routes: { sender: { name: string } }[]) =>
+export const tellSenders = (routes: { sender: { name: string } }[]) =>
   new Intl.ListFormat("en-GB").format(routes.map(({ sender }) => sender.name));
 
 /** "Orders app is failing." or "2 apps are failing." */
@@ -227,28 +224,23 @@ async function findHandled(
   prisma: PrismaClient,
   apps: App[],
   outages: Awaited<ReturnType<typeof findOutages>>,
+  stillStuckIn: (outageId: string) => number,
   timeZone: string | null,
 ) {
   const ended = outages.filter(({ endedAt }) => endedAt).toReversed();
-  const [resendable, presses] = await Promise.all([
-    findResendable(
-      prisma,
-      ended.filter(({ stuck }) => stuck > 0).map(({ id }) => id),
-    ),
-    prisma.ownerRestart.findMany({
-      where: {
-        appId: { in: apps.map(({ id }) => id) },
-        at: {
-          gte: new Date(
-            Math.min(
-              Date.now(),
-              ...ended.map(({ startedAt }) => startedAt.getTime()),
-            ),
+  const presses = await prisma.ownerRestart.findMany({
+    where: {
+      appId: { in: apps.map(({ id }) => id) },
+      at: {
+        gte: new Date(
+          Math.min(
+            Date.now(),
+            ...ended.map(({ startedAt }) => startedAt.getTime()),
           ),
-        },
+        ),
       },
-    }),
-  ]);
+    },
+  });
   const hasPressed = ({ appId, startedAt, endedAt }: (typeof ended)[number]) =>
     presses.some(
       (press) =>
@@ -265,10 +257,7 @@ async function findHandled(
           ...outage,
           when: fromTo(outage.startedAt, outage.overAt ?? new Date(), timeZone),
           lasted: howLong(outage.lastedMs),
-          /** The record of an outage stays, so this tells whether its Stuck events still need her. */
-          stillStuck: resendable.filter(
-            ({ outageId }) => outageId === outage.id,
-          ).length,
+          stillStuck: stillStuckIn(outage.id),
         }));
       const [first] = over;
       const last = over.at(-1);
@@ -280,10 +269,7 @@ async function findHandled(
       const isOne = over.length === 1;
       const lastedMs = over.reduce((total, one) => total + one.lastedMs, 0);
       const customers = customersInWords(
-        await countCustomers(
-          prisma,
-          over.map((outage) => outage.id),
-        ),
+        await countCustomersOfEnded(prisma, over),
       );
       return [
         {
@@ -326,7 +312,12 @@ async function findHandled(
   return rows.flat();
 }
 
-type App = Prisma.AppGetPayload<{ include: { account: true; routes: true } }>;
+type App = Prisma.AppGetPayload<{
+  include: {
+    account: true;
+    routes: { include: { sender: { select: { name: true } } } };
+  };
+}>;
 
 /** A row for each app that is Paused by its owner or Failing. */
 async function findStates(
@@ -336,12 +327,17 @@ async function findStates(
 ) {
   const rows = await Promise.all(
     apps.map(async (app) => {
-      const isFailing = app.routes.some(({ state }) => state === "paused");
+      const isFailing = app.routes.some(
+        ({ isOn, state }) => isOn && state === "paused",
+      );
       if (!app.pausedByOwnerAt && !isFailing) return [];
       const found = await findApp(prisma, app.accountId, app.id);
       if (!found) return [];
       const { waiting, pausedByOwnerAt } = found;
       const row = { app: { id: app.id, name: app.name }, waiting };
+      const [outage] = found.outages;
+      const on = found.routes.filter(({ isOn }) => isOn);
+      const down = on.filter(({ state }) => state === "paused");
       if (pausedByOwnerAt)
         return [
           {
@@ -352,17 +348,39 @@ async function findStates(
               `${tellWaiting(waiting)} You paused it ${atClock(pausedByOwnerAt, timeZone)}.`,
             ],
           },
+          ...(outage && down.length > 0
+            ? [
+                {
+                  ...row,
+                  kind: "failing" as const,
+                  isTried: false,
+                  title: app.name,
+                  facts: [
+                    [
+                      tellSince(outage, timeZone),
+                      "You paused it, so we don't try it until you press Resume.",
+                      await findNextMessage(prisma, outage, app, timeZone),
+                    ]
+                      .filter(Boolean)
+                      .join(" "),
+                    [tellSaved(waiting), tellLastReply(down)]
+                      .filter(Boolean)
+                      .join(" "),
+                  ],
+                  code: await findNewestMerge(prisma, app, outage),
+                  outageId: outage.id,
+                  isBeingTried: false,
+                  lastReplyAt: "",
+                },
+              ]
+            : []),
         ];
 
-      const [outage] = found.outages;
       // It answered between the two reads.
       if (found.state !== "failing" || !outage) return [];
-      const down = found.routes.filter(({ state }) => state === "paused");
       const stopped = down.filter((route) => route.checkingStoppedAt);
       const failing = down.filter((route) => !route.checkingStoppedAt);
-      const line = await findCodeLine(prisma, app.accountId, outage.id);
-      // Here only the newest merge. The outage's panel has the others.
-      const code = line && { ...line, earlier: [] };
+      const code = await findNewestMerge(prisma, app, outage);
       const saved = countWaiting(stopped);
       const stoppedRows =
         stopped.length === 0
@@ -372,9 +390,9 @@ async function findStates(
                 ...row,
                 kind: "stopped" as const,
                 waiting: saved,
-                title: `${app.name} has failed for ${howLong(Date.now() - outage.failingSince.getTime())}`,
+                title: `${app.name} has failed for ${howLong(Date.now() - outage.startedAt.getTime())}`,
                 facts: [
-                  `We have stopped trying${failing.length > 0 ? ` ${tellSenders(stopped)}` : ""}. ${saved === 1 ? "1 event is" : `${saved === 0 ? "No events" : count(saved, "event")} are`} saved. Press Resume when the app is fixed.`,
+                  `We have stopped trying${stopped.length < on.length ? ` ${tellSenders(stopped)}` : ""}. ${saved === 1 ? "1 event is" : `${saved === 0 ? "No events" : count(saved, "event")} are`} saved. Press Resume when the app is fixed.`,
                   tellLastReply(stopped),
                 ].filter(Boolean),
                 // Once for each app: the failing row has it when there is one.
@@ -384,28 +402,31 @@ async function findStates(
             ];
       if (failing.length === 0) return stoppedRows;
       const held = stopped.length > 0 ? countWaiting(failing) : waiting;
-      const nextMessage = await findNextMessage(prisma, outage, app, timeZone);
+      const [nextMessage, pressed] = await Promise.all([
+        findNextMessage(prisma, outage, app, timeZone),
+        tellTryNow(prisma, outage, app.name),
+      ]);
       return [
         ...stoppedRows,
         {
           ...row,
           kind: "failing" as const,
           waiting: held,
-          /** The message about it is out, and it says "Action needed". */
-          isTold: nextMessage.isOut,
+          isTried: true,
           title: app.name,
           facts: [
             [
-              `Failing since ${clock(outage.failingSince, timeZone)}.`,
-              `We try again every ${every(Math.min(...failing.flatMap((route) => route.secondsBetweenChecks ?? [])))}.`,
-              nextMessage.words,
+              tellSince(outage, timeZone),
+              tellPace(
+                failing.flatMap((route) => route.secondsBetweenChecks ?? []),
+              ),
+              nextMessage,
             ]
               .filter(Boolean)
               .join(" "),
-            [tellWaiting(held), tellLastReply(failing)]
-              .filter(Boolean)
-              .join(" "),
-          ],
+            [tellSaved(held), tellLastReply(failing)].filter(Boolean).join(" "),
+            pressed,
+          ].filter(Boolean),
           code,
           outageId: outage.id,
           isBeingTried: failing.some((route) => route.isBeingChecked),
@@ -420,6 +441,63 @@ async function findStates(
   return rows.flat();
 }
 
+/** The code line of a row has only the newest merge. The outage's panel has the others. */
+async function findNewestMerge(prisma: PrismaClient, app: App, outage: Outage) {
+  const line = await findCodeLine(prisma, app.accountId, outage.id);
+  return line && { ...line, earlier: [] };
+}
+
+/** What came of the owner's last Try now, until we try the app again by ourselves. */
+async function tellTryNow(
+  prisma: PrismaClient,
+  { id: outageId, appId, pausedAt }: Outage,
+  app: string,
+) {
+  const press = await prisma.ownerRestart.findFirst({
+    where: { appId, at: { gte: pausedAt } },
+    orderBy: { at: "desc" },
+  });
+  if (press?.button !== "try_now") return "";
+  const { at } = press;
+  // It tried each sender that we had paused by then, but not one whose check was already on its way.
+  const pauses = await prisma.routePause.findMany({
+    where: {
+      outageId,
+      startedAt: { lte: at },
+      OR: [{ endedAt: null }, { endedAt: { gt: at } }],
+      route: {
+        tries: {
+          none: {
+            outageId,
+            kind: "check",
+            startedAt: { lt: at },
+            OR: [{ finishedAt: null }, { finishedAt: { gt: at } }],
+          },
+        },
+      },
+    },
+    select: { routeId: true },
+  });
+  const pressed = pauses.map(({ routeId }) => routeId);
+  // A second check of any of them is one of our own.
+  const since = await prisma.try.findMany({
+    where: {
+      outageId,
+      routeId: { in: pressed },
+      kind: "check",
+      startedAt: { gte: at },
+    },
+    orderBy: { startedAt: "asc" },
+    take: pressed.length + 1,
+    select: { routeId: true, outcome: true, replyCode: true, reason: true },
+  });
+  const tried = new Set(since.map(({ routeId }) => routeId));
+  const last = since.findLast(({ outcome }) => outcome === "failure");
+  return last && since.length === tried.size
+    ? `You pressed Try now. ${tellReply(app, last)} Still failing.`
+    : "";
+}
+
 type FoundRoute = NonNullable<
   Awaited<ReturnType<typeof findApp>>
 >["routes"][number];
@@ -430,6 +508,11 @@ const countWaiting = (routes: FoundRoute[]) =>
 const tellWaiting = (waiting: number) =>
   `${waiting === 0 ? "No events" : count(waiting, "event")} waiting.`;
 
+const tellSaved = (waiting: number) =>
+  waiting === 0
+    ? tellWaiting(waiting)
+    : `${count(waiting, "event")} waiting, nothing is lost.`;
+
 function tellLastReply(routes: FoundRoute[]) {
   const [last] = routes
     .flatMap(({ lastReply }) => lastReply ?? [])
@@ -437,6 +520,19 @@ function tellLastReply(routes: FoundRoute[]) {
       (one, other) => Number(other.finishedAt) - Number(one.finishedAt),
     );
   return last ? `Last reply: ${replyInWords(last)}.` : "";
+}
+
+/** What she can do about the stuck events of senders that she turned off. */
+function tellOff(
+  routes: { sender: { name: string } }[],
+  events: number,
+  stuck: number,
+) {
+  const senders = tellSenders(routes);
+  const turnOn = `Turn ${routes.length === 1 ? "it" : "them"} on to re-send ${events === 1 ? "it" : "them"}.`;
+  return events === stuck
+    ? `You turned off ${senders}. ${turnOn}`
+    : `${events.toLocaleString("en-IN")} of them ${events === 1 ? "is" : "are"} from ${senders}, which you turned off. ${turnOn}`;
 }
 
 async function findStuck(prisma: PrismaClient, accountId: string, apps: App[]) {
@@ -447,14 +543,16 @@ async function findStuck(prisma: PrismaClient, accountId: string, apps: App[]) {
   });
   const rows = await Promise.all(
     apps.map(async ({ id, name, routes }) => {
-      const isOn = (routeId: string) => routes.some(({ id }) => id === routeId);
-      const its = counts.filter(({ appId }) => appId === id);
+      const its = routes.map((route) => ({
+        ...route,
+        stuck: counts.find(({ routeId }) => routeId === route.id)?._count ?? 0,
+      }));
       const sum = (some: typeof its) =>
-        some.reduce((total, { _count }) => total + _count, 0);
-      const stuck = sum(its.filter(({ routeId }) => isOn(routeId)));
+        some.reduce((total, route) => total + route.stuck, 0);
+      const stuck = sum(its);
       if (stuck === 0) return [];
-      const left = sum(its) - stuck;
-      const isOneOff = its.filter(({ routeId }) => !isOn(routeId)).length === 1;
+      const off = its.filter((route) => !route.isOn && route.stuck > 0);
+      const resendable = stuck - sum(off);
       const [{ events }, newest] = await Promise.all([
         findEvents(
           prisma,
@@ -463,10 +561,7 @@ async function findStuck(prisma: PrismaClient, accountId: string, apps: App[]) {
           STUCK_EVENTS_SHOWN,
         ),
         prisma.delivery.findFirst({
-          where: {
-            state: "stuck",
-            routeId: { in: routes.map((route) => route.id) },
-          },
+          where: { state: "stuck", appId: id },
           orderBy: { finishedAt: "desc" },
           select: {
             tries: {
@@ -488,14 +583,14 @@ async function findStuck(prisma: PrismaClient, accountId: string, apps: App[]) {
             lastReply
               ? `${failed} Last reply: ${replyInWords(lastReply)}.`
               : failed,
-            // "Look at them first" lists these as well.
-            ...(left > 0
-              ? [
-                  `${left.toLocaleString("en-IN")} more ${left === 1 ? "is" : "are"} from ${isOneOff ? "a sender" : "senders"} you turned off, so ${left === 1 ? "it" : "they"} can't be re-sent until you turn ${isOneOff ? "the sender" : "them"} on again.`,
-                ]
+            ...(off.length > 0
+              ? [tellOff(off, stuck - resendable, stuck)]
               : []),
           ],
           stuck,
+          /** The ones from senders that are on. The others can be re-sent once she turns their sender on. */
+          resendable,
+          sendersOff: off.length,
           /** The newest few of them. */
           events,
         },

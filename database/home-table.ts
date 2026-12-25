@@ -1,5 +1,5 @@
 import type { PrismaClient, TryOutcome } from "./generated/client.ts";
-import { findOutages, findResendable, latest } from "./outage.ts";
+import { countStillStuck, findOutages, latest } from "./outage.ts";
 
 const DAY_MS = 86_400_000;
 
@@ -15,7 +15,7 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
   const from = new Date(to.getTime() - DAY_MS);
   const inTheDay = { OR: [{ endedAt: null }, { endedAt: { gt: from } }] };
   const stretch = { startedAt: true, endedAt: true };
-  const [apps, outages, counts, lastReplies] = await Promise.all([
+  const [apps, outages, counts, lastReplies, stuck] = await Promise.all([
     prisma.app.findMany({
       where: { accountId },
       orderBy: { id: "asc" },
@@ -26,7 +26,7 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
         url: true,
         pausedByOwnerAt: true,
         ownerPauses: { where: inTheDay, select: stretch },
-        outages: { where: { endedAt: null }, select: { failingSince: true } },
+        outages: { where: { endedAt: null }, select: { startedAt: true } },
         routes: {
           where: { isOn: true },
           orderBy: { senderId: "asc" },
@@ -51,6 +51,10 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
     findOutagesWithStuck(prisma, accountId),
     countDeliveries(prisma, accountId, from),
     findLastReplies(prisma, accountId),
+    prisma.delivery.groupBy({
+      by: "appId",
+      where: { state: "stuck", app: { accountId } },
+    }),
   ]);
   return {
     from,
@@ -85,6 +89,8 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
         );
         return {
           ...app,
+          /** Also one from a sender that is off, which has no row. */
+          hasStuck: stuck.some(({ appId }) => appId === app.id),
           state: pausedByOwnerAt
             ? ("paused_by_owner" as const)
             : isFailing
@@ -93,7 +99,7 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
           since:
             pausedByOwnerAt ??
             (isFailing
-              ? (open?.failingSince ?? null)
+              ? (open?.startedAt ?? null)
               : latest([
                   ...outages
                     .filter(({ appId }) => appId === app.id)
@@ -197,15 +203,15 @@ function outside<Part extends Stretch>(stretches: Stretch[], part: Part) {
 
 async function findOutagesWithStuck(prisma: PrismaClient, accountId: string) {
   const outages = await findOutages(prisma, accountId);
-  const resendable = await findResendable(
+  const stillStuck = await countStillStuck(
     prisma,
     outages.filter(({ stuck }) => stuck > 0).map(({ id }) => id),
   );
   return outages.map((outage) => ({
     ...outage,
     /** The record of an outage stays, so this tells whether its Stuck events still need her. */
-    stillStuck: resendable.filter(({ outageId }) => outageId === outage.id)
-      .length,
+    stillStuck:
+      stillStuck.find(({ outageId }) => outageId === outage.id)?.events ?? 0,
   }));
 }
 

@@ -5,11 +5,11 @@ import {
   type SenderKind,
 } from "./generated/client.ts";
 import { rules } from "./rules.ts";
-import { count, howLong, replyInWords } from "./words.ts";
+import { clock, count, every, fromTo, howLong, replyInWords } from "./words.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WITH_APP = {
-  app: { select: { id: true, name: true } },
+  app: { select: { id: true, name: true, pausedByOwnerAt: true } },
   pauses: {
     select: {
       startedAt: true,
@@ -55,25 +55,72 @@ export async function findOutage(
     include: WITH_APP,
   });
   if (!outage) return null;
-  const [counts, answers, customers, events, tries, presses] =
+  const [counts, answers, customers, events, firstTry, tries, presses] =
     await Promise.all([
       countWaited(prisma, [outageId]),
       findAnswers(prisma, [outageId]),
       countCustomers(prisma, [outageId]),
       findWaited(prisma, outageId, eventsAtMost),
+      findFirstTry(prisma, outage),
       findPausesAndChecks(prisma, outageId),
       findPresses(prisma, outage),
     ]);
   const told = tell(outage, counts, answers);
+  const lastReply =
+    tries.findLast(({ outcome }) => outcome === "failure") ?? null;
+  const stuckReplies =
+    outage.endedAt && told.stuck > 0
+      ? await findStuckReplies(prisma, outageId)
+      : [];
   return {
     ...told,
     customers: tellCustomers(told.waited, customers),
     /** What the app answered while it failed, not the answer that ended the outage. */
-    lastReply: tries.findLast(({ outcome }) => outcome === "failure") ?? null,
+    lastReply,
     events,
-    steps: tellSteps(outage, tries, presses),
+    steps: [
+      ...tellSteps(outage, firstTry, tries, presses),
+      ...tellEnd(told, lastReply, stuckReplies),
+    ],
   };
 }
+
+/** "02:14 to 02:34" for an outage of the account, or null when it has no such outage. */
+export async function findOutageTimes(
+  prisma: PrismaClient,
+  accountId: string,
+  outageId: string,
+  timeZone: string | null,
+) {
+  const outage = await prisma.outage.findUnique({
+    where: { id: outageId, app: { accountId } },
+    include: WITH_APP,
+  });
+  if (!outage) return null;
+  return tellTimes(
+    tell(outage, [], await findAnswers(prisma, [outageId])),
+    timeZone,
+  );
+}
+
+/** "02:14 to 02:34" or "08:41 to now" */
+export const tellTimes = (
+  { startedAt, overAt }: { startedAt: Date; overAt: Date | null },
+  timeZone: string | null,
+) =>
+  overAt
+    ? fromTo(startedAt, overAt, timeZone)
+    : `${clock(startedAt, timeZone)} to now`;
+
+/** Since the outage began, also when the sender that fails now joined it later. */
+export const tellSince = (
+  { startedAt }: { startedAt: Date },
+  timeZone: string | null,
+) => `Failing since ${clock(startedAt, timeZone)}.`;
+
+/** Of senders that are not tried equally often it tells the shortest time. */
+export const tellPace = (secondsBetweenChecks: number[]) =>
+  `We try again every ${every(Math.min(...secondsBetweenChecks))}.`;
 
 /** The open outages of the account's apps and those that ended in the last 24 hours, the newest first. */
 export async function findOutages(prisma: PrismaClient, accountId: string) {
@@ -97,7 +144,7 @@ export async function findOutages(prisma: PrismaClient, accountId: string) {
 }
 
 function tell(
-  { pauses, ...outage }: OutageOfApp,
+  { pauses, app: { pausedByOwnerAt, ...app }, ...outage }: OutageOfApp,
   counts: Awaited<ReturnType<typeof countWaited>>,
   answers: Awaited<ReturnType<typeof findAnswers>>,
 ) {
@@ -129,6 +176,9 @@ function tell(
   const overAt = recoveredAt ?? outage.endedAt;
   return {
     ...outage,
+    app,
+    /** While it is, nothing is sent to the app, whether it failed or not. */
+    isPausedByOwner: pausedByOwnerAt !== null,
     /** When the last pause of its routes ended. A Resume ends one too, whether the app works or not. */
     pausesEndedAt,
     /** When the app answered again. Events that waited can still be on their way after that. */
@@ -216,10 +266,7 @@ function countWaited(prisma: PrismaClient, outageIds: string[]) {
 }
 
 /** The different customers of all the events that waited in these outages. GitHub's events are not about customers. */
-export async function countCustomers(
-  prisma: PrismaClient,
-  outageIds: string[],
-) {
+async function countCustomers(prisma: PrismaClient, outageIds: string[]) {
   const [customers] = await prisma.$queryRaw<Customers[]>`
     select count(distinct "customerEmail")::int as known,
       count(*) filter (where "customerEmail" is null)::int as "eventsWithNoEmail"
@@ -229,17 +276,53 @@ export async function countCustomers(
   return customers ?? { known: 0, eventsWithNoEmail: 0 };
 }
 
-/** The events that got Stuck in these outages, still are, and can be re-sent because their sender is on for the app. */
-export function findResendable(prisma: PrismaClient, outageIds: string[]) {
-  return prisma.$queryRaw<{ outageId: string; eventId: string }[]>`
-    select run."outageId", delivery."eventId"
-    from (
-      select "outageId", id from "Delivery" where "outageId" = any(${outageIds}::uuid[]) and state = 'stuck'
-      union
-      select "outageId", "deliveryId" from "EarlierRun" where "outageId" = any(${outageIds}::uuid[]) and state = 'stuck'
-    ) run
-    join "Delivery" delivery on delivery.id = run.id and delivery.state = 'stuck'
-    join "Route" route on route.id = delivery."routeId" and route."isOn"`;
+/** The deliveries that got Stuck in these outages and still are. */
+const stillStuckIn = (outageIds: string[]) => Prisma.sql`
+  select run."outageId", delivery.*
+  from (
+    select "outageId", id from "Delivery" where "outageId" = any(${outageIds}::uuid[]) and state = 'stuck'
+    union
+    select "outageId", "deliveryId" from "EarlierRun" where "outageId" = any(${outageIds}::uuid[]) and state = 'stuck'
+  ) run
+  join (select id, "eventId", "routeId", state from "Delivery") delivery
+    on delivery.id = run.id and delivery.state = 'stuck'`;
+
+/** How many events of each of these outages are still Stuck. The record of an outage says how many were at its end. */
+export function countStillStuck(prisma: PrismaClient, outageIds: string[]) {
+  return prisma.$queryRaw<{ outageId: string; events: number }[]>`
+    select "outageId", count(*)::int as events from (${stillStuckIn(outageIds)}) stuck group by "outageId"`;
+}
+
+const ENDED_REMEMBERED = 1_000;
+const customersOfEnded = new Map<string, Customers>();
+
+/** The same for outages that have ended. What waited in them stays as it is until one goes on, so each count is made once. */
+export async function countCustomersOfEnded(
+  prisma: PrismaClient,
+  outages: { id: string; endedAt: Date | null }[],
+) {
+  const key = outages
+    .map(({ id, endedAt }) => `${id} ${String(Number(endedAt))}`)
+    .join();
+  const known = customersOfEnded.get(key);
+  if (known) return known;
+  const customers = await countCustomers(
+    prisma,
+    outages.map(({ id }) => id),
+  );
+  const [oldest] = customersOfEnded.keys();
+  if (oldest && customersOfEnded.size >= ENDED_REMEMBERED)
+    customersOfEnded.delete(oldest);
+  customersOfEnded.set(key, customers);
+  return customers;
+}
+
+/** The events that got Stuck in the outage, still are, and can be re-sent because their sender is on for the app. */
+export async function findResendable(prisma: PrismaClient, outageId: string) {
+  const events = await prisma.$queryRaw<{ eventId: string }[]>`
+    select "eventId" from (${stillStuckIn([outageId])}) stuck
+    join "Route" route on route.id = "routeId" and route."isOn"`;
+  return events.map(({ eventId }) => eventId);
 }
 
 /** How the events that were re-sent after they had waited in the outage are now. */
@@ -308,6 +391,40 @@ async function findWaited(
       delivery: { id: deliveryId, state, finishedAt },
     }),
   );
+}
+
+/** The failed try that the outage started with. An outage from before the tries had their route has none. */
+function findFirstTry(prisma: PrismaClient, { appId, startedAt }: OutageOfApp) {
+  // Only tries of around that time are read. The app had a few seconds to answer.
+  const soonAfter = new Date(
+    startedAt.getTime() + 2 * rules.replyWaitSeconds * 1000,
+  );
+  return prisma.try.findFirst({
+    where: {
+      route: { appId },
+      outcome: "failure",
+      startedAt,
+      finishedAt: { gte: startedAt, lte: soonAfter },
+    },
+    select: { replyCode: true, reason: true },
+  });
+}
+
+/** What the app last answered to the events that got Stuck in the outage, the newest first, and whether she was told. */
+function findStuckReplies(prisma: PrismaClient, outageId: string) {
+  return prisma.$queryRaw<
+    { replyCode: number | null; reason: string | null; isTold: boolean }[]
+  >`
+    select reply."replyCode", reply.reason,
+      bool_and(coalesce(delivery."toldAt" >= run."finishedAt", false)) as "isTold"
+    from (${waitedIn([outageId])}) run join "Delivery" delivery on delivery.id = run.id
+    left join lateral (
+      select "replyCode", reason from "Try"
+      where "deliveryId" = run.id and outcome = 'failure' and "startedAt" <= run."finishedAt"
+      order by "startedAt" desc limit 1
+    ) reply on true
+    where run.state = 'stuck'
+    group by reply."replyCode", reply.reason order by max(run."finishedAt") desc`;
 }
 
 async function findPausesAndChecks(prisma: PrismaClient, outageId: string) {
@@ -379,7 +496,8 @@ export type Step = {
 };
 
 function tellSteps(
-  { app, endedAt, pauses }: OutageOfApp,
+  { app, startedAt, pauses }: OutageOfApp,
+  firstTry: Awaited<ReturnType<typeof findFirstTry>>,
   tries: Awaited<ReturnType<typeof findPausesAndChecks>>,
   presses: Awaited<ReturnType<typeof findPresses>>,
 ) {
@@ -433,7 +551,76 @@ function tellSteps(
       text: `You paused ${app.name}, and we stopped sending to it.`,
     });
   steps.sort((one, other) => one.at.getTime() - other.at.getTime());
-  if (endedAt)
-    steps.push({ at: endedAt, text: "Everything that waited was dealt with." });
+  if (firstTry)
+    steps.unshift({
+      at: startedAt,
+      text: `First failed try. ${tellReply(app.name, firstTry)}`,
+    });
   return steps;
+}
+
+/** "Orders app replied: 500 Internal Server Error.", or why there was no reply. */
+export function tellReply(
+  app: string,
+  reply: { replyCode: number | null; reason: string | null },
+) {
+  const words = replyInWords(reply);
+  return reply.replyCode === null
+    ? `${words.charAt(0).toUpperCase()}${words.slice(1)}.`
+    : `${app} replied: ${words}.`;
+}
+
+/** What became of everything that waited. */
+function tellEnd(
+  { waited, delivered, stuck, endedAt }: ReturnType<typeof tell>,
+  lastReply: { replyCode: number | null; reason: string | null } | null,
+  stuckReplies: Awaited<ReturnType<typeof findStuckReplies>>,
+): Step[] {
+  if (!endedAt) return [];
+  if (waited === delivered)
+    return [
+      {
+        at: endedAt,
+        text:
+          waited === 1
+            ? "The 1 waiting event was delivered."
+            : `All ${count(waited, "waiting event")} delivered.`,
+      },
+    ];
+  const notSent = waited - delivered - stuck;
+  const became = [
+    `${delivered.toLocaleString("en-IN")} of ${waited.toLocaleString("en-IN")} delivered.`,
+    stuck > 0 &&
+      `${stuck.toLocaleString("en-IN")} kept failing${tellStuckReply(lastReply, stuckReplies)}`,
+    notSent > 0 &&
+      `${notSent.toLocaleString("en-IN")} ${notSent === 1 ? "was" : "were"} not sent, because you turned ${notSent === 1 ? "its" : "their"} sender off.`,
+  ];
+  const isOne = stuck === 1;
+  // The message about stuck events goes out at most once a day, so she may not have been told of these.
+  const messaged = stuckReplies.every(({ isTold }) => isTold)
+    ? " and messaged you"
+    : "";
+  return [
+    { at: endedAt, text: became.filter(Boolean).join(" ") },
+    ...(stuck > 0
+      ? [
+          {
+            at: endedAt,
+            text: `${count(stuck, "event")} had failed ${count(rules.triesPerDelivery, "time")}${isOne ? "" : " each"}. We stopped trying ${isOne ? "it" : "them"}${messaged}.`,
+          },
+        ]
+      : []),
+  ];
+}
+
+function tellStuckReply(
+  lastReply: Parameters<typeof tellEnd>[1],
+  [newest, ...others]: Parameters<typeof tellEnd>[2],
+) {
+  const words = newest && replyInWords(newest);
+  if (!words) return ".";
+  if (others.length > 0 || newest.replyCode === null)
+    return `. Last reply: ${words}.`;
+  const isSame = lastReply && replyInWords(lastReply) === words;
+  return ` with ${isSame ? "the same" : "a different"} reply: ${words}.`;
 }

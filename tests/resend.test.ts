@@ -511,7 +511,7 @@ test("a Stuck event that is re-sent and held in a later outage leaves the record
   const before = await findOutage(prisma, accountId, oldId);
   expect(before).toMatchObject({ waited: 2, delivered: 1, stuck: 1 });
   expect(waited).toBe(2);
-  expect(before?.steps[0]?.text).toContain("3 failed tries in a row");
+  expect(before?.steps[1]?.text).toContain("3 failed tries in a row");
 
   expect(await resend(accountId, [(await bad())?.id ?? ""])).toBe(1);
   expect(await findOutage(prisma, accountId, oldId)).toEqual(before);
