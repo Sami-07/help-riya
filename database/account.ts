@@ -143,8 +143,8 @@ export function addTestApp(
 }
 
 /**
- * Adds Stripe, Shopify and GitHub as senders and two test apps. The senders go to every test app of the account, and not
- * to the owner's own servers. An account that already has one of the three senders is left as it is.
+ * Adds Stripe, Shopify and GitHub as senders and two test apps. The senders go to every app of the account. An account
+ * that already has one of the three senders is left as it is.
  */
 export function setUpTest(
   prisma: PrismaClient,
@@ -162,8 +162,8 @@ export function setUpTest(
       await tx.app.create({
         data: newTestApp({ accountId, name }, testAppsUrl),
       });
-    const testApps = await tx.app.findMany({
-      where: { accountId, kind: "test_app" },
+    const apps = await tx.app.findMany({
+      where: { accountId },
       orderBy: { id: "asc" },
       select: { id: true },
     });
@@ -178,7 +178,7 @@ export function setUpTest(
           kind,
           name,
           token: createToken(),
-          routes: { create: testApps.map(({ id }) => ({ appId: id })) },
+          routes: { create: apps.map(({ id }) => ({ appId: id })) },
         },
       });
   });

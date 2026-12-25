@@ -16,18 +16,30 @@ export type EventFilters = {
   testBatchId?: string;
 };
 
-/** The newest events of the account that match, up to the limit, and how many match in all. */
+/**
+ * The newest events of the account that match, up to the limit, and how many match in all. With the ID of an event the
+ * list starts after that one. `left` is how many older ones follow.
+ */
 export async function findEvents(
   prisma: PrismaClient,
   accountId: string,
   filters: EventFilters,
   limit: number,
+  olderThanId?: string,
 ) {
   const where = matching(accountId, filters);
-  const [count, events] = await Promise.all([
+  const start = olderThanId
+    ? await prisma.event.findUnique({
+        where: { id: olderThanId, accountId },
+        select: { id: true, receivedAt: true },
+      })
+    : null;
+  const listed = start ? { ...where, ...olderThan(start) } : where;
+  const [count, inList, events] = await Promise.all([
     prisma.event.count({ where }),
+    start ? prisma.event.count({ where: listed }) : null,
     prisma.event.findMany({
-      where,
+      where: listed,
       orderBy: [{ receivedAt: "desc" }, { id: "desc" }],
       take: Math.min(limit, rules.eventsListedAtMost),
       select: {
@@ -43,7 +55,12 @@ export async function findEvents(
       },
     }),
   ]);
-  return { count, events: await withTitles(prisma, events) };
+  return {
+    count,
+    left: (inList ?? count) - events.length,
+    olderThan: start?.receivedAt ?? null,
+    events: await withTitles(prisma, events),
+  };
 }
 
 /** The events, each with its title in plain words and whose it is. */
@@ -103,7 +120,6 @@ export async function findNewerAndOlder(
   if (!event) return { place: null, newer: null, older: null };
   const { receivedAt } = event;
   const where = matching(accountId, filters);
-  // The time on its own makes Postgres start at this event. With the "or" alone it reads from the end of the list.
   const isNewer = {
     ...where,
     receivedAt: { gte: receivedAt },
@@ -121,14 +137,7 @@ export async function findNewerAndOlder(
       select: { id: true },
     }),
     prisma.event.findFirst({
-      where: {
-        ...where,
-        receivedAt: { lte: receivedAt },
-        OR: [
-          { receivedAt: { lt: receivedAt } },
-          { receivedAt, id: { lt: eventId } },
-        ],
-      },
+      where: { ...where, ...olderThan({ id: eventId, receivedAt }) },
       orderBy: [{ receivedAt: "desc" }, { id: "desc" }],
       select: { id: true },
     }),
@@ -139,6 +148,12 @@ export async function findNewerAndOlder(
     older: older?.id ?? null,
   };
 }
+
+// The time on its own makes Postgres start at this event. With the "or" alone it reads from the end of the list.
+const olderThan = ({ id, receivedAt }: { id: string; receivedAt: Date }) => ({
+  receivedAt: { lte: receivedAt },
+  OR: [{ receivedAt: { lt: receivedAt } }, { receivedAt, id: { lt: id } }],
+});
 
 /** With a state and an app, one delivery has to match both: "Stuck, Orders app" is stuck on the way to Orders app. */
 export function matching(

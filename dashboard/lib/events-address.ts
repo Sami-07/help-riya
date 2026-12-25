@@ -12,6 +12,7 @@ const address = z.object({
   app: z.uuid().optional().catch(undefined),
   sender: z.uuid().optional().catch(undefined),
   batch: z.uuid().optional().catch(undefined),
+  olderThan: z.uuid().optional().catch(undefined),
   event: z.uuid().optional().catch(undefined),
   show: z.coerce.number().int().positive().catch(SHOWN_AT_A_TIME),
 });

@@ -43,7 +43,10 @@ async function press(headers: Record<string, string>, appIds: string[] = []) {
   );
   return {
     status,
-    batches: await prisma.testBatch.count({ where: { id: batchId } }),
+    batches: await prisma.testBatch.findMany({
+      where: { id: batchId },
+      select: { askedFor: true, accepted: true, refused: true },
+    }),
     events: await prisma.event.count({ where: { senderId } }),
   };
 }
@@ -58,7 +61,11 @@ test.each([
     { Host: "inside", "X-Forwarded-Host": "catchup.example", Origin: OWN },
   ],
 ])("a press of Send in %s sends the samples", async (_in, headers) => {
-  expect(await press(headers)).toEqual({ status: 204, batches: 1, events: 1 });
+  expect(await press(headers)).toEqual({
+    status: 204,
+    batches: [{ askedFor: 1, accepted: 1, refused: 0 }],
+    events: 1,
+  });
 });
 
 test.each([
@@ -86,11 +93,11 @@ test.each([
   ["a sender that names no origin", HOST],
   ["a sender that names nothing", {}],
 ])("a POST from %s is refused and sends nothing", async (_from, headers) => {
-  expect(await press(headers)).toEqual({ status: 403, batches: 0, events: 0 });
+  expect(await press(headers)).toEqual({ status: 403, batches: [], events: 0 });
 });
 
 test("a press with other apps than the page named sends nothing", async () => {
   expect(
     await press({ "Sec-Fetch-Site": "same-origin" }, [randomUUID()]),
-  ).toEqual({ status: 409, batches: 0, events: 0 });
+  ).toEqual({ status: 409, batches: [], events: 0 });
 });

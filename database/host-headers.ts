@@ -9,15 +9,18 @@ const FORWARDED = [
 /** Ours, on each request of the Send button: the test batch that the sample event belongs to. */
 export const TEST_BATCH_HEADER = "catchup-test-batch";
 
-/** Headers that our hosts added to what the sender sent. Apps do not get them. */
+/** Headers that we or our hosts added to what the sender sent. Apps do not get them. */
 export function isAddedByOurHosts(name: string) {
-  return FORWARDED.includes(name) || isNeverStored(name);
+  return (
+    FORWARDED.includes(name) ||
+    name === TEST_BATCH_HEADER ||
+    isNeverStored(name)
+  );
 }
 
 /** Some of these hold a credential of ours. `x-vercel-signature` is how Vercel signs its own webhooks. */
 export function isNeverStored(name: string) {
   return (
-    name === TEST_BATCH_HEADER ||
     name === "forwarded" ||
     (name.startsWith("x-vercel-") && name !== "x-vercel-signature")
   );
