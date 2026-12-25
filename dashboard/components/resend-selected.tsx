@@ -1,0 +1,152 @@
+"use client";
+
+import type { Selection } from "database/resend";
+import { useState, useTransition } from "react";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+import { countResendable, resendDeliveries } from "@/lib/actions";
+import { count } from "@/lib/count";
+import { WorkingButton } from "./working-button";
+
+type Question = Awaited<ReturnType<typeof countResendable>>;
+
+const list = new Intl.ListFormat("en-GB");
+const inIndia = (number: number) => number.toLocaleString("en-IN");
+
+/** Asks how many events go to each app, and then sends exactly those. */
+export function ResendSelected({
+  number,
+  selection,
+  onSent,
+}: {
+  number: number;
+  selection: Selection;
+  onSent: () => void;
+}) {
+  const [question, setQuestion] = useState<Question>();
+  const [isOpen, setIsOpen] = useState(false);
+  const [problem, setProblem] = useState<string>();
+  const [isCounting, startCounting] = useTransition();
+  const [isSending, startSending] = useTransition();
+  const { apps = [], limit } = question ?? {};
+  const asked = apps.reduce((sum, app) => sum + app.count, 0);
+  const paused = apps.flatMap(({ app }) =>
+    app.isPausedByOwner ? [app.name] : [],
+  );
+  const aboutPaused =
+    paused.length > 0
+      ? ` You paused ${list.format(paused)}. We send ${paused.length === 1 ? "it" : "them"} nothing until you press Resume.`
+      : "";
+
+  const ask = () => {
+    startCounting(async () => {
+      setProblem(undefined);
+      try {
+        setQuestion(await countResendable(selection));
+        setIsOpen(true);
+      } catch {
+        setProblem("No answer came back. Try again.");
+      }
+    });
+  };
+  const send = () => {
+    if (!question) return;
+    startSending(async () => {
+      setProblem(undefined);
+      try {
+        const { deliveryIds, askedAt } = question;
+        const resent = await resendDeliveries(deliveryIds, askedAt);
+        if (resent === asked) {
+          setIsOpen(false);
+          onSent();
+        } else {
+          setQuestion(undefined);
+          setProblem(
+            `${inIndia(resent)} of ${inIndia(asked)} re-sent. The other ${inIndia(asked - resent)} had changed in the meantime.${aboutPaused}`,
+          );
+        }
+      } catch {
+        setProblem(
+          "No answer came back, so some of these may not be re-sent. Look at the list before you try again.",
+        );
+      }
+    });
+  };
+
+  return (
+    <>
+      {number > 0 && (
+        <WorkingButton
+          size="sm"
+          isWorking={isCounting}
+          workingText="Counting"
+          onClick={ask}
+        >
+          Re-send {inIndia(number)}
+        </WorkingButton>
+      )}
+      {problem && !isOpen && (
+        <span role="alert" className="text-trouble">
+          {problem}
+        </span>
+      )}
+      <Dialog
+        open={isOpen}
+        onOpenChange={(open) => {
+          if (!isSending) setIsOpen(open);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle className="pr-8 leading-snug break-words">
+              {asked > 0
+                ? `Re-send ${list.format(apps.map((one) => `${count(one.count, "event")} to ${one.app.name}`))}?`
+                : problem
+                  ? "Not all of them were re-sent"
+                  : "None of these can be re-sent"}
+            </DialogTitle>
+            <DialogDescription>
+              {limit &&
+                `One re-send takes at most ${inIndia(limit)}, so this takes the ones that finished longest ago. `}
+              {asked > 0 &&
+                "Each one goes back into normal sending with a fresh 5 tries. It keeps the same event ID, so the app can skip any it has already handled. "}
+              {!problem &&
+                `Events that are still on their way, or turned off for an app, are left out.${aboutPaused}`}
+            </DialogDescription>
+          </DialogHeader>
+          {problem && (
+            <p role="alert" className="text-trouble">
+              {problem}
+            </p>
+          )}
+          <DialogFooter>
+            <DialogClose
+              disabled={isSending}
+              render={<Button variant="outline" />}
+            >
+              {asked > 0 ? "Cancel" : "Close"}
+            </DialogClose>
+            {asked > 0 && (
+              <WorkingButton
+                isWorking={isSending}
+                workingText="Re-sending"
+                onClick={send}
+              >
+                {/* With more apps the sum counts an event once for each. */}
+                Re-send {apps.length === 1 && count(asked, "event")}
+              </WorkingButton>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}

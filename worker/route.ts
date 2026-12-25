@@ -144,7 +144,8 @@ async function openOrJoinOutage(
     _max: { endedAt: true },
   });
   const lastEndedAt = last.endedAt ?? new Date(0);
-  // On another route, a failure of an event that is Stuck, or from before the app took a later one, is the event's own.
+  // On another route, a failure of an event that is Stuck or was re-sent since, or from before the app took a later one,
+  // is the event's own.
   const [earliest] = await tx.$queryRaw<{ startedAt: Date | null }[]>`
     select min(failed."startedAt") as "startedAt"
     from "Route" route
@@ -153,9 +154,10 @@ async function openOrJoinOutage(
     where route."appId" = ${appId}::uuid and route."isOn"
       and failed."startedAt" >= greatest(route."firstFailedAt", ${lastEndedAt})
       and route."firstFailedAt" is not null
-      and (route.id = ${id}::uuid or delivery.state = 'waiting' and not exists (
-        select from "Route" other join "Delivery" taken on taken."routeId" = other.id
-        where other."appId" = ${appId}::uuid and taken.state = 'delivered' and taken."finishedAt" > failed."startedAt"
+      and (route.id = ${id}::uuid or delivery.state = 'waiting'
+        and failed.resend = coalesce(cardinality(delivery."resentAt"), 0) and not exists (
+        select from "Route" other join "Try" taken on taken."routeId" = other.id
+        where other."appId" = ${appId}::uuid and taken.outcome = 'success' and taken."finishedAt" > failed."startedAt"
       ))`;
   const failures = [firstFailedAt, earliest?.startedAt ?? firstFailedAt]
     .map(Number)

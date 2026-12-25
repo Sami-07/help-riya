@@ -4,6 +4,8 @@ import * as account from "database/account";
 import { findUrlProblem } from "database/app-url";
 import type { TestAppSwitch } from "database/client";
 import * as controls from "database/controls";
+import * as resend from "database/resend";
+import { rules } from "database/rules";
 import * as testApp from "database/test-app";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
@@ -45,6 +47,14 @@ const timeZone = z.string().refine((text) => {
   } catch {
     return false;
   }
+});
+const selection = z.object({
+  filters: z.object({
+    state: z.enum(["stuck", "waiting", "delivered", "not_sent"]).optional(),
+    appId: z.uuid().optional(),
+    senderId: z.uuid().optional(),
+  }),
+  eventIds: z.array(z.uuid()).optional(),
 });
 
 /** Each form action gives back what is wrong with the form, or nothing. */
@@ -154,6 +164,26 @@ function testAppsUrl() {
   const { TEST_APP_URL } = process.env;
   if (!TEST_APP_URL) throw new Error("TEST_APP_URL is not set");
   return TEST_APP_URL;
+}
+
+/** What the question before a re-send says. */
+export async function countResendable(selected: resend.Selection) {
+  const { id: accountId } = await getAccount();
+  return resend.countResendable(prisma, accountId, selection.parse(selected));
+}
+
+/** With the time of the question it leaves out what was re-sent since. */
+export async function resendDeliveries(deliveryIds: string[], askedAt?: Date) {
+  const { id: accountId } = await getAccount();
+  const resent = await resend.resendDeliveries(
+    prisma,
+    queue,
+    accountId,
+    z.array(z.uuid()).max(rules.deliveriesPerResend).parse(deliveryIds),
+    z.date().optional().parse(askedAt),
+  );
+  revalidatePath("/", "layout");
+  return resent;
 }
 
 function firstProblem(error: z.ZodError) {

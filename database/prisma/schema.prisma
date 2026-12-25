@@ -159,6 +159,8 @@ model Route {
   checkingSince     DateTime?  @db.Timestamptz(3)
   /// The number of the newest delivery that was held when the last pause ended.
   heldUpTo          Int?
+  /// When the last pause ended. Turning the route off empties both.
+  pauseEndedAt      DateTime?  @db.Timestamptz(3)
   deliveries        Delivery[]
   tries             Try[]
 
@@ -182,6 +184,7 @@ model Event {
   deliveries    Delivery[]
 
   @@index([senderId, receivedAt(sort: Desc)])
+  @@index([accountId, receivedAt, id, senderId])
 }
 
 /// The index of the ones that have a time to go out is only in the migration, written by hand.
@@ -206,9 +209,11 @@ model Delivery {
   outageId   String?       @db.Uuid
   outage     Outage?       @relation(fields: [outageId], references: [id])
   tries      Try[]
+  earlierRuns EarlierRun[]
 
   @@unique([eventId, routeId])
   @@index([routeId, state, number])
+  @@index([appId, state, eventId])
   @@index([outageId, state])
   @@index([jobId])
 }
@@ -224,8 +229,25 @@ model Outage {
   endedAt    DateTime?  @db.Timestamptz(3)
   routes     Route[]
   deliveries Delivery[]
+  earlierRuns EarlierRun[]
 
   @@index([appId])
+}
+
+/// How a delivery had ended when the owner re-sent it. The delivery itself only tells about the run since then.
+model EarlierRun {
+  deliveryId String        @db.Uuid
+  delivery   Delivery      @relation(fields: [deliveryId], references: [id])
+  /// Which re-send the run was. 0 is the first run.
+  resend     Int
+  /// The outage it waited in.
+  outageId   String?       @db.Uuid
+  outage     Outage?       @relation(fields: [outageId], references: [id])
+  state      DeliveryState
+  finishedAt DateTime      @db.Timestamptz(3)
+
+  @@id([deliveryId, resend])
+  @@index([outageId])
 }
 
 model Try {

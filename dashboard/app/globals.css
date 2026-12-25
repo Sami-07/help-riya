@@ -13,6 +13,7 @@
   --color-trouble: var(--trouble);
   --color-warn: var(--warn);
   --color-good: var(--good);
+  --color-good-dot: var(--good-dot);
   --color-ring: var(--ring);
   --color-input: var(--input);
   --color-border: var(--border);

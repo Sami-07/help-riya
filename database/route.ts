@@ -67,7 +67,7 @@ export async function endPause(tx: Transaction, routeId: string) {
   });
   return tx.route.update({
     where,
-    data: { heldUpTo: newest?.number ?? null },
+    data: { heldUpTo: newest?.number ?? null, pauseEndedAt: new Date() },
   });
 }
 
@@ -101,7 +101,10 @@ export async function catchUp(
     )
     update "Delivery" delivery
     set "jobId" = coalesce("keptJobId", gen_random_uuid()), "triesLeft" = ${rules.triesPerDelivery},
-      "nextTryAt" = ${new Date()}, "outageId" = coalesce(${route.outageId}::uuid, "outageId")
+      "nextTryAt" = ${new Date()},
+      -- One that was re-sent after the pause ended was not held, however old it is.
+      "outageId" = case when "resentAt"[cardinality("resentAt")] > ${route.pauseEndedAt} then "outageId"
+        else coalesce(${route.outageId}::uuid, "outageId") end
     from held where delivery.id = held.id
     returning delivery.id, delivery.number, delivery."jobId", "oldJobId"`;
 
@@ -148,8 +151,9 @@ export async function clearStep(tx: Transaction, boss: PgBoss, route: Route) {
     )
     update "Delivery" delivery
     set state = 'not_sent', "finishedAt" = ${route.turnedOffAt}, "jobId" = null, "nextTryAt" = null,
-      -- One that came after the pause ended was never held.
+      -- One that came or was re-sent after the pause ended was not held.
       "outageId" = case when number <= ${route.heldUpTo ?? 0}
+          and ("resentAt"[cardinality("resentAt")] > ${route.pauseEndedAt}) is not true
         then coalesce(${route.outageId}::uuid, "outageId") else "outageId" end
     from waiting where delivery.id = waiting.id
     returning "oldJobId"`;
@@ -163,7 +167,7 @@ export async function clearStep(tx: Transaction, boss: PgBoss, route: Route) {
   await tx.route.update({
     where: { id: route.id },
     // Nothing that was held goes out any more, also when the route is turned on again.
-    data: { jobId: null, outageId: null, heldUpTo: null },
+    data: { jobId: null, outageId: null, heldUpTo: null, pauseEndedAt: null },
   });
   // Its events can wait in the outage after the route has left it.
   const open = await tx.outage.findFirst({

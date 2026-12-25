@@ -39,6 +39,7 @@ beforeAll(async () => {
       "Delivery",
       "Try",
       "Outage",
+      "EarlierRun",
     ]
       .map(
         (table) =>

@@ -1,0 +1,44 @@
+import type { EventFilters } from "database/events";
+import { z } from "zod";
+
+export const SHOWN_AT_A_TIME = 50;
+
+// Whatever in the address cannot be read is left out.
+const address = z.object({
+  state: z
+    .enum(["stuck", "waiting", "delivered", "not_sent"])
+    .optional()
+    .catch(undefined),
+  app: z.uuid().optional().catch(undefined),
+  sender: z.uuid().optional().catch(undefined),
+  event: z.uuid().optional().catch(undefined),
+  show: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(1_000_000)
+    .catch(SHOWN_AT_A_TIME),
+});
+
+export type EventsAddress = z.infer<typeof address>;
+
+export const readEventsAddress = (params: unknown) => address.parse(params);
+
+export const filtersOf = ({
+  state,
+  app,
+  sender,
+}: EventsAddress): EventFilters => ({ state, appId: app, senderId: sender });
+
+/** The Events page with these filters, for example `{ state: "stuck", app: app.id }`. */
+export function eventsHref({
+  show,
+  ...filters
+}: { [Key in keyof EventsAddress]?: EventsAddress[Key] | undefined }) {
+  const params = new URLSearchParams();
+  for (const [name, value] of Object.entries(filters))
+    if (value) params.set(name, value);
+  if (show && show !== SHOWN_AT_A_TIME) params.set("show", String(show));
+  const query = params.toString();
+  return query ? `/events?${query}` : "/events";
+}

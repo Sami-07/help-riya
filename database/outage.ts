@@ -93,6 +93,16 @@ async function read(prisma: PrismaClient, outage: OutageOfApp) {
 
 /** The events that waited in the outage, the oldest first, each with its delivery to this app. */
 async function findWaited(prisma: PrismaClient, { id }: OutageOfApp) {
+  const event = {
+    select: {
+      id: true,
+      receivedAt: true,
+      type: true,
+      senderEventId: true,
+      customerEmail: true,
+      sender: { select: { kind: true, name: true } },
+    },
+  } satisfies Prisma.EventDefaultArgs;
   const deliveries = await prisma.delivery.findMany({
     where: {
       OR: [
@@ -101,45 +111,55 @@ async function findWaited(prisma: PrismaClient, { id }: OutageOfApp) {
         { state: "waiting", route: { outageId: id, state: "paused" } },
       ],
     },
-    orderBy: { number: "asc" },
     select: {
       id: true,
+      number: true,
       state: true,
       finishedAt: true,
       outageId: true,
-      event: {
-        select: {
-          id: true,
-          receivedAt: true,
-          type: true,
-          senderEventId: true,
-          customerEmail: true,
-          sender: { select: { kind: true, name: true } },
-        },
-      },
+      event,
       tries: { where: { outcome: null }, select: { id: true } },
     },
   });
-  return (
-    deliveries
-      // One that was on its way when the route was paused is not held until its reply is here.
-      .filter(({ outageId, tries }) => outageId === id || tries.length === 0)
-      .map(({ event, id, state, finishedAt }) => ({
-        ...event,
-        delivery: { id, state, finishedAt },
-      }))
-  );
+  const earlierRuns = await prisma.earlierRun.findMany({
+    where: { outageId: id },
+    orderBy: { resend: "asc" },
+    include: { delivery: { select: { number: true, event } } },
+  });
+  const runs = [
+    ...earlierRuns.map(({ deliveryId, delivery, state, finishedAt }) => ({
+      ...delivery,
+      id: deliveryId,
+      state,
+      finishedAt,
+    })),
+    // One that was on its way when the route was paused is not held until its reply is here.
+    ...deliveries.filter(
+      ({ outageId, tries }) => outageId === id || tries.length === 0,
+    ),
+  ];
+  // Of one that was re-sent and waited in the same outage again, the last run counts.
+  const lastRuns = new Map(runs.map((run) => [run.id, run]));
+  return [...lastRuns.values()]
+    .sort((one, other) => one.number - other.number)
+    .map(({ event, id, state, finishedAt }) => ({
+      ...event,
+      delivery: { id, state, finishedAt },
+    }));
 }
 
 async function findPausesAndChecks(prisma: PrismaClient, { id }: OutageOfApp) {
   const tries = await prisma.try.findMany({
     where: {
-      delivery: { outageId: id },
+      delivery: {
+        OR: [{ outageId: id }, { earlierRuns: { some: { outageId: id } } }],
+      },
       outcome: { not: null },
       OR: [{ pausedRoute: true }, { kind: "check" }],
     },
     select: {
       kind: true,
+      resend: true,
       startedAt: true,
       finishedAt: true,
       outcome: true,
@@ -149,14 +169,27 @@ async function findPausesAndChecks(prisma: PrismaClient, { id }: OutageOfApp) {
       delivery: {
         select: {
           route: { select: { sender: { select: { name: true } } } },
+          outageId: true,
+          resentAt: true,
+          earlierRuns: { where: { outageId: id }, select: { resend: true } },
         },
       },
     },
   });
   return (
     tries
+      // The other runs of the same delivery did not wait in this outage.
+      .filter(
+        ({ resend, delivery: { outageId, resentAt, earlierRuns } }) =>
+          (outageId === id && resend === resentAt.length) ||
+          earlierRuns.some((run) => run.resend === resend),
+      )
       // One that was lost with our worker has no end.
-      .map((one) => ({ ...one, at: one.finishedAt ?? one.startedAt }))
+      .map(({ delivery: { route }, ...one }) => ({
+        ...one,
+        delivery: { route },
+        at: one.finishedAt ?? one.startedAt,
+      }))
       .sort((one, other) => one.at.getTime() - other.at.getTime())
   );
 }
