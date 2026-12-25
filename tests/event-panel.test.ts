@@ -191,7 +191,11 @@ test("an event that was held is being sent again once the pause is over, until i
   };
   await until(async () => (await routeTo(app.url)).state === "sending");
   await post("new");
-  await until(() => app.open === 1);
+  await until(
+    async () =>
+      app.requests.at(-1)?.body.toString() === "2" &&
+      (await panels())[1]?.delivery.state === "delivered",
+  );
   expect(await sendingAgain()).toEqual([false, false, true, true, false]);
   isAnswered = true;
   await until(async () => (await panels())[3]?.delivery.state === "delivered");
