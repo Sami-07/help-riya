@@ -23,9 +23,14 @@ type Failure = Facts & {
 };
 type Checked = Failure & { secondsBetweenChecks: number };
 
-/** `onlyFrom` names the senders that fail while the others get through. */
-export function failingWords(facts: Checked & { onlyFrom: string[] }) {
-  const { app, since, now, waiting, onlyFrom } = facts;
+/**
+ * `onlyFrom` names the senders that fail while the others get through. `tookSome` is for an app that took a delivery of
+ * the failing senders after the first of the failures.
+ */
+export function failingWords(
+  facts: Checked & { onlyFrom: string[]; tookSome: boolean },
+) {
+  const { app, since, now, waiting, onlyFrom, tookSome } = facts;
   const from =
     onlyFrom.length > 0
       ? ` from ${new Intl.ListFormat("en-GB").format(onlyFrom)}`
@@ -33,7 +38,7 @@ export function failingWords(facts: Checked & { onlyFrom: string[] }) {
   return {
     subject: `[Action needed] ${app} is failing. ${areWaiting(waiting)}`,
     paragraphs: [
-      `${app} has failed every delivery${from} since ${clock(since, facts)}, for ${howLong(since, now)} now.`,
+      `${app} has failed ${tookSome ? "deliveries" : "every delivery"}${from} since ${clock(since, facts)}, for ${howLong(since, now)} now.`,
       lines(
         `${areWaiting(waiting)}${waiting.length > 0 ? `: ${bySender(waiting)}` : ""}.`,
         lastReplyIs(facts.lastReply),

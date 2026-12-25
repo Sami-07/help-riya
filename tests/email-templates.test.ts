@@ -130,6 +130,7 @@ const failing = {
   lastReply: TOO_SLOW,
   secondsBetweenChecks: 300,
   onlyFrom: [],
+  tookSome: false,
 };
 
 test.each<{

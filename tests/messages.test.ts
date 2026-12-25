@@ -626,6 +626,36 @@ Open Orders app in Catchup`,
       expect(body).toContain("1 event is waiting: 1 from Stripe.");
     });
 
+    test("a message does not say that every delivery failed when the app took one after the failing began", async () => {
+      const app = apps.add();
+      app.answer = ({ body }) => ({
+        status: body.toString() === "taken" ? 200 : 500,
+      });
+      const owner = await openAccount(app.url);
+      const postFromShopify = await owner.addPoster("shopify");
+      await owner.post();
+      await owner.failing();
+      await postFromShopify("taken");
+      await until(
+        async () =>
+          (await owner.events()).at(-1)?.deliveries[0]?.state === "delivered",
+      );
+      await postFromShopify("refused");
+      const first = (await owner.failing(2, 2)) + MINUTE;
+      expect(await owner.lookAt(first)).toEqual([
+        "Orders app is failing. 2 events are waiting",
+      ]);
+      const { startedAt } = await owner.outage();
+      const sentence = `Orders app has failed deliveries since ${inIndia(Number(startedAt), first)}, for 1 minute now.`;
+      expect((await owner.lastMessage()).body).toContain(sentence);
+      expect(resend.asks).toHaveLength(1);
+      expect(resend.asks[0]?.email.subject).toBe(
+        "[Action needed] Orders app is failing. 2 events are waiting",
+      );
+      expect(resend.asks[0]?.email.text).toContain(sentence);
+      expect(resend.asks[0]?.email.html).toContain(sentence);
+    });
+
     test("changing the wait while the app is failing counts from when the failing began", async () => {
       const app = apps.add();
       app.switch = "failing";

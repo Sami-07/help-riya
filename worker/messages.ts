@@ -238,6 +238,14 @@ async function findStillFailing(
   const failing = await prisma.message.findUnique({ where: { id: failingId } });
   if (!failing) {
     if (failingMessageDueAt(app, outage.waitsFrom) > now) return;
+    const taken = await prisma.delivery.findFirst({
+      where: {
+        routeId: { in: paused.map(({ id }) => id) },
+        state: "delivered",
+        finishedAt: { gt: outage.startedAt },
+      },
+      select: { id: true },
+    });
     return {
       id: failingId,
       kind: "failing",
@@ -249,6 +257,7 @@ async function findStillFailing(
           paused.length < app.routes.length
             ? paused.map(({ sender }) => sender.name)
             : [],
+        tookSome: taken !== null,
       }),
     };
   }
