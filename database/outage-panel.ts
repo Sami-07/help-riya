@@ -1,6 +1,7 @@
 import { isSendingAgain } from "./event-panel.ts";
 import { withTitles } from "./events.ts";
 import type { DeliveryState, PrismaClient } from "./generated/client.ts";
+import { findCodeLine } from "./merge.ts";
 import { tellMessage } from "./outage-message.ts";
 import {
   countResentSince,
@@ -21,11 +22,12 @@ export async function findOutagePanel(
   const outage = await findOutage(prisma, accountId, outageId, eventsAtMost);
   if (!outage) return null;
   const { app, startedAt, recoveredAt, overAt, lastReply } = outage;
-  const [message, resendable, resent, events, now] = await Promise.all([
+  const [message, resendable, resent, events, code, now] = await Promise.all([
     tellMessage(prisma, outage, timeZone),
     findResendable(prisma, [outageId]),
     countResentSince(prisma, outageId),
     withTitles(prisma, outage.events),
+    findCodeLine(prisma, accountId, outageId),
     prisma.delivery.findMany({
       where: { id: { in: outage.events.map(({ delivery }) => delivery.id) } },
       select: {
@@ -62,6 +64,7 @@ export async function findOutagePanel(
     resentSince: tellResent(resent),
     customers: outage.customers,
     lastReply: lastReply && replyInWords(lastReply),
+    code,
     steps: foldSteps(outage.steps, timeZone),
     events: events.map((event) => {
       const delivery = nowOf.get(event.delivery.id);

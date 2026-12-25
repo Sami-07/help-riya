@@ -138,6 +138,7 @@ const failing = {
   secondsBetweenChecks: 300,
   onlyFrom: [],
   tookSome: false,
+  codeLine: "",
 };
 
 test.each<{

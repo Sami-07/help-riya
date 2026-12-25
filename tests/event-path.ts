@@ -52,6 +52,8 @@ beforeAll(async () => {
       "RoutePause",
       "RouteOff",
       "TestBatch",
+      "Repository",
+      "Merge",
     ]
       .map(
         (table) =>

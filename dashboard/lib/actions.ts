@@ -4,6 +4,7 @@ import * as account from "database/account";
 import { findUrlProblem } from "database/app-url";
 import type { TestAppSwitch } from "database/client";
 import * as controls from "database/controls";
+import * as merge from "database/merge";
 import * as resend from "database/resend";
 import { rules } from "database/rules";
 import * as testApp from "database/test-app";
@@ -132,6 +133,21 @@ export async function changeWait(appId: string, minutes: number) {
   await controls.updateApp(prisma, accountId, appId, {
     minutesBeforeFailingMessage: z.number().parse(minutes),
   });
+  revalidatePath("/", "layout");
+}
+
+/** Tells which repository holds the code of the app, or that none does. */
+export async function linkApp(appId: string, repositoryId: string | null) {
+  const { id: accountId } = await getAccount();
+  if (repositoryId === null)
+    await merge.unlinkRepository(prisma, accountId, appId);
+  else
+    await merge.linkRepository(
+      prisma,
+      accountId,
+      appId,
+      z.uuid().parse(repositoryId),
+    );
   revalidatePath("/", "layout");
 }
 
