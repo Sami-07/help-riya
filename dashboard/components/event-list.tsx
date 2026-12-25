@@ -16,6 +16,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { count } from "@/lib/count";
+import { numberTicked, setTicks, ticksOnScreen, type Ticks } from "@/lib/ticks";
 import { LinkSpinner } from "./link-spinner";
 import { ResendSelected } from "./resend-selected";
 import { StateWord } from "./state-word";
@@ -46,11 +47,11 @@ export function EventList({
   openId: string | undefined;
   emptyText: string;
 }) {
-  const [picked, setPicked] = useState<string[] | "all that match">([]);
+  const [ticks, saveTicks] = useState<Ticks>([]);
   const shown = rows.map(({ id }) => id);
-  const isAll = picked === "all that match";
-  const ticked = isAll ? shown : shown.filter((id) => picked.includes(id));
-  const number = isAll ? total : ticked.length;
+  const isAll = ticks === "all that match";
+  const ticked = ticksOnScreen(ticks, shown);
+  const number = numberTicked(ticks, total);
   const areAllTicked = ticked.length === shown.length;
   return (
     <div className="space-y-3">
@@ -67,7 +68,7 @@ export function EventList({
             size="xs"
             className={cn("px-0", !areAllTicked && "md:hidden")}
             onClick={() => {
-              setPicked("all that match");
+              saveTicks("all that match");
             }}
           >
             Select all {total.toLocaleString("en-IN")}
@@ -81,9 +82,9 @@ export function EventList({
         {/* Always here, so the question stays open when a re-read takes the ticked events off the list. */}
         <ResendSelected
           number={number}
-          selection={{ filters, eventIds: isAll ? undefined : ticked }}
+          selection={{ filters, eventIds: isAll ? undefined : ticks }}
           onSent={() => {
-            setPicked([]);
+            saveTicks([]);
           }}
         />
         {number > 0 && (
@@ -92,7 +93,7 @@ export function EventList({
             size="xs"
             className="px-0"
             onClick={() => {
-              setPicked([]);
+              saveTicks([]);
             }}
           >
             Clear
@@ -113,7 +114,7 @@ export function EventList({
                   aria-label="Select every event shown"
                   checked={areAllTicked}
                   onCheckedChange={(isTicked) => {
-                    setPicked(isTicked ? shown : []);
+                    saveTicks(setTicks(ticks, shown, shown, isTicked));
                   }}
                 />
               </TableHead>
@@ -149,11 +150,7 @@ export function EventList({
                     aria-label={`Select ${row.title}, ${row.arrived}`}
                     checked={ticked.includes(row.id)}
                     onCheckedChange={(isTicked) => {
-                      setPicked(
-                        isTicked
-                          ? [...ticked, row.id]
-                          : ticked.filter((id) => id !== row.id),
-                      );
+                      saveTicks(setTicks(ticks, shown, [row.id], isTicked));
                     }}
                   />
                 </TableCell>
