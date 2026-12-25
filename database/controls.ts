@@ -2,6 +2,7 @@ import { fromPrisma, type PgBoss } from "pg-boss";
 import { lockAccount } from "./account.ts";
 import { assertUrl } from "./app-url.ts";
 import type { App, Prisma, PrismaClient, Route } from "./generated/client.ts";
+import { outageMessageId } from "./message.ts";
 import { DELIVERY_QUEUE } from "./queue.ts";
 import {
   clearStep,
@@ -60,6 +61,7 @@ export function resumeApp(
       data: { pausedByOwnerAt: null },
     });
     const at = new Date();
+    await waitAgain(tx, app, routes);
     await tx.ownerPause.updateMany({
       where: { appId, endedAt: null },
       data: { endedAt: at },
@@ -74,6 +76,29 @@ export function resumeApp(
     if (isResumed)
       await tx.ownerRestart.create({ data: { appId, button: "resume", at } });
   });
+}
+
+/** An app that is still failing after this starts its wait again and gets a new "failing" message. */
+async function waitAgain(
+  tx: Transaction,
+  { id: appId, pausedByOwnerAt }: App,
+  routes: Route[],
+) {
+  const outage = await tx.outage.findFirst({ where: { appId, endedAt: null } });
+  if (!outage) return;
+  const toldWeStopped = await tx.message.findUnique({
+    where: { id: outageMessageId("stopped_trying", outage) },
+  });
+  const failing = routes.filter(({ state }) => state === "paused");
+  // Its message may not be saved yet.
+  const hasStopped =
+    failing.length > 0 &&
+    failing.every(({ checkingStoppedAt }) => checkingStoppedAt);
+  if (pausedByOwnerAt || toldWeStopped || hasStopped)
+    await tx.outage.update({
+      where: { id: outage.id },
+      data: { waitsFrom: null },
+    });
 }
 
 /** Sends a check at once on each route that we paused, also on one whose checking had stopped. */

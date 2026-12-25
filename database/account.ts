@@ -25,13 +25,17 @@ export async function openAccount(
 ) {
   const account = await prisma.account.findUnique({ where: { clerkUserId } });
   if (account) return account;
+  const email = await readEmail();
   // Two pages opened at once both get here. With an empty `update` Prisma reads and then inserts, and one would fail.
   return prisma.account.upsert({
     where: { clerkUserId },
-    create: { clerkUserId, email: await readEmail(), hasRealInbox: true },
+    create: { clerkUserId, email, hasRealInbox: !isTestAddress(email) },
     update: { clerkUserId },
   });
 }
+
+// Clerk sends nothing to these, and an email to one would come back to Resend as undelivered.
+const isTestAddress = (email: string) => email.includes("+clerk_test@");
 
 export async function saveTimeZone(
   prisma: PrismaClient,

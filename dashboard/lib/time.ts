@@ -1,4 +1,4 @@
-/** "09:12", "yesterday at 09:12" or "21 December at 09:12", in the owner's time zone. */
+/** "09:12", "09:12 tomorrow", "yesterday at 09:12" or "21 December at 09:12", in the owner's time zone. */
 export function when(at: Date, timeZone: string | null, withSeconds = false) {
   const zone = { timeZone: timeZone ?? "UTC" };
   const time = at.toLocaleTimeString("en-GB", {
@@ -13,6 +13,7 @@ export function when(at: Date, timeZone: string | null, withSeconds = false) {
   };
   const daysAgo = day(new Date()) - day(at);
   if (daysAgo === 0) return time;
+  if (daysAgo === -1) return `${time} tomorrow`;
   if (daysAgo === 1) return `yesterday at ${time}`;
   const date = at.toLocaleDateString("en-GB", {
     ...zone,
@@ -45,6 +46,13 @@ export function howLong(ms: number) {
       ? [count(hours, "hour"), count(minutes % 60, "minute")]
       : [count(Math.floor(hours / 24), "day"), count(hours % 24, "hour")];
   return small.startsWith("0 ") ? large : `${large} ${small}`;
+}
+
+/** "at 09:12", "yesterday at 09:12" or "on 21 December at 09:12". */
+export function happenedAt(at: Date, timeZone: string | null) {
+  const text = when(at, timeZone);
+  if (!text.includes(" ")) return `at ${text}`;
+  return text.startsWith("yesterday") ? text : `on ${text}`;
 }
 
 /** "3 days", rounded down. */

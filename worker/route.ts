@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { Prisma, Route } from "database/client";
+import type { Outage, Prisma, Route } from "database/client";
+import { outageMessageId } from "database/message";
 import { endOutageIfOver } from "database/outage";
 import { DELIVERY_QUEUE, type DeliveryJob } from "database/queue";
 import { queueRouteJob, secondsBetweenChecks } from "database/route";
@@ -137,7 +138,13 @@ async function openOrJoinOutage(
   await tx.$queryRaw`select id from "Outage" where "appId" = ${appId}::uuid and "endedAt" is null for no key update`;
   const open = { appId, endedAt: null };
   const joined = await tx.outage.findFirst({ where: open });
-  if (joined) return joined;
+  if (joined)
+    return (await startsWaitAgain(tx, id, joined))
+      ? tx.outage.update({
+          where: { id: joined.id },
+          data: { waitsFrom: pausedAt, failingSince: firstFailedAt },
+        })
+      : joined;
 
   const { _max: last } = await tx.outage.aggregate({
     where: { appId },
@@ -166,10 +173,45 @@ async function openOrJoinOutage(
     failures.length > 0 ? new Date(Math.min(...failures)) : lastEndedAt;
   // Two routes of an app can be paused at the same moment. The second waits here for the outage that the first opens.
   await tx.$executeRaw`
-    insert into "Outage" (id, "appId", "startedAt", "pausedAt")
-    values (gen_random_uuid(), ${appId}::uuid, ${startedAt}, ${pausedAt})
+    insert into "Outage" (id, "appId", "startedAt", "pausedAt", "waitsFrom", "failingSince")
+    values (gen_random_uuid(), ${appId}::uuid, ${startedAt}, ${pausedAt}, ${pausedAt}, ${startedAt})
     on conflict ("appId") where "endedAt" is null do update set "appId" = excluded."appId"`;
   return tx.outage.findFirstOrThrow({ where: open });
+}
+
+/**
+ * After a Resume the time before it does not count. And an app that took events since has not been failing all the
+ * time, unless its owner was told that it is: those messages go on until the outage is over.
+ */
+async function startsWaitAgain(
+  tx: Transaction,
+  routeId: string,
+  outage: Outage,
+) {
+  if (!outage.waitsFrom) return true;
+  const isTaken = {
+    outageId: outage.id,
+    state: "delivered",
+    finishedAt: { gt: outage.failingSince },
+  } as const;
+  const taken = await tx.delivery.findFirst({
+    where: { OR: [isTaken, { earlierRuns: { some: isTaken } }] },
+    select: { id: true },
+  });
+  const pausedToo = await tx.route.count({
+    where: { outageId: outage.id, state: "paused", id: { not: routeId } },
+  });
+  const told = await tx.message.count({
+    where: {
+      id: {
+        in: [
+          outageMessageId("failing", outage),
+          outageMessageId("stopped_trying", outage),
+        ],
+      },
+    },
+  });
+  return taken !== null && pausedToo === 0 && told === 0;
 }
 
 /** The time to the next check is counted from the start of the last one, not from its reply. */
