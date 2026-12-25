@@ -1,4 +1,5 @@
 import type { SenderKind } from "database/client";
+import { at } from "database/json";
 
 const emailFields = {
   stripe: [
@@ -70,15 +71,6 @@ function readJson(text: string | null): unknown {
   } catch {
     return undefined;
   }
-}
-
-function at(json: unknown, path: string) {
-  let value = json;
-  for (const key of path.split(".")) {
-    if (typeof value !== "object" || value === null) return undefined;
-    value = Reflect.get(value, key);
-  }
-  return value;
 }
 
 function filled(value: unknown) {

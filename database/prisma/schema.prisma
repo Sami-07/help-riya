@@ -182,6 +182,7 @@ model Event {
   deliveries    Delivery[]
 
   @@index([senderId, receivedAt(sort: Desc)])
+  @@index([accountId, receivedAt, id])
 }
 
 /// The index of the ones that have a time to go out is only in the migration, written by hand.
