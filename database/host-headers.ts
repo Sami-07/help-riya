@@ -6,6 +6,9 @@ const FORWARDED = [
   "x-real-ip",
 ];
 
+/** Ours, on each request of the Send button: the test batch that the sample event belongs to. */
+export const TEST_BATCH_HEADER = "catchup-test-batch";
+
 /** Headers that our hosts added to what the sender sent. Apps do not get them. */
 export function isAddedByOurHosts(name: string) {
   return FORWARDED.includes(name) || isNeverStored(name);
@@ -14,6 +17,7 @@ export function isAddedByOurHosts(name: string) {
 /** Some of these hold a credential of ours. `x-vercel-signature` is how Vercel signs its own webhooks. */
 export function isNeverStored(name: string) {
   return (
+    name === TEST_BATCH_HEADER ||
     name === "forwarded" ||
     (name.startsWith("x-vercel-") && name !== "x-vercel-signature")
   );

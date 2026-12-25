@@ -5,6 +5,7 @@ import {
   findEvents,
   findNewerAndOlder,
 } from "database/events";
+import { rules } from "database/rules";
 import { expect, test } from "vitest";
 import { apps, prisma, runWorker, sendTo } from "./event-path.ts";
 
@@ -125,6 +126,22 @@ test("the list says how many events match and loads older ones on request", asyn
   expect(page.count).toBe(5);
   const longer = await findEvents(prisma, accountId, {}, 4);
   expect(typesOf(longer)).toEqual(["5", "4", "3", "2"]);
+});
+
+test("however many events are asked for, the list holds no more than its most, and still counts all", async () => {
+  const { accountId, post } = await setUp();
+  for (const type of ["1", "2", "3"]) await post(ofType(type));
+
+  const { eventsListedAtMost } = rules;
+  expect(eventsListedAtMost).toBe(1_000);
+  rules.eventsListedAtMost = 2;
+  try {
+    const page = await findEvents(prisma, accountId, {}, 1_000_000);
+    expect(typesOf(page)).toEqual(["3", "2"]);
+    expect(page.count).toBe(3);
+  } finally {
+    rules.eventsListedAtMost = eventsListedAtMost;
+  }
 });
 
 test("Newer and Older move through the filtered list, and stay inside the account", async () => {

@@ -1,6 +1,8 @@
 import { defaultExclude, defineConfig } from "vitest/config";
 
 export default defineConfig({
+  // As in dashboard/tsconfig.json.
+  resolve: { alias: { "@": `${import.meta.dirname}/dashboard` } },
   test: {
     exclude: [...defaultExclude, ".claude/**"],
     globalSetup: "tests/create-database.ts",

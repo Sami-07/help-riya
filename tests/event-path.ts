@@ -23,8 +23,8 @@ import { startWorker } from "./start-worker.ts";
 export const databaseUrl = await createOwnDatabase();
 export const pool = new pg.Pool({ connectionString: databaseUrl });
 export const prisma = createPrisma(pool);
-const receiver = createReceiver(databaseUrl);
-let served: Awaited<ReturnType<typeof serve>>;
+export const receiver = createReceiver(databaseUrl);
+export let served: Awaited<ReturnType<typeof serve>>;
 export let apps: Awaited<ReturnType<typeof playApps>>;
 export let resend: Awaited<ReturnType<typeof playResend>>;
 export let worker: Awaited<ReturnType<typeof startWorker>> | undefined;
@@ -50,6 +50,7 @@ beforeAll(async () => {
       "EarlierRun",
       "Message",
       "RoutePause",
+      "TestBatch",
     ]
       .map(
         (table) =>

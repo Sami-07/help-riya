@@ -1,3 +1,4 @@
+import { rules } from "database/rules";
 import type { listReceipts } from "database/test-app";
 import { ShowOlder } from "@/components/show-older";
 
@@ -24,7 +25,12 @@ export function WhatCameIn({
           </li>
         )}
       </ul>
-      <ShowOlder href={`/apps/${appId}`} shown={newest.length} total={total} />
+      <ShowOlder
+        href={`/apps/${appId}`}
+        shown={newest.length}
+        total={total}
+        atMost={rules.testAppLinesAtMost}
+      />
     </section>
   );
 }

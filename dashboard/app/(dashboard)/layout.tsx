@@ -36,6 +36,7 @@ export default keepLastGood(async function DashboardLayout({
           <MenuLink href="/">Home</MenuLink>
           <MenuLink href="/events">Events</MenuLink>
           <MenuLink href="/messages">Messages</MenuLink>
+          <MenuLink href="/test">Test</MenuLink>
           <MenuHeading>Apps</MenuHeading>
           {apps.map((app) => (
             <MenuLink

@@ -1,4 +1,5 @@
 import type { PrismaClient, TestAppSwitch } from "./generated/client.ts";
+import { rules } from "./rules.ts";
 
 /** What came in at a test app of the account: how many events, and the ones that came in last, up to the limit. It acted on each once. */
 export async function listReceipts(
@@ -13,7 +14,7 @@ export async function listReceipts(
     prisma.testAppReceipt.findMany({
       where,
       orderBy: [{ lastAt: "desc" }, { eventId: "asc" }],
-      take: limit,
+      take: Math.min(limit, rules.testAppLinesAtMost),
       select: {
         eventId: true,
         timesReceived: true,

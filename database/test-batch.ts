@@ -1,0 +1,162 @@
+import { lockAccount, receivingUrl } from "./account.ts";
+import type { Prisma, PrismaClient, SampleEvent } from "./generated/client.ts";
+import { TEST_BATCH_HEADER } from "./host-headers.ts";
+import { rules } from "./rules.ts";
+import { sampleEvents } from "./sample-events.ts";
+
+// The receiver answers within 4.5 seconds, so even 100 slow answers come within 10.
+const OPEN_AT_ONCE = 50;
+const ANSWER_WITHIN_MS = 10_000;
+
+const RESULT = {
+  id: true,
+  sample: true,
+  sender: { select: { name: true } },
+  askedFor: true,
+  accepted: true,
+  refused: true,
+  sentAt: true,
+  tookMs: true,
+} satisfies Prisma.TestBatchSelect;
+
+/** The account's last send, or the one with this ID. One without its counts has how far it got. */
+export async function findTestBatch(
+  prisma: PrismaClient,
+  accountId: string,
+  id?: string,
+) {
+  const batch = await prisma.testBatch.findFirst({
+    where: { id, accountId },
+    orderBy: [{ sentAt: "desc" }, { id: "desc" }],
+    select: RESULT,
+  });
+  if (!batch) return null;
+  if (batch.tookMs !== null) return { ...batch, unfinished: null };
+  const saved = await prisma.event.count({ where: { testBatchId: batch.id } });
+  const sentFor = Date.now() - batch.sentAt.getTime();
+  return {
+    ...batch,
+    unfinished: {
+      saved,
+      isStopped: sentFor > rules.testSendStoppedAfterSeconds * 1_000,
+    },
+  };
+}
+
+/** The apps that the events of each sender go to, the same ones that the receiver saves a delivery for. */
+export async function findAppsReached(prisma: PrismaClient, accountId: string) {
+  const routes = await prisma.route.findMany({
+    where: { isOn: true, sender: { accountId } },
+    orderBy: { appId: "asc" },
+    select: {
+      senderId: true,
+      app: { select: { id: true, name: true, kind: true } },
+    },
+  });
+  return routes.map(({ senderId, app }) => ({ senderId, ...app }));
+}
+
+/**
+ * One press of Send: posts the sample events to the sender's receiving URL and counts the answers. When the sender's
+ * events go to other apps than the owner was told, it sends nothing and returns null.
+ */
+export async function sendSamples(
+  prisma: PrismaClient,
+  receiverUrl: string,
+  accountId: string,
+  {
+    batchId,
+    senderId,
+    sample,
+    count,
+    appIds,
+  }: {
+    batchId: string;
+    senderId: string;
+    sample: SampleEvent;
+    count: 1 | 10 | 100;
+    appIds: string[];
+  },
+) {
+  const { kind, write } = sampleEvents[sample];
+  const sender = await prisma.sender.findUniqueOrThrow({
+    where: { id: senderId, accountId, kind },
+  });
+  const firstTurn = await prisma.$transaction(async (tx) => {
+    // Two presses at once would take the same orders, and no app is ticked in between.
+    await lockAccount(tx, accountId);
+    const reached = await tx.route.findMany({
+      where: { senderId, isOn: true },
+      select: { appId: true },
+    });
+    if (
+      reached.length !== appIds.length ||
+      reached.some(({ appId }) => !appIds.includes(appId))
+    )
+      return null;
+    // The next press goes on with the next customer.
+    const before = await tx.testBatch.aggregate({
+      where: { senderId, sample },
+      _sum: { askedFor: true },
+    });
+    await tx.testBatch.create({
+      data: {
+        id: batchId,
+        accountId,
+        senderId,
+        sample,
+        askedFor: count,
+        sentAt: new Date(),
+      },
+    });
+    return before._sum.askedFor ?? 0;
+  });
+  if (firstTurn === null) return null;
+
+  const url = receivingUrl(receiverUrl, sender);
+  const startedAt = performance.now();
+  let sent = 0;
+  let accepted = 0;
+  const sendInTurn = async () => {
+    while (sent < count) {
+      const { headers, body } = write(firstTurn + sent);
+      sent += 1;
+      const named = { ...headers, [TEST_BATCH_HEADER]: batchId };
+      if (await isAccepted(url, named, body)) accepted += 1;
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(count, OPEN_AT_ONCE) }, sendInTurn),
+  );
+  return prisma.testBatch.update({
+    where: { id: batchId },
+    data: {
+      accepted,
+      refused: count - accepted,
+      tookMs: Math.round(performance.now() - startedAt),
+    },
+    select: RESULT,
+  });
+}
+
+/** Without a success from the receiver, as a sender sees it, the event was refused. */
+async function isAccepted(
+  url: string,
+  headers: Record<string, string>,
+  body: object,
+) {
+  try {
+    const reply = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+      redirect: "manual",
+      signal: AbortSignal.timeout(ANSWER_WITHIN_MS),
+    });
+    await reply.arrayBuffer();
+    return reply.ok;
+  } catch (error) {
+    console.error("A sample event got no answer:", error);
+    return false;
+  }
+}

@@ -5,6 +5,7 @@ import type {
   SenderKind,
 } from "./generated/client.ts";
 import { customerOf, LARGEST_BODY_NAMED, titleOf } from "./event-title.ts";
+import { rules } from "./rules.ts";
 
 export type EventFilters = {
   state?: DeliveryState;
@@ -12,6 +13,7 @@ export type EventFilters = {
   senderId?: string;
   /** Only on the way of senders that are on for the app, the ones that can be re-sent. */
   isRouteOn?: true;
+  testBatchId?: string;
 };
 
 /** The newest events of the account that match, up to the limit, and how many match in all. */
@@ -27,7 +29,7 @@ export async function findEvents(
     prisma.event.findMany({
       where,
       orderBy: [{ receivedAt: "desc" }, { id: "desc" }],
-      take: limit,
+      take: Math.min(limit, rules.eventsListedAtMost),
       select: {
         id: true,
         receivedAt: true,
@@ -141,11 +143,12 @@ export async function findNewerAndOlder(
 /** With a state and an app, one delivery has to match both: "Stuck, Orders app" is stuck on the way to Orders app. */
 export function matching(
   accountId: string,
-  { state, appId, senderId, isRouteOn }: EventFilters,
+  { state, appId, senderId, isRouteOn, testBatchId }: EventFilters,
 ) {
   return {
     accountId,
     senderId,
+    testBatchId,
     // An event only goes to apps of its own account. Naming the account keeps Postgres from reading everyone's deliveries.
     deliveries:
       state || appId

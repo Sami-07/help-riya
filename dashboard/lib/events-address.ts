@@ -11,13 +11,9 @@ const address = z.object({
     .catch(undefined),
   app: z.uuid().optional().catch(undefined),
   sender: z.uuid().optional().catch(undefined),
+  batch: z.uuid().optional().catch(undefined),
   event: z.uuid().optional().catch(undefined),
-  show: z.coerce
-    .number()
-    .int()
-    .positive()
-    .max(1_000_000)
-    .catch(SHOWN_AT_A_TIME),
+  show: z.coerce.number().int().positive().catch(SHOWN_AT_A_TIME),
 });
 
 export type EventsAddress = z.infer<typeof address>;
@@ -28,7 +24,13 @@ export const filtersOf = ({
   state,
   app,
   sender,
-}: EventsAddress): EventFilters => ({ state, appId: app, senderId: sender });
+  batch,
+}: EventsAddress): EventFilters => ({
+  state,
+  appId: app,
+  senderId: sender,
+  testBatchId: batch,
+});
 
 /** The Events page with these filters, for example `{ state: "stuck", app: app.id }`. */
 export function eventsHref({

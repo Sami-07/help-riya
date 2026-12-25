@@ -10,6 +10,7 @@ import { EventPanel } from "@/components/event-panel";
 import { HomeRows } from "@/components/home-rows";
 import { HomeTable } from "@/components/home-table";
 import { OutagePanel } from "@/components/outage-panel";
+import { SetUpTestButton } from "@/components/set-up-test-button";
 import { buttonVariants } from "@/components/ui/button";
 import { getAccount, getSendersAndApps, prisma } from "@/lib/account";
 import { homeHref, readHomeAddress } from "@/lib/home-address";
@@ -54,14 +55,18 @@ export default keepLastGood(async function Home({
       <p className="mt-4 text-lg break-words text-muted-foreground">
         {home.under}
       </p>
-      {apps.length === 0 && (
-        <Link
-          href="/apps/new"
-          className={cn(buttonVariants({ size: "lg" }), "mt-8")}
-        >
-          Add your own app
-        </Link>
-      )}
+      {apps.length === 0 &&
+        // "Set up a test" leaves an account that has one of its three senders as it is.
+        (senders.every(({ kind }) => kind === "other") ? (
+          <WaysToStart />
+        ) : (
+          <Link
+            href="/apps/new"
+            className={cn(buttonVariants({ size: "lg" }), "mt-8")}
+          >
+            Add your own app
+          </Link>
+        ))}
       <div className="mt-10 space-y-8">
         <HomeRows home={home} timeZone={timeZone} />
         {table ? (
@@ -143,17 +148,28 @@ function NothingSetUp() {
         apps. It saves every event, sends it on, and tries again by itself when
         an app is down.
       </p>
-      <div className="mt-10 grid gap-2 sm:grid-cols-[11rem_1fr] sm:items-center sm:gap-5">
-        <Link
-          href="/apps/new"
-          className={buttonVariants({ variant: "outline", size: "lg" })}
-        >
-          Add your own app
-        </Link>
-        <p className="text-sm text-muted-foreground">
-          For a server you already run.
-        </p>
-      </div>
+      <WaysToStart />
+    </div>
+  );
+}
+
+function WaysToStart() {
+  return (
+    <div className="mt-10 grid gap-2 sm:grid-cols-[11rem_1fr] sm:items-center sm:gap-x-5 sm:gap-y-6">
+      <SetUpTestButton />
+      <p className="mb-4 text-sm text-muted-foreground sm:mb-0">
+        Adds Stripe, Shopify and GitHub as senders, and two test apps that
+        receive their events.
+      </p>
+      <Link
+        href="/apps/new"
+        className={buttonVariants({ variant: "outline", size: "lg" })}
+      >
+        Add your own app
+      </Link>
+      <p className="text-sm text-muted-foreground">
+        For a server you already run.
+      </p>
     </div>
   );
 }
