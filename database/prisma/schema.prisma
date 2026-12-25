@@ -126,6 +126,8 @@ model Event {
   senderEventId String?
   customerEmail String?
   deliveries    Delivery[]
+
+  @@index([senderId, receivedAt(sort: Desc)])
 }
 
 model Delivery {

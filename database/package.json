@@ -7,7 +7,8 @@
   },
   "scripts": {
     "postinstall": "prisma generate",
-    "migrate": "prisma migrate deploy && node create-queue.ts"
+    "migrate": "prisma migrate deploy && node create-queue.ts",
+    "migrate:local": "node --env-file=../.env.development node_modules/prisma/build/index.js migrate deploy && node --env-file=../.env.development create-queue.ts"
   },
   "dependencies": {
     "@prisma/adapter-pg": "7.10.1",
