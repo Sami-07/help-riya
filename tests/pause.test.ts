@@ -276,3 +276,226 @@ test("a late failure on a route that is sending again gives its event a fresh 5 
     pauseNumber: 1,
   });
 });
+
+test("failing again during the catch-up pauses the route again, and its checks bring everything out", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const { post, events, finished, routeTo } = await sendTo([app.url]);
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 1,
+    openTriesPerApp: 1,
+  });
+  await post("1");
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  for (let number = 2; number <= 10; number += 1) await post(String(number));
+  app.switch = "working";
+  let answered = 0;
+  app.answer = () => ({ status: (answered += 1) <= 4 ? 200 : 500 });
+  await until(async () => (await routeTo(app.url)).pauseNumber === 2);
+  expect(await routeTo(app.url)).toMatchObject({
+    state: "paused",
+    failuresInARow: 3,
+    held: 6,
+  });
+  await until(() => answered > 4 + 3);
+  app.answer = undefined;
+  await finished();
+
+  const deliveries = (await events()).map(({ deliveries: [one] }) => one);
+  expect(deliveries.map((one) => one?.state)).toEqual(
+    Array(10).fill("delivered"),
+  );
+  const pausesWithChecks = deliveries.flatMap((one) =>
+    one?.tries.flatMap(({ kind, pauseNumber }) =>
+      kind === "check" ? pauseNumber : [],
+    ),
+  );
+  expect(new Set(pausesWithChecks)).toEqual(new Set([1, 2]));
+  expect(await routeTo(app.url)).toMatchObject({
+    state: "sending",
+    pauseNumber: 2,
+  });
+});
+
+test("a fifth failed try that is also the third failure in a row leaves the event held, not Stuck", async () => {
+  const app = apps.add();
+  app.answer = ({ body }) => ({
+    status: body.toString() === "bad" ? 500 : 200,
+  });
+  const { post, events, finished, routeTo } = await sendTo([app.url]);
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 2,
+  });
+  await post("bad");
+  await until(async () => (await routeTo(app.url)).failuresInARow === 2);
+  await post("good");
+  await until(async () => (await routeTo(app.url)).state === "paused");
+
+  const bad = async () => (await events())[0]?.deliveries[0];
+  expect(bodies(app.requests).filter((body) => body === "bad")).toHaveLength(5);
+  expect(await bad()).toMatchObject({
+    state: "waiting",
+    triesLeft: 0,
+    finishedAt: null,
+  });
+  app.answer = undefined;
+  await finished();
+  expect(await bad()).toMatchObject({ state: "delivered" });
+});
+
+test("an app that is failing and paused does not delay or fail the same events at another app", async () => {
+  const [failing, working] = [apps.add(), apps.add()];
+  failing.switch = "failing";
+  const { post, events, routeTo } = await sendTo([failing.url, working.url]);
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 1,
+  });
+  for (let sent = 0; sent < 20; sent += 1) {
+    await post();
+    await sleep(150);
+  }
+  await until(() => working.requests.length === 20);
+
+  expect((await routeTo(failing.url)).state).toBe("paused");
+  expect(await routeTo(working.url)).toMatchObject({
+    state: "sending",
+    pauseNumber: 0,
+  });
+  const waits = (await events()).map(({ receivedAt, deliveries }) => {
+    const [, atWorking] = deliveries;
+    expect(atWorking).toMatchObject({
+      state: "delivered",
+      tries: [{ outcome: "success" }],
+    });
+    return (
+      (atWorking?.tries[0]?.startedAt.getTime() ?? Infinity) -
+      receivedAt.getTime()
+    );
+  });
+  expect(Math.max(...waits)).toBeLessThan(500);
+});
+
+test("events of one sender getting through do not stop the route of another from being paused", async () => {
+  const app = apps.add();
+  app.answer = ({ body }) => ({
+    status: body.toString() === "from Stripe" ? 500 : 200,
+  });
+  const { post, addPoster, routesTo } = await sendTo([app.url]);
+  const postFromShopify = await addPoster("shopify");
+  await runWorker({
+    secondsBetweenTries: [600, 600, 600, 600],
+    secondsBetweenChecks: 600,
+  });
+  for (let sent = 1; sent <= 3; sent += 1) {
+    await post("from Stripe");
+    await postFromShopify("from Shopify");
+    await until(() => app.requests.length === 2 * sent && app.open === 0);
+  }
+
+  await expect
+    .poll(() => routesTo(app.url))
+    .toMatchObject([
+      { sender: { kind: "stripe" }, state: "paused", failuresInARow: 3 },
+      { sender: { kind: "shopify" }, state: "sending", failuresInARow: 0 },
+    ]);
+  await postFromShopify("from Shopify");
+  await until(() => app.requests.length === 7);
+});
+
+test("events are saved at the usual speed while the worker keeps the route locked with its checks", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const { post, routeTo } = await sendTo([app.url]);
+  await runWorker({
+    secondsBetweenTries: [600, 600, 600, 600],
+    secondsBetweenChecks: 0,
+  });
+  for (let sent = 0; sent < 3; sent += 1) await post();
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  // Every step of a check now holds its lock for a quarter of a second.
+  await pool.query(`
+    create function slow() returns trigger language plpgsql as $$ begin perform pg_sleep(0.25); return new; end $$;
+    create trigger slow before update on "Route" for each row execute function slow()`);
+  try {
+    const checksBefore = app.requests.length;
+    const started = Date.now();
+    for (let batch = 0; batch < 20; batch += 1)
+      await Promise.all(Array.from({ length: 10 }, () => post()));
+    const took = Date.now() - started;
+    console.log(`200 saves took ${String(took)} ms`);
+    expect(took).toBeLessThan(4_000);
+    await until(() => app.requests.length > checksBefore);
+  } finally {
+    await pool.query("drop function slow cascade");
+  }
+  expect((await routeTo(app.url)).held).toBe(203);
+});
+
+test("a try lost to a killed worker is not counted as a failure, and a lost check is followed by the next one", async () => {
+  const [flaky, paused] = [apps.add(), apps.add()];
+  const toFlaky = await sendTo([flaky.url]);
+  const toPaused = await sendTo([paused.url]);
+  flaky.answer = ({ body }) =>
+    body.toString() === "hangs"
+      ? { status: 200, afterMs: 60_000 }
+      : { status: 500 };
+  paused.answer = () =>
+    paused.requests.length > 3
+      ? { status: 200, afterMs: 60_000 }
+      : { status: 500 };
+  const rules = {
+    secondsBetweenTries: [600, 600, 600, 600],
+    secondsBetweenChecks: 1,
+  };
+  const first = await runWorker(rules);
+  for (const body of ["1", "2", "3"]) await toPaused.post(body);
+  await toFlaky.post("fails");
+  await toFlaky.post("hangs");
+  await until(
+    () => paused.requests.length === 4 && flaky.requests.length === 2,
+  );
+  await until(
+    async () => (await toFlaky.routeTo(flaky.url)).failuresInARow === 1,
+  );
+  await first.kill();
+  flaky.answer = () => ({ status: 500 });
+  paused.answer = undefined;
+  await runWorker(rules);
+  await until(() => flaky.requests.length === 3, 30_000);
+  await toPaused.finished(30_000);
+
+  await expect
+    .poll(() => toFlaky.routeTo(flaky.url))
+    .toMatchObject({
+      state: "sending",
+      failuresInARow: 2,
+    });
+  const [, hangs] = await toFlaky.events();
+  expect(hangs?.deliveries[0]).toMatchObject({
+    triesLeft: 3,
+    tries: [
+      {
+        outcome: "no_reply_recorded",
+        reason: "No reply recorded. Our worker restarted. Sent again.",
+      },
+      { outcome: "failure" },
+    ],
+  });
+  const checks = (await toPaused.events()).map(({ deliveries: [one] }) =>
+    one?.tries.filter(({ kind }) => kind === "check"),
+  );
+  // The lost check was with event 1. The next one went out with event 2 and brought the route back.
+  expect(checks).toMatchObject([
+    [
+      {
+        outcome: "no_reply_recorded",
+        reason: "No reply recorded. Our worker restarted.",
+      },
+    ],
+    [{ outcome: "success" }],
+    [],
+  ]);
+}, 60_000);

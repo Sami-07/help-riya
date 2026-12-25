@@ -55,25 +55,28 @@ export async function sendTo(urls: string[], kind: SenderKind = "stripe") {
     email: "riya@shop.in",
     hasRealInbox: true,
   });
-  const sender = await addSender(prisma, {
-    accountId: account.id,
-    kind,
-    name: "A sender",
-  });
+  const addPoster = async (kind: SenderKind) => {
+    const { token } = await addSender(prisma, {
+      accountId: account.id,
+      kind,
+      name: "A sender",
+    });
+    return async (
+      body: string | Uint8Array<ArrayBuffer> = "{}",
+      headers: Record<string, string> = {},
+    ) => {
+      const reply = await fetch(`${served.url}/${kind}/${token}`, {
+        method: "POST",
+        body,
+        headers,
+      });
+      expect(reply.status).toBe(200);
+    };
+  };
+  const post = await addPoster(kind);
   for (const url of urls)
     await addApp(prisma, { accountId: account.id, name: "An app", url });
 
-  const post = async (
-    body: string | Uint8Array<ArrayBuffer> = "{}",
-    headers: Record<string, string> = {},
-  ) => {
-    const reply = await fetch(`${served.url}/${kind}/${sender.token}`, {
-      method: "POST",
-      body,
-      headers,
-    });
-    expect(reply.status).toBe(200);
-  };
   const events = async () => {
     const saved = await prisma.event.findMany({
       where: { accountId: account.id },
@@ -88,16 +91,22 @@ export async function sendTo(urls: string[], kind: SenderKind = "stripe") {
       }),
     );
   };
+  /** The routes to the app with this URL, as the app's page will show them. */
+  const routesTo = async (url: string) => {
+    const { id } = await prisma.app.findFirstOrThrow({
+      where: { accountId: account.id, url },
+    });
+    return (await findApp(prisma, account.id, id))?.routes ?? [];
+  };
   return {
-    accountId: account.id,
     post,
     events,
-    /** The route to the app with this URL, as the app's page will show it. */
+    /** Adds a second sender, which goes to the same apps, and returns what posts its events. */
+    addPoster,
+    routesTo,
+    /** The only route to the app with this URL. */
     routeTo: async (url: string) => {
-      const { id } = await prisma.app.findFirstOrThrow({
-        where: { accountId: account.id, url },
-      });
-      const [route] = (await findApp(prisma, account.id, id))?.routes ?? [];
+      const [route] = await routesTo(url);
       if (!route) throw new Error("There is no route");
       return route;
     },

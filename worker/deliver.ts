@@ -163,6 +163,20 @@ async function startCheck(
     return null;
   }
 
+  // A check that lost its worker is followed by the next one at once.
+  if (route.lastCheckedNumber !== null)
+    await tx.try.updateMany({
+      where: {
+        delivery: { number: route.lastCheckedNumber },
+        kind: "check",
+        outcome: null,
+      },
+      data: {
+        outcome: "no_reply_recorded",
+        reason: "No reply recorded. Our worker restarted.",
+      },
+    });
+
   if (secondsPaused(route) >= rules.checkingStopsAfterSeconds) {
     await tx.route.update({
       where: { id: routeId },
