@@ -2,6 +2,9 @@
   "name": "dashboard",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "dev": "node run-next.ts dev",
     "build": "node run-next.ts build",

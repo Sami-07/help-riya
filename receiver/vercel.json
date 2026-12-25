@@ -1,0 +1,6 @@
+{
+  "framework": "node",
+  "functions": {
+    "server.ts": { "includeFiles": "database/prod-ca-2021.crt" }
+  }
+}
