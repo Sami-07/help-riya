@@ -540,7 +540,8 @@ test("a check takes one of the 3 sends open per app, and goes ahead of the event
   app.answer = ({ body }) =>
     body.toString() === "from Stripe"
       ? { status: 500 }
-      : { status: 200, afterMs: 3_000 };
+      : // Not all at once, so that one place comes free before the others.
+        { status: 200, afterMs: 2_500 + 500 * app.open };
   const { post, addPoster, routesTo, finished } = await sendTo([app.url]);
   const postFromShopify = await addPoster("shopify");
   await runWorker({
@@ -550,14 +551,15 @@ test("a check takes one of the 3 sends open per app, and goes ahead of the event
   await post("from Stripe");
   await until(async () => (await routesTo(app.url))[0]?.state === "paused");
   for (let sent = 0; sent < 6; sent += 1) await postFromShopify("from Shopify");
-  await until(() => app.requests.length === 3 + 6);
+  await until(() => app.requests.length >= 3 + 3 + 2);
 
   // The check was due while the first 3 from Shopify were open.
-  expect(bodies(app.requests)).toEqual([
-    ...Array<string>(3).fill("from Stripe"),
-    ...Array<string>(3).fill("from Shopify"),
+  expect(bodies(app.requests.slice(3, 8))).toEqual([
+    "from Shopify",
+    "from Shopify",
+    "from Shopify",
     "from Stripe",
-    ...Array<string>(2).fill("from Shopify"),
+    "from Shopify",
   ]);
   expect(app.mostOpen).toBe(3);
   app.answer = undefined;

@@ -147,6 +147,7 @@ test("the app gets the sender's headers and ours, and none of the connection's o
     "content-length": "9999",
     connection: "close",
     "transfer-encoding": "chunked",
+    trailer: "X-Checksum",
     expect: "100-continue",
     "keep-alive": "timeout=5",
     upgrade: "h2c",

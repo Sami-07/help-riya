@@ -22,6 +22,7 @@ const CONNECTION_HEADERS = [
   "content-length",
   "connection",
   "transfer-encoding",
+  "trailer",
   "expect",
   "keep-alive",
   "upgrade",
