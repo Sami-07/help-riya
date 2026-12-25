@@ -1,12 +1,13 @@
 "use client";
 
 import { useClerk } from "@clerk/nextjs";
-import { useTransition } from "react";
+import { useState } from "react";
 import { WorkingButton } from "./working-button";
 
 export function SignOutButton() {
   const { signOut } = useClerk();
-  const [isWorking, startWorking] = useTransition();
+  // Not a transition: signOut waits for its own navigation, which React would hold back until the transition ends.
+  const [isWorking, setIsWorking] = useState(false);
   return (
     <WorkingButton
       variant="outline"
@@ -14,7 +15,10 @@ export function SignOutButton() {
       isWorking={isWorking}
       workingText="Signing out"
       onClick={() => {
-        startWorking(() => signOut({ redirectUrl: "/sign-in" }));
+        setIsWorking(true);
+        signOut({ redirectUrl: "/sign-in" }).catch(() => {
+          setIsWorking(false);
+        });
       }}
     >
       Sign out
