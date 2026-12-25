@@ -6,6 +6,7 @@ export async function openGate(databaseUrl: string) {
   const sockets = new Set<Socket>();
   let isShut = false;
   let silenceOn: string | undefined;
+  let loseCommitAfter: string | undefined;
   const server = createServer((socket) => {
     socket.on("error", () => socket.destroy());
     if (isShut) {
@@ -14,16 +15,24 @@ export async function openGate(databaseUrl: string) {
     }
     const postgres = connect(Number(new URL(databaseUrl).port), "127.0.0.1");
     let isSilent = false;
+    let losesNextCommit = false;
+    let isCommitSent = false;
     sockets.add(socket).add(postgres);
     socket.on("data", (data) => {
       if (silenceOn && data.includes(silenceOn)) {
         silenceOn = undefined;
         isSilent = true;
       }
+      if (loseCommitAfter && data.includes(loseCommitAfter)) {
+        loseCommitAfter = undefined;
+        losesNextCommit = true;
+      }
+      if (losesNextCommit && data.includes("COMMIT")) isCommitSent = true;
       if (!isSilent) postgres.write(data);
     });
     postgres.on("data", (data) => {
-      if (!isSilent) socket.write(data);
+      if (isCommitSent) socket.destroy();
+      else if (!isSilent) socket.write(data);
     });
     // Postgres does not hear that a silent connection was closed.
     socket.on("close", () => {
@@ -55,6 +64,10 @@ export async function openGate(databaseUrl: string) {
     /** The next connection that sends this text stays open and carries nothing any more. */
     silenceNextThatSends: (text: string) => {
       silenceOn = text;
+    },
+    /** The next transaction that sends this text is committed, and its connection is cut instead of saying so. */
+    loseAnswerToCommitAfter: (text: string) => {
+      loseCommitAfter = text;
     },
     open: () => {
       isShut = false;

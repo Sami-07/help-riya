@@ -503,6 +503,27 @@ test("a try that the database refuses to start is started again without a rush",
   });
 });
 
+test("a try whose start was saved without the worker hearing so is still sent, and none is used up", async () => {
+  const app = apps.add();
+  const { post, onlyDelivery, finished } = await sendTo([app.url]);
+  await post();
+  await prisma.delivery.updateMany({ data: { triesLeft: 1 } });
+  const gate = await openGate(databaseUrl);
+  gate.loseAnswerToCommitAfter('INSERT INTO "public"."Try"');
+  const running = await runWorker({}, gate.url);
+  await finished();
+  expect(running.errors()).toContain("A try was not started");
+  await running.stop();
+  await gate.close();
+
+  expect(app.requests).toHaveLength(1);
+  expect((await onlyDelivery()).delivery).toMatchObject({
+    state: "delivered",
+    triesLeft: 0,
+    tries: [{ outcome: "success" }],
+  });
+});
+
 test("a reply is still saved when the database was away for longer than the 20 seconds of a job", async () => {
   const [app, lastTry] = [apps.add(), apps.add()];
   const { post, events, finished } = await sendTo([app.url, lastTry.url]);

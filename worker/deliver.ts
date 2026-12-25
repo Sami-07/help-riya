@@ -33,6 +33,9 @@ const TO_SEND = {
 // The tries this worker is sending, or whose reply it is still saving, by the ID of their job.
 export const underWay = new Map<string, Promise<void>>();
 
+// The tries whose start this worker did not hear was saved. They were not sent.
+const unsent = new Set<string>();
+
 /** One try: save that it started, send the event, save how it went. No transaction is open while the app is asked. */
 export async function deliver(
   prisma: ReturnType<typeof createPrisma>,
@@ -51,6 +54,7 @@ export async function deliver(
     },
   );
   if (!started) return;
+  unsent.delete(started.tryId);
 
   const sending = sendAndSave(prisma, boss, job, started);
   underWay.set(job.id, sending);
@@ -110,23 +114,18 @@ async function startNormal(
     include: TO_SEND,
   });
   if (!delivery) return null;
-  const { triesLeft } = delivery;
   const isPaused = route.state === "paused";
-  const isOutOfTries = !isPaused && triesLeft === 0;
-
-  // Only a worker that stopped leaves a try open. It was counted when it started.
-  await tx.try.updateMany({
-    where: { deliveryId, outcome: null },
-    data: {
-      outcome: "no_reply_recorded",
-      reason: `No reply recorded. Our worker restarted.${isPaused || isOutOfTries ? "" : " Sent again."}`,
-    },
-  });
+  const wasNotSent = await closeOpenTry(
+    tx,
+    { deliveryId },
+    isPaused || delivery.triesLeft === 0 ? "" : " Sent again.",
+  );
+  const triesLeft = delivery.triesLeft + (wasNotSent ? 1 : 0);
   if (isPaused) {
     await hold(tx, deliveryId);
     return null;
   }
-  if (isOutOfTries) {
+  if (triesLeft === 0) {
     await tx.delivery.update({
       where: { id: deliveryId },
       data: {
@@ -163,20 +162,12 @@ async function startCheck(
     return null;
   }
 
-  // A check that lost its worker is followed by the next one at once.
   if (route.lastCheckedNumber !== null)
-    await tx.try.updateMany({
-      where: {
-        delivery: { number: route.lastCheckedNumber },
-        kind: "check",
-        outcome: null,
-      },
-      data: {
-        outcome: "no_reply_recorded",
-        reason: "No reply recorded. Our worker restarted.",
-      },
-    });
-
+    await closeOpenTry(
+      tx,
+      { delivery: { number: route.lastCheckedNumber }, kind: "check" },
+      "",
+    );
   if (secondsPaused(route) >= rules.checkingStopsAfterSeconds) {
     await tx.route.update({
       where: { id: routeId },
@@ -216,6 +207,28 @@ async function startCheck(
   return openTry(tx, "check", route, delivery);
 }
 
+/** A try is left open by a worker that stopped, or by a start that was saved without this worker hearing so. */
+async function closeOpenTry(
+  tx: Prisma.TransactionClient,
+  where: Prisma.TryWhereInput,
+  whatNext: string,
+) {
+  const open = await tx.try.findFirst({ where: { ...where, outcome: null } });
+  if (!open) return false;
+  if (unsent.has(open.id)) {
+    await tx.try.delete({ where: { id: open.id } });
+    return true;
+  }
+  await tx.try.update({
+    where: { id: open.id },
+    data: {
+      outcome: "no_reply_recorded",
+      reason: `No reply recorded. Our worker restarted.${whatNext}`,
+    },
+  });
+  return false;
+}
+
 async function openTry(
   tx: Prisma.TransactionClient,
   kind: TryKind,
@@ -233,6 +246,7 @@ async function openTry(
     },
     select: { id: true },
   });
+  unsent.add(tryId);
   return { tryId, kind, pauseNumber, delivery };
 }
 
