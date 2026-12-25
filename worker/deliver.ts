@@ -13,6 +13,7 @@ import {
   queueRouteJob,
   resume,
   secondsChecked,
+  wasPausedWhenTurnedOff,
 } from "database/route";
 import { rules } from "database/rules";
 import { fromPrisma, type Job, type PgBoss } from "pg-boss";
@@ -135,7 +136,15 @@ async function startNormal(tx: Prisma.TransactionClient, jobId: string) {
   const goesOut = !isOff && !isPaused && triesLeft > 0;
   if (open && !(notSent && goesOut))
     await closeOpenTry(tx, open.id, goesOut ? " Sent again." : "");
+  // Its own job came up before a catch-up or the clearing reached it. It was held until then, so it waited in the outage.
+  // One that was re-sent after the pause ended was not held, however old it is.
+  const isHeldUntilNow =
+    route.outageId !== null &&
+    (wasPausedWhenTurnedOff(route) ||
+      delivery.number <= (route.heldUpTo ?? 0)) &&
+    Number(delivery.resentAt.at(-1) ?? 0) <= Number(route.pauseEndedAt);
   if (isOff) {
+    if (isHeldUntilNow && !open) await hold(tx, deliveryId, route);
     await markNotSent(tx, deliveryId, route);
     return null;
   }
@@ -157,12 +166,6 @@ async function startNormal(tx: Prisma.TransactionClient, jobId: string) {
     return null;
   }
 
-  // Its own job came up before the catch-up reached it. It was held until then, so it waited in the outage as well.
-  // One that was re-sent after the pause ended was not held, however old it is.
-  const isHeldUntilNow =
-    route.outageId !== null &&
-    delivery.number <= (route.heldUpTo ?? 0) &&
-    Number(delivery.resentAt.at(-1) ?? 0) <= Number(route.pauseEndedAt);
   await tx.delivery.update({
     where: { id: deliveryId },
     data: {

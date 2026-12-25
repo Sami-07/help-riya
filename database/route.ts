@@ -140,6 +140,10 @@ export async function catchUp(
   await queueRouteJob(tx, boss, route, { catchUpAfter }, 0);
 }
 
+/** Whether its pause ended by turning it off. All that waited then was held, also what was just being saved. */
+export const wasPausedWhenTurnedOff = ({ turnedOffAt, pauseEndedAt }: Route) =>
+  turnedOffAt !== null && turnedOffAt.getTime() === pauseEndedAt?.getTime();
+
 /**
  * Makes the waiting deliveries of a route that is off Not sent, as many as fit in one save. Says whether that was all.
  * One that is on its way is left as it is.
@@ -157,7 +161,7 @@ export async function clearStep(tx: Transaction, boss: PgBoss, route: Route) {
     update "Delivery" delivery
     set state = 'not_sent', "finishedAt" = ${route.turnedOffAt}, "jobId" = null, "nextTryAt" = null,
       -- One that came or was re-sent after the pause ended was not held.
-      "outageId" = case when number <= ${route.heldUpTo ?? 0}
+      "outageId" = case when (${wasPausedWhenTurnedOff(route)} or number <= ${route.heldUpTo ?? 0})
           and ("resentAt"[cardinality("resentAt")] > ${route.pauseEndedAt}) is not true
         then coalesce(${route.outageId}::uuid, "outageId") else "outageId" end
     from waiting where delivery.id = waiting.id

@@ -36,7 +36,8 @@ export async function endOutageIfOver(
   await tx.$executeRaw`
     update "Outage" outage set "endedAt" = ${new Date()}
     where id = ${outageId}::uuid and "endedAt" is null
-      and not exists (select from "Route" where "outageId" = outage.id and "isOn")
+      -- Also one that is off: it leaves the outage when all its events are cleared.
+      and not exists (select from "Route" where "outageId" = outage.id)
       and not exists (select from "Delivery" where "outageId" = outage.id and state = 'waiting')`;
 }
 
@@ -75,11 +76,15 @@ export async function findOutage(
   };
 }
 
-/** The open outages of the account's apps and those that ended in the last 24 hours, the newest first. */
-export async function findOutages(prisma: PrismaClient, accountId: string) {
+/** The open outages of the account's apps, or of one of them, and those that ended in the last 24 hours, the newest first. */
+export async function findOutages(
+  prisma: PrismaClient,
+  accountId: string,
+  appId?: string,
+) {
   const outages = await prisma.outage.findMany({
     where: {
-      app: { accountId },
+      app: { id: appId, accountId },
       OR: [
         { endedAt: null },
         { endedAt: { gte: new Date(Date.now() - DAY_MS) } },
@@ -94,6 +99,16 @@ export async function findOutages(prisma: PrismaClient, accountId: string) {
     findAnswers(prisma, ids),
   ]);
   return outages.map((outage) => tell(outage, counts, answers));
+}
+
+/** The newest outage of the app, however long ago, without what waited in it. */
+export async function findLastOutage(prisma: PrismaClient, appId: string) {
+  const outage = await prisma.outage.findFirst({
+    where: { appId },
+    orderBy: { pausedAt: "desc" },
+    include: WITH_APP,
+  });
+  return outage && tell(outage, [], await findAnswers(prisma, [outage.id]));
 }
 
 function tell(

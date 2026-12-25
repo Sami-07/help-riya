@@ -291,6 +291,9 @@ model Delivery {
   route       Route         @relation(fields: [routeId], references: [id])
   appId       String        @db.Uuid
   app         App           @relation(fields: [appId], references: [id])
+  /// The time of its event, copied in so that a route's deliveries of the last 24 hours are found by an index.
+  /// Empty when a receiver from before this column saved it. Then the event's own time counts.
+  receivedAt  DateTime?     @db.Timestamptz(3)
   state       DeliveryState @default(waiting)
   triesLeft   Int
   nextTryAt   DateTime?     @db.Timestamptz(3)
@@ -309,6 +312,7 @@ model Delivery {
 
   @@unique([eventId, routeId])
   @@index([routeId, state, number])
+  @@index([routeId, receivedAt, state])
   @@index([appId, state, eventId])
   @@index([outageId, state])
   @@index([jobId])
@@ -424,7 +428,7 @@ model Merge {
   @@index([repositoryId, receivedAt(sort: Desc)])
 }
 
-/// The index that finds the tries that are open is only in the migration, written by hand.
+/// The indexes that find the tries that are open and the failures are only in the migrations, written by hand.
 model Try {
   id          String      @id @default(uuid(7)) @db.Uuid
   deliveryId  String      @db.Uuid

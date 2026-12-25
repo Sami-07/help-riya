@@ -116,6 +116,7 @@ export function createReceiver(connectionString: string) {
             eventId: event.id,
             routeId: route.id,
             appId: route.appId,
+            receivedAt,
             triesLeft: rules.triesPerDelivery,
             nextTryAt: receivedAt,
             jobId: randomUUID(),

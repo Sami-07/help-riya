@@ -15,12 +15,14 @@ const address = z.object({
 
 export const readHomeAddress = (params: unknown) => address.parse(params);
 
-/** Home with the panel of an outage, or with the panel of an event, which closes to the outage if there is one. */
+/** Home, or the page of an app, with the panel of an outage, or of an event, which closes to the outage if there is one. */
 export function homeHref({
+  app,
   outage,
   event,
   show,
 }: {
+  app?: string | undefined;
   outage?: string | undefined;
   event?: string | null | undefined;
   show?: number;
@@ -31,5 +33,6 @@ export function homeHref({
     params.set("show", String(show));
   if (event) params.set("event", event);
   const query = params.toString();
-  return query ? `/?${query}` : "/";
+  const page = app ? `/apps/${app}` : "/";
+  return query ? `${page}?${query}` : page;
 }
