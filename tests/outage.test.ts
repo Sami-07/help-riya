@@ -391,6 +391,108 @@ test("an outage starts after the one before it ended, also when its route was fa
   );
 }, 25_000);
 
+test("an outage starts at the failure that opens it when the app worked since the last one, also when the app takes another event while that try is under way", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const { post, addPoster, events, routesTo, outagesOf } = await sendTo([
+    app.url,
+  ]);
+  const postFromShopify = await addPoster("shopify");
+  await runWorker({
+    secondsBetweenTries: [1, 600, 1, 1],
+    secondsBetweenChecks: 1,
+  });
+  await post("1");
+  await until(async () => (await routesTo(app.url))[0]?.failuresInARow === 2);
+  for (const body of ["2", "3", "4"]) await postFromShopify(body);
+  await until(async () => (await outagesOf(app.url)).open !== null);
+  app.switch = "working";
+  await until(async () => (await outagesOf(app.url)).open === null);
+
+  app.answer = ({ body }) => ({
+    status: body.toString() === "refused" ? 500 : 200,
+  });
+  // The third failure in a row of Stripe's route is saved only after the app took an event from Shopify.
+  await withGate(
+    `create trigger wait_at_gate before update on "Try" for each row
+      when (new.outcome = 'failure') execute function wait_at_gate();`,
+    async (shut, open) => {
+      await shut();
+      await post("refused");
+      await until(async () => (await waitingForALock()) > 0);
+      await postFromShopify("good");
+      await until(
+        async () =>
+          (await events()).at(-1)?.deliveries[0]?.state === "delivered",
+      );
+      await open();
+      await until(async () => (await outagesOf(app.url)).open !== null);
+    },
+  );
+  const startedAt = (await events())[4]?.deliveries[0]?.tries[0]?.startedAt;
+  expect((await outagesOf(app.url)).open?.startedAt).toEqual(startedAt);
+}, 25_000);
+
+test("an outage starts at its route's first failure since the last one, also when that event is Stuck by now", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const { post, addPoster, events, routesTo, outagesOf } = await sendTo([
+    app.url,
+  ]);
+  const postFromShopify = await addPoster("shopify");
+  // Without a second try, an event is Stuck after one failure.
+  await runWorker({ secondsBetweenTries: [], secondsBetweenChecks: 1 });
+  const lastDelivery = async () => (await events()).at(-1)?.deliveries[0];
+  await post("1");
+  await until(async () => (await lastDelivery())?.state === "stuck");
+  for (const body of ["2", "3", "4"]) await postFromShopify(body);
+  await until(async () => (await outagesOf(app.url)).open !== null);
+  app.switch = "working";
+  await until(async () => (await outagesOf(app.url)).open === null);
+  expect((await routesTo(app.url))[0]?.failuresInARow).toBe(1);
+
+  app.switch = "failing";
+  await post("5");
+  await until(async () => (await lastDelivery())?.state === "stuck");
+  const startedAt = (await lastDelivery())?.tries[0]?.startedAt;
+  await post("6");
+  await until(async () => (await outagesOf(app.url)).open !== null);
+  expect((await outagesOf(app.url)).open?.startedAt).toEqual(startedAt);
+}, 20_000);
+
+test("an outage whose only failure since the last one was already under way when that one ended starts at that end", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const { post, addPoster, routesTo, outagesOf } = await sendTo([app.url]);
+  const postFromShopify = await addPoster("shopify");
+  await runWorker({
+    secondsBetweenTries: [1, 600, 1, 1],
+    secondsBetweenChecks: 1,
+  });
+  await post("1");
+  await until(async () => (await routesTo(app.url))[0]?.failuresInARow === 2);
+  for (const body of ["2", "3", "4"]) await postFromShopify(body);
+  await until(async () => (await routesTo(app.url))[1]?.state === "paused");
+
+  // The third failure in a row of Stripe's route is saved only after the outage is over.
+  await withGate(
+    `create trigger wait_at_gate before update on "Try" for each row
+      when (new.outcome = 'failure' and new.kind = 'normal') execute function wait_at_gate();`,
+    async (shut, open) => {
+      await shut();
+      await post("5");
+      await until(async () => (await waitingForALock()) > 0);
+      app.switch = "working";
+      await until(async () => (await outagesOf(app.url)).open === null);
+      app.switch = "failing";
+      await open();
+      await until(async () => (await outagesOf(app.url)).open !== null);
+    },
+  );
+  const [second, first] = (await outagesOf(app.url)).last24Hours;
+  expect(second?.startedAt).toEqual(first?.endedAt);
+}, 25_000);
+
 test("two routes paused at the same moment, and their last deliveries finished at the same moment, are one outage that ends", async () => {
   const app = apps.add();
   app.switch = "failing";

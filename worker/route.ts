@@ -124,7 +124,7 @@ export async function pause(
 
 async function openOrJoinOutage(
   tx: Transaction,
-  { appId }: Route,
+  { id, appId }: Route,
   firstFailedAt: Date,
   pausedAt: Date,
 ) {
@@ -139,20 +139,19 @@ async function openOrJoinOutage(
     _max: { endedAt: true },
   });
   const lastEndedAt = last.endedAt ?? new Date(0);
-  // Another route may have started failing earlier. A failure is the event's own, and says nothing about the app, when
-  // that event is Stuck by now or when the app has taken another event since.
+  // On another route, a failure of an event that is Stuck, or from before the app took a later one, is the event's own.
   const [earliest] = await tx.$queryRaw<{ startedAt: Date | null }[]>`
     select min(failed."startedAt") as "startedAt"
     from "Route" route
-    join "Delivery" delivery on delivery."routeId" = route.id and delivery.state = 'waiting'
+    join "Delivery" delivery on delivery."routeId" = route.id and delivery.state in ('waiting', 'stuck')
     join "Try" failed on failed."deliveryId" = delivery.id and failed.outcome = 'failure'
     where route."appId" = ${appId}::uuid and route."isOn"
       and failed."startedAt" >= greatest(route."firstFailedAt", ${lastEndedAt})
       and route."firstFailedAt" is not null
-      and not exists (
+      and (route.id = ${id}::uuid or delivery.state = 'waiting' and not exists (
         select from "Route" other join "Delivery" taken on taken."routeId" = other.id
         where other."appId" = ${appId}::uuid and taken.state = 'delivered' and taken."finishedAt" > failed."startedAt"
-      )`;
+      ))`;
   const failures = [firstFailedAt, earliest?.startedAt ?? firstFailedAt]
     .map(Number)
     .filter((at) => at >= Number(lastEndedAt));
