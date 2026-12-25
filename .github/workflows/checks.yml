@@ -4,12 +4,13 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  # A push to main has no number and gets a group of its own, so merges never cancel each other's checks.
+  # A push to main and a run by hand have no number and get a group of their own, so they never cancel each other.
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
@@ -28,15 +29,12 @@ jobs:
             run: pnpm lint
           - name: Type check
             run: pnpm typecheck
-          # Starts the Postgres of compose.yaml itself.
-          - name: Tests
-            run: pnpm test
-          # Needs the network and no key. Starts Postgres too.
+          # Needs the network and no key. Starts the Postgres of compose.yaml itself.
           - name: Vercel build
             run: pnpm check:vercel-build
     env:
       DO_NOT_TRACK: "1"
-    steps:
+    steps: &steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -45,3 +43,37 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: ${{ matrix.run }}
+
+  test:
+    name: Tests (${{ matrix.part }}/5)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each long file has a runner of its own, because --shard splits by a hash of the file names and not by time.
+        # Each runner starts its own Postgres.
+        include:
+          - part: 1
+            run: pnpm test tests/deliver.test.ts
+          - part: 2
+            run: pnpm test tests/pause.test.ts
+          - part: 3
+            run: pnpm test tests/outage.test.ts
+          - part: 4
+            run: pnpm test $OTHER_FILES --shard=1/2
+          - part: 5
+            run: pnpm test $OTHER_FILES --shard=2/2
+    env:
+      DO_NOT_TRACK: "1"
+      OTHER_FILES: --exclude tests/deliver.test.ts --exclude tests/pause.test.ts --exclude tests/outage.test.ts
+    steps: *steps
+
+  tests:
+    name: Tests
+    needs: test
+    # Without this a failed part would skip this job, and a skipped check counts as passed.
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - run: test "${{ needs.test.result }}" = success
