@@ -123,7 +123,11 @@ test("an amber mark begins when the app's failure did, and a sender that failed 
   const [stripeRoute, shopifyRoute] = await routes();
   const failing = { kind: "failing", outageId: open?.id, endedAt: null };
   const stripe = { ...failing, startedAt: page?.since };
-  const shopify = { ...failing, startedAt: shopifyRoute?.pausedAt };
+  const firstOfShopify = await prisma.try.findFirst({
+    where: { routeId: shopifyRoute?.id ?? "" },
+    orderBy: { startedAt: "asc" },
+  });
+  const shopify = { ...failing, startedAt: firstOfShopify?.startedAt };
   expect(Number(stripeRoute?.pausedAt) - Number(page?.since)).toBeGreaterThan(
     1_000,
   );
@@ -201,6 +205,24 @@ test("an app that takes an event again and then fails on has a second mark, from
   expect((await owner.table()).apps).toMatchObject([
     { state: "failing", since: page?.since, rows: [{ parts }] },
   ]);
+
+  // A third pause and a Resume change what the outage tells, not where the marks before them begin.
+  const firstTwo = async () =>
+    (await owner.table()).apps[0]?.rows[0]?.parts
+      .filter(({ kind }) => kind === "failing")
+      .slice(0, 2)
+      .map(({ startedAt }) => startedAt);
+  const starts = parts.map(({ startedAt }) => startedAt);
+  app.answer = ({ body }) => ({
+    status: body.toString() === "refused" ? 500 : 200,
+  });
+  await owner.post("taken as well");
+  await expect.poll(async () => (await route()).pauseNumber, POLL).toBe(3);
+  expect((await owner.outagesOf(app.url)).open?.id).toBe(open?.id);
+  expect(await firstTwo()).toEqual(starts);
+  await owner.pause();
+  await owner.resume();
+  expect(await firstTwo()).toEqual(starts);
 }, 30_000);
 
 test("an app that failed 6 times has 6 marks, each with the times that Home tells for it", async () => {
@@ -300,7 +322,7 @@ test("failures that were over before their pauses were kept get their marks from
     await owner.finished();
     await expect
       .poll(async () => (await owner.outagesOf(app.url)).open, POLL)
-      .toBeUndefined();
+      .toBeNull();
   };
   app.switch = "failing";
   await owner.post();
@@ -321,7 +343,7 @@ test("failures that were over before their pauses were kept get their marks from
   expect(await parts()).toEqual([]);
   const migration = readFileSync(
     new URL(
-      "../database/prisma/migrations/20261226190000_earlier_pauses/migration.sql",
+      "../database/prisma/migrations/20261226190000_first_failed_of_a_pause/migration.sql",
       import.meta.url,
     ),
     "utf8",
