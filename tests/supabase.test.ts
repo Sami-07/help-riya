@@ -1,19 +1,18 @@
 import { execFileSync } from "node:child_process";
-import {
-  cpSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { createPrisma, openPool, schemasOf } from "database/client";
+import {
+  createPrisma,
+  endSilentTransactions,
+  openPool,
+  schemasOf,
+} from "database/client";
 import { findEvent } from "database/event";
 import { createReceiver } from "receiver/receive";
 import { serve } from "receiver/serve";
 import { expect, test } from "vitest";
 import { checkNothingDisagrees } from "./check-nothing-disagrees.ts";
+import { copyMigrations } from "./copy-migrations.ts";
 import { playApps } from "./play-apps.ts";
 import { inScratchSchemas } from "./scratch-schemas.ts";
 import { startWorker } from "./start-worker.ts";
@@ -32,6 +31,7 @@ test.runIf(process.env.SUPABASE_RUN)(
     const { before, after } = await inScratchSchemas(
       { pooled, direct },
       async (scratch, pool) => {
+        await showIdleLimit(scratch.direct);
         migrate(scratch.direct);
         await deliverThroughBothPorts(scratch.pooled, scratch.direct, pool);
       },
@@ -43,22 +43,26 @@ test.runIf(process.env.SUPABASE_RUN)(
   180_000,
 );
 
+/** The worker relies on this setting to end a transaction whose connection went silent. It has to stay on through the pooler. */
+async function showIdleLimit(databaseUrl: string) {
+  const likeTheWorker = openPool(databaseUrl, {
+    max: 1,
+    // eslint-disable-next-line @typescript-eslint/no-misused-promises -- The types say void, and pg-pool waits for it.
+    onConnect: endSilentTransactions,
+  });
+  const { rows } = await likeTheWorker.query(
+    "show idle_in_transaction_session_timeout",
+  );
+  await likeTheWorker.end();
+  console.log("Limit for an idle open transaction:", rows);
+  expect(rows).toEqual([{ idle_in_transaction_session_timeout: "10s" }]);
+}
+
 function migrate(databaseUrl: string) {
   const env = { ...process.env, DIRECT_URL: databaseUrl, DO_NOT_TRACK: "1" };
   const cwd = join(import.meta.dirname, "../database");
-  // The first migration names the schema `public`, which this run must stay out of.
-  const copy = mkdtempSync(join(tmpdir(), "catchup-migrations-"));
+  const copy = copyMigrations(join(cwd, "prisma"));
   try {
-    cpSync(join(cwd, "prisma"), copy, { recursive: true });
-    const first = join(
-      copy,
-      "migrations/20261225000000_first_tables/migration.sql",
-    );
-    const sql = readFileSync(first, "utf8");
-    writeFileSync(
-      first,
-      sql.replace('CREATE SCHEMA IF NOT EXISTS "public";', ""),
-    );
     const prisma = join(cwd, "node_modules/prisma/build/index.js");
     execFileSync(
       process.execPath,

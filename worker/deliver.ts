@@ -11,7 +11,7 @@ const ASK_DATABASE_AGAIN_AFTER_MS = 1_000;
 const TRANSACTION = { maxWait: 5_000, timeout: 5_000 };
 
 // The deliveries this worker is sending, or whose reply it is still saving.
-const underWay = new Map<string, Promise<void>>();
+export const underWay = new Map<string, Promise<void>>();
 
 /** One try: save that it started, send the event, save how it went. No transaction is open while the app is asked. */
 export async function deliver(

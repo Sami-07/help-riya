@@ -10,7 +10,10 @@ export function createPrisma(pool: pg.Pool, schema = "public") {
 
 /** Where our tables and pg-boss's are. `schema=` in the URL moves both, as it does for Prisma's command line. */
 export function schemasOf(connectionString: string) {
-  const schema = new URL(connectionString).searchParams.get("schema");
+  const url = URL.parse(connectionString);
+  // `new URL` would throw an error that holds the whole text, with the password.
+  if (!url) throw new Error("The database URL is not a valid URL");
+  const schema = url.searchParams.get("schema");
   return schema
     ? { tables: schema, queue: `${schema}_pgboss` }
     : { tables: "public", queue: "pgboss" };
@@ -27,6 +30,14 @@ export function openPool(connectionString: string, config: pg.PoolConfig) {
     if (client.getTransactionStatus() !== "I") void client.end();
   });
   return pool;
+}
+
+/**
+ * For `onConnect` of a pool. A connection that goes silent in the middle of a save would keep its rows locked, and the
+ * save could not be repeated. Supabase's pooler ignores this setting when it is sent with the connection itself.
+ */
+export async function endSilentTransactions(client: pg.ClientBase) {
+  await client.query("set idle_in_transaction_session_timeout = '10s'");
 }
 
 /** Encrypted and with the certificate checked. Only `sslmode=disable` in the URL turns that off, for a local database. */

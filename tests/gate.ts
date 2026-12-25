@@ -5,6 +5,7 @@ import { connect, createServer, type Socket } from "node:net";
 export async function openGate(databaseUrl: string) {
   const sockets = new Set<Socket>();
   let isShut = false;
+  let silenceOn: string | undefined;
   const server = createServer((socket) => {
     socket.on("error", () => socket.destroy());
     if (isShut) {
@@ -12,14 +13,28 @@ export async function openGate(databaseUrl: string) {
       return;
     }
     const postgres = connect(Number(new URL(databaseUrl).port), "127.0.0.1");
-    sockets.add(socket);
+    let isSilent = false;
+    sockets.add(socket).add(postgres);
+    socket.on("data", (data) => {
+      if (silenceOn && data.includes(silenceOn)) {
+        silenceOn = undefined;
+        isSilent = true;
+      }
+      if (!isSilent) postgres.write(data);
+    });
+    postgres.on("data", (data) => {
+      if (!isSilent) socket.write(data);
+    });
+    // Postgres does not hear that a silent connection was closed.
     socket.on("close", () => {
       sockets.delete(socket);
-      postgres.destroy();
+      if (!isSilent) postgres.destroy();
     });
     postgres.on("error", () => socket.destroy());
-    postgres.on("close", () => socket.destroy());
-    socket.pipe(postgres).pipe(socket);
+    postgres.on("close", () => {
+      sockets.delete(postgres);
+      socket.destroy();
+    });
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -36,6 +51,10 @@ export async function openGate(databaseUrl: string) {
     shut: () => {
       isShut = true;
       cut();
+    },
+    /** The next connection that sends this text stays open and carries nothing any more. */
+    silenceNextThatSends: (text: string) => {
+      silenceOn = text;
     },
     open: () => {
       isShut = false;

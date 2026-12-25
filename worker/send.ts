@@ -103,7 +103,11 @@ function inWords(error: unknown, url: string, signal: AbortSignal) {
     case "ECONNRESET":
     case "UND_ERR_SOCKET":
       return "the connection was closed before an answer";
-    default:
-      return `the request failed: ${cause instanceof Error ? cause.message : String(cause)}`;
+    default: {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      return message
+        ? `the request failed: ${message}`
+        : "the request failed, and no reason was given. An answer with code 407 does this.";
+    }
   }
 }

@@ -396,11 +396,15 @@ test("an app that cannot be reached is a failure with its reason in words", asyn
   const port =
     address !== null && typeof address === "object" ? address.port : 0;
 
+  const proxy = apps.add();
+  proxy.answer = () => ({ status: 407 });
+
   const { post, events } = await sendTo([
     refused,
     `http://127.0.0.1:${String(port)}/`,
     "http://no-such-host.invalid/",
     "not a URL",
+    proxy.url,
   ]);
   await runWorker({ secondsBetweenTries: [600, 600, 600, 600] });
   await post();
@@ -411,7 +415,7 @@ test("an app that cannot be reached is a failure with its reason in words", asyn
   await until(
     async () =>
       (await tries()).filter(({ outcome }) => outcome === "failure").length ===
-      4,
+      5,
   );
   hangingUp.close();
 
@@ -423,6 +427,7 @@ test("an app that cannot be reached is a failure with its reason in words", asyn
     "the connection was closed before an answer",
     "the address was not found",
     "the request failed: Invalid URL",
+    "the request failed, and no reason was given. An answer with code 407 does this.",
   ]);
 });
 
@@ -626,6 +631,60 @@ test("a reply is still saved when the database was away for longer than the 20 s
       state: "delivered",
       tries: [{ outcome: "success", replyCode: 200 }],
     });
+}, 60_000);
+
+test("a reply is saved although the connection that was saving it went silent", async () => {
+  const app = apps.add();
+  const { post, onlyDelivery, finished } = await sendTo([app.url]);
+  const gate = await openGate(databaseUrl);
+  // By now the start is saved. What is sent next about the delivery comes after the try's row was locked.
+  app.answer = () => {
+    gate.silenceNextThatSends('"Delivery"');
+    return undefined;
+  };
+  worker = await startWorker(gate.url);
+  await post();
+  await until(async () => {
+    const { rows } = await pool.query(
+      "select 1 from pg_stat_activity where datname = current_database() and state = 'idle in transaction'",
+    );
+    return rows.length === 1;
+  });
+  await until(
+    async () => (await onlyDelivery()).delivery.state === "delivered",
+    25_000,
+  );
+  await finished();
+  await worker.stop();
+  await gate.close();
+
+  expect(app.requests).toHaveLength(1);
+}, 45_000);
+
+test("a stop signal right after a long time without the database still saves the reply", async () => {
+  const app = apps.add();
+  const { post, onlyDelivery } = await sendTo([app.url]);
+  const gate = await openGate(databaseUrl);
+  app.answer = () => {
+    gate.shut();
+    return undefined;
+  };
+  worker = await startWorker(gate.url);
+  await post();
+  await until(() => app.requests.length === 1);
+  await sleep(22_000);
+  gate.open();
+  worker.signalStop();
+  expect(await worker.exited).toBe(0);
+  await gate.close();
+
+  expect((await onlyDelivery()).delivery).toMatchObject({
+    state: "delivered",
+    tries: [{ outcome: "success" }],
+  });
+  await runWorker();
+  await until(async () => (await openJobs()).length === 0);
+  expect(app.requests).toHaveLength(1);
 }, 60_000);
 
 test("events that waited 21 days for a stopped worker are all delivered", async () => {

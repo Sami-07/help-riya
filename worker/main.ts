@@ -3,15 +3,17 @@ import { setTimeout as sleep } from "node:timers/promises";
 import {
   connectionTo,
   createPrisma,
+  endSilentTransactions,
   openPool,
   schemasOf,
 } from "database/client";
 import { DELIVERY_QUEUE, type DeliveryJob } from "database/queue";
 import { rules } from "database/rules";
 import { PgBoss } from "pg-boss";
-import { deliver } from "./deliver.ts";
+import { deliver, underWay } from "./deliver.ts";
 
 const LOOK_FOR_DEAD_JOBS_EVERY_MS = 5_000;
+const LAST_SAVES_MS = 8_000;
 
 const connectionString = process.env.DIRECT_URL;
 if (!connectionString) throw new Error("DIRECT_URL is not set");
@@ -22,6 +24,8 @@ const pool = openPool(connectionString, {
   max: 6,
   connectionTimeoutMillis: 5_000,
   query_timeout: 5_000,
+  // eslint-disable-next-line @typescript-eslint/no-misused-promises -- The types say void, and pg-pool waits for it.
+  onConnect: endSilentTransactions,
 });
 const prisma = createPrisma(pool, schemas.tables);
 const bossPool = {
@@ -89,6 +93,8 @@ while (!stopping.signal.aborted) {
 
 async function stop() {
   await boss.stop();
+  // pg-boss does not wait for a send that took longer than its 20 seconds, and that one may still hold a reply.
+  await Promise.race([Promise.all(underWay.values()), sleep(LAST_SAVES_MS)]);
   await prisma.$disconnect();
   await pool.end();
   console.log("The worker has stopped");

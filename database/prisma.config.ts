@@ -9,7 +9,9 @@ export default defineConfig({
 function forPrisma(databaseUrl: string) {
   if (!databaseUrl || databaseUrl.includes("sslmode=disable"))
     return databaseUrl;
-  const url = new URL(databaseUrl);
+  const url = URL.parse(databaseUrl);
+  // `new URL` would throw an error that holds the whole text, with the password.
+  if (!url) throw new Error("The database URL is not a valid URL");
   const certificate = url.searchParams.get("sslrootcert");
   url.searchParams.set("sslmode", "require");
   url.searchParams.set("sslaccept", "strict");
