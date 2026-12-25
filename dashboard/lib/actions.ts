@@ -1,6 +1,8 @@
 "use server";
 
 import * as account from "database/account";
+import type { TestAppSwitch } from "database/client";
+import * as testApp from "database/test-app";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
@@ -33,8 +35,13 @@ const newSender = z.object({
   name,
   unticked,
 });
-const newApp = z.object({ name, url, unticked });
-const appChange = z.object({ name, url });
+const newApp = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("own_url"), name, url, unticked }),
+  z.object({ kind: z.literal("test_app"), name, unticked }),
+]);
+// A test app has no field for its address.
+const appChange = z.object({ name, url: url.optional() });
+const switchPosition = z.enum(["working", "slow", "too_slow", "failing"]);
 const timeZone = z.string().refine((text) => {
   try {
     return Boolean(new Intl.DateTimeFormat("en", { timeZone: text }));
@@ -67,11 +74,19 @@ export async function addApp(form: FormData) {
     unticked: form.getAll("unticked"),
   });
   if (error) return firstProblem(error);
-  const app = await account.addApp(
-    prisma,
-    { accountId, name: data.name, url: data.url },
-    data.unticked,
-  );
+  const app =
+    data.kind === "own_url"
+      ? await account.addApp(
+          prisma,
+          { accountId, name: data.name, url: data.url },
+          data.unticked,
+        )
+      : await account.addTestApp(
+          prisma,
+          { accountId, name: data.name },
+          testAppsUrl(),
+          data.unticked,
+        );
   revalidatePath("/", "layout");
   redirect(`/apps/${app.id}`);
 }
@@ -92,9 +107,26 @@ export async function changeApp(appId: string, form: FormData) {
   revalidatePath("/", "layout");
 }
 
+export async function setTestAppSwitch(appId: string, position: TestAppSwitch) {
+  const { id: accountId } = await getAccount();
+  await testApp.setTestAppSwitch(
+    prisma,
+    accountId,
+    appId,
+    switchPosition.parse(position),
+  );
+  revalidatePath("/", "layout");
+}
+
 export async function saveTimeZone(text: string) {
   const { id: accountId } = await getAccount();
   await account.saveTimeZone(prisma, accountId, timeZone.parse(text));
+}
+
+function testAppsUrl() {
+  const { TEST_APP_URL } = process.env;
+  if (!TEST_APP_URL) throw new Error("TEST_APP_URL is not set");
+  return TEST_APP_URL;
 }
 
 function firstProblem(error: z.ZodError) {
