@@ -201,10 +201,11 @@ async function findWorkingAgain(
     // Its owner can have re-sent some of them already.
     const theirStates = await prisma.delivery.findMany({
       where: { id: { in: wereStuck } },
-      select: { state: true },
+      select: { id: true, state: true },
     });
-    const countNow = (state: DeliveryState) =>
-      theirStates.filter((one) => one.state === state).length;
+    const idsNow = (state: DeliveryState) =>
+      theirStates.filter((one) => one.state === state).map(({ id }) => id);
+    const stuckNow = idsNow("stuck");
     const recoveredAt = await findRecovery(prisma, outage);
     if (!recoveredAt) {
       endedByOwner.add(outage.id);
@@ -217,13 +218,13 @@ async function findWorkingAgain(
       id: outageMessageId("working_again", outage),
       kind: "working_again",
       outageId: outage.id,
-      stuckDeliveryIds: wereStuck,
+      stuckDeliveryIds: stuckNow,
       words: workingAgainWords({
         ...factsOf(app, now),
         since,
         waited,
-        delivered: delivered + countNow("delivered"),
-        stuck: countNow("stuck"),
+        delivered: delivered + idsNow("delivered").length,
+        stuck: stuckNow.length,
         notSent: waited - delivered - stuck - waiting,
       }),
     };
@@ -444,7 +445,7 @@ async function sendEmails(prisma: Database) {
       : await askResend(message);
     // Resend cannot be reached now, so the rest waits for the next look.
     if (!answer) return;
-    // Our key is refused for all of them.
+    // Our key or domain is refused for all of them.
     if (answer.outcome === null) {
       await prisma.message.updateMany({
         where: { outcome: null },

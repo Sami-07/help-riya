@@ -722,6 +722,13 @@ Open Orders app in Catchup`,
       expect(await owner.lookAt(first + MINUTE)).toEqual([
         "Orders app is working again. All 3 events delivered",
       ]);
+      // That message told of no stuck event, so the next one is not kept back for a day.
+      app.answer = () => ({ status: 422 });
+      await owner.post("bad too");
+      await until(async () => (await owner.page()).stuck === 1);
+      expect(await owner.lookAt(first + 2 * MINUTE)).toEqual([
+        "1 event to Orders app is stuck",
+      ]);
     }, 30_000);
   });
 
@@ -1395,8 +1402,13 @@ Open Orders app in Catchup`,
       [400, "validation_error", "API key is invalid"],
       [401, "validation_error", "API key is invalid"],
       [403, "suspended_api_key", "This key is suspended"],
+      [
+        403,
+        "validation_error",
+        "The `alerts.trycatchup.cloud` domain is not verified. Please, add and verify your domain.",
+      ],
     ])(
-      "while Resend answers %i %s to our key the message says why it is not emailed, and it goes out once the key works",
+      "while Resend answers %i %s to our key or domain the message says why it is not emailed, and it goes out once that works",
       async (status, name, message) => {
         const app = apps.add();
         app.switch = "failing";

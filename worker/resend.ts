@@ -15,7 +15,7 @@ type Message = Prisma.MessageGetPayload<{ include: { account: true } }>;
 
 /**
  * Asks Resend to send the email of a message. Asking again with the same message sends nothing new. Null means that
- * Resend gave no answer that counts, so it is to be asked again. So does an outcome of null, when it refuses our key.
+ * Resend gave no answer that counts, so it is to be asked again. So does an outcome of null, when it refuses our key or domain.
  */
 export async function askResend(message: Message) {
   try {
@@ -49,13 +49,15 @@ export async function askResend(message: Message) {
     )
       throw new Error(`${String(reply.status)} ${answer.message ?? ""}`);
     const refusal = answer.message ?? String(reply.status);
-    // A wrong key is also answered with 400 and 403, which have other reasons too.
+    // A wrong key or domain is also answered with 400 and 403, which have other reasons too.
     if (
       reply.status === 401 ||
-      /api[ _]key/i.test(`${answer.name ?? ""} ${refusal}`)
+      /api[ _]key|domain is not verified/i.test(
+        `${answer.name ?? ""} ${refusal}`,
+      )
     ) {
       console.error(
-        `RESEND_API_KEY does not work, so no email goes out. Resend says: ${refusal}`,
+        `Resend refuses RESEND_API_KEY or our domain, so no email goes out. It says: ${refusal}`,
       );
       return { outcome: null, refusal };
     }
