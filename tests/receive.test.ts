@@ -152,6 +152,31 @@ test("an event is saved with one delivery per app and one job per delivery, and 
   }
 });
 
+test("every event has its deliveries in the order the apps were added, however Postgres reads the routes", async () => {
+  const account = await newAccount();
+  const accountId = account.id;
+  const { id, token } = await addSender(prisma, {
+    accountId,
+    kind: "stripe",
+    name: "A sender",
+  });
+  const added: string[] = [];
+  for (const name of ["Orders app", "Analytics app"]) {
+    const app = await addApp(prisma, { accountId, name, url: "https://a.in" });
+    added.push(app.id);
+  }
+  // Without an order, Postgres gives a small table as it is stored once it has counted its rows, and a changed row last.
+  await prisma.route.updateMany({
+    where: { appId: added[0] },
+    data: { failuresInARow: 1 },
+  });
+  await pool.query('analyze "Route"');
+  await post(`/stripe/${token}`, "{}");
+
+  const [event] = await eventsOf(id);
+  expect(event?.deliveries.map(({ appId }) => appId)).toEqual(added);
+});
+
 test("the body is kept byte for byte, also when it is not text", async () => {
   const { sender } = await newRoute("other");
   const body = Uint8Array.of(0x00, 0xff, 0xfe, 0xc3, 0x28, 0x0d, 0x0a, 0x00);
