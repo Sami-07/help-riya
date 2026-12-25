@@ -1,9 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ComponentProps } from "react";
 import { Button } from "@/components/ui/button";
 
-export function CopyButton({ text }: { text: string }) {
+export function CopyButton({
+  text,
+  ...props
+}: ComponentProps<typeof Button> & { text: string }) {
   const [result, setResult] = useState<"Copied" | "Not copied">();
   useEffect(() => {
     if (!result) return;
@@ -17,6 +20,7 @@ export function CopyButton({ text }: { text: string }) {
   return (
     <Button
       variant="outline"
+      {...props}
       onClick={() => {
         navigator.clipboard.writeText(text).then(
           () => {
