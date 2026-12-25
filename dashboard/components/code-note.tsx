@@ -7,12 +7,9 @@ import { RepositoryPicker } from "./repository-picker";
 export function CodeNote({
   appId,
   code,
-  isShort = false,
 }: {
   appId: string;
   code: Awaited<ReturnType<typeof findCodeLine>>;
-  /** Only the newest merge. */
-  isShort?: boolean;
 }) {
   const lineId = useId();
   if (!code) return null;
@@ -33,12 +30,11 @@ export function CodeNote({
   return (
     <div className="text-sm break-words">
       <p className={cn(form === "may_be_related" && "font-medium")}>{line}</p>
-      {!isShort &&
-        earlier.map((text, index) => (
-          <p key={index} className="text-muted-foreground">
-            {text}
-          </p>
-        ))}
+      {earlier.map((text, index) => (
+        <p key={index} className="text-muted-foreground">
+          {text}
+        </p>
+      ))}
     </div>
   );
 }

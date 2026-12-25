@@ -1,4 +1,9 @@
-import type { Merge, Prisma, PrismaClient } from "./generated/client.ts";
+import type {
+  Merge,
+  Prisma,
+  PrismaClient,
+  Repository,
+} from "./generated/client.ts";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -7,9 +12,12 @@ const LOOK_BACK_MS = 24 * HOUR_MS;
 const MOST_MERGES_SHOWN = 3;
 
 type SeenRepository = {
-  githubId: number;
+  githubId: number | null;
   fullName: string;
   mainBranch: string;
+  /** The time in the event, or null when it has none. */
+  toldAt: number | null;
+  isPush: boolean;
   merge: Pick<Merge, "author" | "message" | "githubDeliveryId"> | null;
 };
 
@@ -17,54 +25,95 @@ type SeenRepository = {
 export async function saveRepository(
   tx: Prisma.TransactionClient,
   event: { id: string; accountId: string; receivedAt: Date },
-  { githubId, fullName, mainBranch, merge }: SeenRepository,
+  { merge, isPush, toldAt, ...seen }: SeenRepository,
 ) {
-  const { accountId, receivedAt } = event;
-  const where = { accountId_githubId: { accountId, githubId } };
-  const data = {
+  const { id: eventId, accountId, receivedAt } = event;
+  const repository = await nameRepository(tx, {
+    ...seen,
     accountId,
-    githubId,
-    fullName,
-    mainBranch,
     firstSeenAt: receivedAt,
-  };
-  // Not an upsert: its lock would make all events of a repository wait for each other.
-  let repository = await tx.repository.findUnique({ where });
-  if (!repository) {
-    await tx.repository.createMany({ data, skipDuplicates: true });
-    repository = await tx.repository.findUnique({ where });
-  }
-  // It is renamed, or another repository still has its name here.
-  if (repository?.fullName !== fullName) {
-    // Two events at once could otherwise both give the same name, and the second would not be saved.
-    await tx.$executeRaw`select pg_advisory_xact_lock(hashtextextended(${accountId}, 0))`;
-    const former = await tx.repository.findUnique({
-      where: { accountId_fullName: { accountId, fullName } },
+    // Never in the future, or no later event could change the name.
+    namedAt: new Date(Math.min(toldAt ?? Infinity, receivedAt.getTime())),
+  });
+  const { id: repositoryId, firstPushAt } = repository;
+  if (isPush && (firstPushAt === null || firstPushAt > receivedAt))
+    await tx.repository.updateMany({
+      where: {
+        id: repositoryId,
+        OR: [{ firstPushAt: null }, { firstPushAt: { gt: receivedAt } }],
+      },
+      data: { firstPushAt: receivedAt },
     });
-    if (former && former.githubId !== BigInt(githubId))
-      await tx.repository.update({
-        where: { id: former.id },
-        data: {
-          fullName: `${fullName} (old, GitHub ID ${String(former.githubId)})`,
-        },
-      });
-    repository = await tx.repository.upsert({
-      where,
-      create: data,
-      update: { fullName },
-    });
-  }
   if (merge)
     await tx.merge.createMany({
-      data: {
-        ...merge,
-        repositoryId: repository.id,
-        eventId: event.id,
-        receivedAt,
-      },
+      data: { ...merge, repositoryId, eventId, receivedAt },
       skipDuplicates: true,
     });
 }
+
+type NamedRepository = Pick<
+  Repository,
+  "accountId" | "fullName" | "mainBranch" | "firstSeenAt" | "namedAt"
+> & { githubId: number | null };
+
+/** The repository with this ID, or with this name when the event has no ID, under the newest name we were told. */
+async function nameRepository(
+  tx: Prisma.TransactionClient,
+  seen: NamedRepository,
+) {
+  const { accountId, githubId, fullName, namedAt } = seen;
+  const byName = { accountId_fullName: { accountId, fullName } };
+  const find = () =>
+    tx.repository.findUnique({
+      where:
+        githubId === null
+          ? byName
+          : { accountId_githubId: { accountId, githubId } },
+    });
+  const keepsItsName = (known: Repository) =>
+    known.fullName === fullName || namedAt < known.namedAt;
+
+  // Without a lock for a repository we know, or all its events would wait for each other.
+  const known = await find();
+  if (known && keepsItsName(known)) return known;
+  // Two events at once could otherwise both give the same name, and the second would not be saved.
+  await tx.$executeRaw`select pg_advisory_xact_lock(hashtextextended(${accountId}, 0))`;
+  const current = await find();
+  if (current && keepsItsName(current)) return current;
+
+  const holder = await tx.repository.findUnique({ where: byName });
+  if (holder?.githubId === null && !current)
+    return tx.repository.update({
+      where: { id: holder.id },
+      data: { githubId },
+    });
+  const isTakenSince =
+    holder !== null && holder.githubId !== null && namedAt < holder.namedAt;
+  if (holder && !isTakenSince)
+    await tx.repository.update({
+      where: { id: holder.id },
+      data: {
+        fullName: oldName(
+          fullName,
+          holder.githubId === null
+            ? `ID ${holder.id}`
+            : `GitHub ID ${String(holder.githubId)}`,
+        ),
+        namedAt,
+      },
+    });
+  const name = isTakenSince
+    ? {
+        fullName: oldName(fullName, `GitHub ID ${String(githubId)}`),
+        namedAt: holder.namedAt,
+      }
+    : { fullName, namedAt };
+  return current
+    ? tx.repository.update({ where: { id: current.id }, data: name })
+    : tx.repository.create({ data: { ...seen, ...name } });
+}
+
+const oldName = (fullName: string, id: string) => `${fullName} (old, ${id})`;
 
 /** The repositories the account can link an app to: every one it has received a GitHub event about. */
 export function findRepositories(prisma: PrismaClient, accountId: string) {
@@ -131,11 +180,23 @@ export async function findCodeLine(
   return tellCode(startedAt, { ...repository, merges });
 }
 
+/** The same for the page of an app, while the app is not Working. One that is can still have events of its outage to send. */
+export async function findAppCodeLine(
+  prisma: PrismaClient,
+  app: { accountId: string; state: string; outages: { id: string }[] },
+) {
+  const [openOutage] = app.outages;
+  return app.state !== "working" && openOutage
+    ? findCodeLine(prisma, app.accountId, openOutage.id)
+    : null;
+}
+
 /** The words for the merges of the 24 hours before an outage, the newest first, or for an app that is not linked. */
 export function tellCode(
   startedAt: Date,
   repository: {
-    firstSeenAt: Date;
+    /** Since when we are told about merges, or null when we never were. */
+    firstPushAt: Date | null;
     merges: Pick<Merge, "author" | "message" | "receivedAt">[];
   } | null,
 ) {
@@ -145,7 +206,7 @@ export function tellCode(
       line: "Link this app to its code to see what shipped before this",
       earlier: [],
     };
-  const { firstSeenAt, merges } = repository;
+  const { firstPushAt, merges } = repository;
   const [newest, ...others] = merges.map(({ author, message, receivedAt }) => {
     const title = firstLine(message).replace(/^(.{100}).+$/su, "$1…");
     const by = `by ${firstLine(author)}`;
@@ -155,7 +216,13 @@ export function tellCode(
       titleAndAuthor: title ? `'${title}' ${by}` : by,
     };
   });
-  const knownForMs = startedAt.getTime() - firstSeenAt.getTime();
+  if (!newest && !firstPushAt)
+    return {
+      form: "not_known" as const,
+      line: "GitHub has not told us about any push to this repository yet, so we don't know what was merged before.",
+      earlier: [],
+    };
+  const knownForMs = startedAt.getTime() - Number(firstPushAt);
   if (!newest && knownForMs < LOOK_BACK_MS)
     return {
       form: "not_known" as const,
@@ -168,21 +235,20 @@ export function tellCode(
       line: "No code merged in the 24 hours before this.",
       earlier: [],
     };
+  const earlier = others.map(
+    ({ titleAndAuthor, msBefore }) =>
+      `Earlier: ${titleAndAuthor}, ${span(msBefore)} before.`,
+  );
   if (newest.msBefore > MAY_BE_RELATED_FOR_MS)
     return {
       form: "last" as const,
       line: `Last code merged: ${span(newest.msBefore)} before this started.`,
-      earlier: [],
+      earlier,
     };
   return {
     form: "may_be_related" as const,
     line: `Code merged ${span(newest.msBefore)} before this started${newest.title ? ":" : ""} ${newest.titleAndAuthor}. It may be related.`,
-    earlier: others
-      .filter(({ msBefore }) => msBefore <= MAY_BE_RELATED_FOR_MS)
-      .map(
-        ({ titleAndAuthor, msBefore }) =>
-          `Earlier: ${titleAndAuthor}, ${span(msBefore)} before.`,
-      ),
+    earlier,
   };
 }
 
