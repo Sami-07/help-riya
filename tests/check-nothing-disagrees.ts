@@ -137,7 +137,17 @@ export async function checkNothingDisagrees(
   expect(disagreements).toEqual([]);
 }
 
-/** Every email that Resend sent is a message with the same words, and only those messages say they were emailed. */
+/** The words of a message as the text of its email has them: each link's address stands behind its sentence. */
+const textOf = ({ appId, body }: { appId: string; body: string }) =>
+  `${body.replaceAll(
+    /(See the current list here|Re-send (?:it|them) in Catchup when the app is ready)\.$/gm,
+    `$1: https://catchup.test/events?state=stuck&app=${appId}`,
+  )}: https://catchup.test/apps/${appId}`;
+
+/**
+ * Every email that Resend sent is a message with the same words and with links to its own app, and only those messages
+ * say they were emailed.
+ */
 export async function checkMessagesAgree(
   prisma: ReturnType<typeof createPrisma>,
   { sent }: Pick<Awaited<ReturnType<typeof playResend>>, "sent">,
@@ -148,11 +158,12 @@ export async function checkMessagesAgree(
     rows.toSorted((one, other) => one.key.localeCompare(other.key));
   expect(
     byKey(
-      emailed.map(({ id, subject, body, resendId }) => ({
-        key: id,
-        subject,
-        body,
-        resendId,
+      emailed.map((message) => ({
+        key: message.id,
+        subject: message.subject,
+        text: textOf(message),
+        links: textOf(message).match(/https:\/\/catchup\.test\S+/g),
+        resendId: message.resendId,
       })),
     ),
   ).toEqual(
@@ -160,10 +171,9 @@ export async function checkMessagesAgree(
       [...sent].map(([key, { id, email }]) => ({
         key,
         subject: email.subject,
-        // The text of the link has its address behind it.
-        body: email.text.replace(
-          /: https:\/\/catchup\.test\/apps\/[0-9a-f-]+$/,
-          "",
+        text: email.text,
+        links: [...email.html.matchAll(/<a [^>]*href="([^"]*)"/g)].map(
+          ([, href]) => href?.replaceAll("&amp;", "&"),
         ),
         resendId: id,
       })),
