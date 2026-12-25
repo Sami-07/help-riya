@@ -206,6 +206,30 @@ test("one re-send takes at most its limit, and the question says so", async () =
   ]);
 });
 
+test("one press re-sends everything that matches, however many that is", async () => {
+  const many = Array.from({ length: 101 }, () => apps.add());
+  const { accountId, post } = await sendTo(many.map(({ url }) => url));
+  for (let batch = 0; batch < 10; batch += 1)
+    await Promise.all(Array.from({ length: 10 }, () => post()));
+  // Unticked and ticked again, they are all Not sent, and none of them has to go out first.
+  const routes = await prisma.route.findMany({ where: { app: { accountId } } });
+  for (const { appId, senderId } of routes) {
+    await turnRouteOff(prisma, boss, accountId, appId, senderId);
+    await turnRouteOn(prisma, boss, accountId, appId, senderId);
+  }
+  const waiting = () =>
+    prisma.delivery.count({
+      where: { state: "waiting", event: { accountId } },
+    });
+  expect(await waiting()).toBe(0);
+
+  expect(await counts(accountId)).toEqual(Array(101).fill(["Orders app", 100]));
+  const started = Date.now();
+  expect(await askAndResend(accountId)).toBe(10_100);
+  console.log(`Re-sending 10,100 took ${String(Date.now() - started)} ms`);
+  expect(await waiting()).toBe(10_100);
+}, 120_000);
+
 test("a re-send that needs longer than one save may take still gets everything out", async () => {
   const app = apps.add();
   const { accountId, post, finished } = await sendTo([app.url]);

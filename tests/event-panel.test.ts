@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import type { SenderKind } from "database/client";
 import { findApp } from "database/app";
 import {
@@ -146,11 +147,84 @@ test("a check shows as a try of the event that was used", async () => {
     `First try: ${failed}`,
     `Second try: ${failed}`,
     `Third try: ${failed}`,
+    "Held. We paused Stripe → Orders app after 3 failed tries in a row.",
     `Fourth try: ${failed}`,
     `Fifth try: ${failed}`,
     "6th try: 200 OK in N ms",
   ]);
 });
+
+test("an event that arrives during a pause says so, and one that is stuck says that we stopped", async () => {
+  const { app, post, finished, panels, routeTo, pause, resume } = await setUp();
+  const lines = async () =>
+    (await panels()).map(({ delivery }) =>
+      delivery.history.map(({ words }) => words),
+    );
+  app.switch = "failing";
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 1,
+  });
+  await post("before");
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  await post("during");
+  app.answer = ({ body }) => ({
+    status: body.toString() === "during" ? 200 : 500,
+  });
+  await until(async () => (await routeTo(app.url)).state === "sending");
+  // A success between its failures keeps the route from being paused again.
+  while ((await panels())[0]?.delivery.state === "waiting") {
+    await post("during");
+    await sleep(200);
+  }
+  await finished();
+  const [before, during] = await lines();
+  expect(before).toContain(
+    "Held. We paused Stripe → Orders app after 3 failed tries in a row.",
+  );
+  const failures = before?.filter((words) => words.includes("failed, 500"));
+  expect(before?.at(-1)).toBe(
+    `Stuck. It failed ${String(failures?.length)} times, so we stopped trying.`,
+  );
+  expect(during?.[0]).toBe(
+    "Arrived while Stripe → Orders app was paused. Held.",
+  );
+  expect(during?.at(-1)).toContain("200 OK");
+
+  await pause();
+  await post("during");
+  expect((await lines()).at(-1)).toEqual([
+    "Arrived while you had Orders app paused. Held.",
+  ]);
+  await resume();
+  await finished();
+  expect((await lines()).at(-1)).toEqual([
+    "Arrived while you had Orders app paused. Held.",
+    "First try: 200 OK",
+  ]);
+}, 40_000);
+
+test("an event that was on its way when its sender was paused, and got through, was not held", async () => {
+  const { app, post, panels, finished, routeTo } = await setUp();
+  app.answer = ({ body }) =>
+    body.toString() === "slow"
+      ? { status: 200, afterMs: 3_000 }
+      : { status: app.requests.length > 4 ? 200 : 500 };
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    secondsBetweenChecks: 4,
+  });
+  await post("slow");
+  await until(() => app.open === 1);
+  await post("bad");
+  await until(async () => (await routeTo(app.url)).state === "paused");
+  expect(app.open).toBe(1);
+  await finished(20_000);
+  const [slow] = await panels();
+  expect(slow?.delivery.history.map(({ words }) => words)).toEqual([
+    "First try: 200 OK",
+  ]);
+}, 30_000);
 
 test("a try that is open and a try lost to a restart are told as they are", async () => {
   const { app, post, finished, lines } = await setUp();
@@ -248,7 +322,10 @@ test("the panel tells for each app of an event how it went there", async () => {
     {
       route: "Stripe → Inventory app",
       state: "stuck",
-      history: Array(5).fill({ ...failed, replyText: "Out of memory" }),
+      history: [
+        ...Array<object>(5).fill({ ...failed, replyText: "Out of memory" }),
+        { words: "Stuck. It failed 5 times, so we stopped trying." },
+      ],
     },
   ]);
 
@@ -262,6 +339,7 @@ test("the panel tells for each app of an event how it went there", async () => {
       state: "delivered",
       history: [
         ...Array<object>(5).fill(failed),
+        { words: "Stuck. It failed 5 times, so we stopped trying." },
         { words: expect.stringMatching(/^Re-sent by you at/) as string },
         { words: "First try: 200 OK" },
       ],
@@ -418,13 +496,19 @@ test("a payload that is nested very deep is shown as it arrived", async () => {
 test("the panel shows the event and its headers as they arrived, and only to its own account", async () => {
   const { accountId, post, onlyPanel, events } = await setUp();
   const other = await setUp();
+  const addedByOurHosts = {
+    "X-Forwarded-For": "203.0.113.7",
+    "X-Forwarded-Host": "in.trycatchup.cloud",
+    "X-Forwarded-Proto": "https",
+    "X-Real-Ip": "203.0.113.7",
+  };
   await post(
     JSON.stringify({
       id: "evt_1",
       type: "payment_intent.succeeded",
       data: { object: { amount_received: 120000, currency: "inr" } },
     }),
-    { "Stripe-Signature": "t=1,v1=abc" },
+    { "Stripe-Signature": "t=1,v1=abc", ...addedByOurHosts },
   );
   const { panel } = await onlyPanel();
   expect(panel).toMatchObject({
@@ -439,6 +523,9 @@ test("the panel shows the event and its headers as they arrived, and only to its
     name: "stripe-signature",
     value: "t=1,v1=abc",
   });
+  const names = panel.headers.map(({ name }) => name);
+  for (const added of Object.keys(addedByOurHosts))
+    expect(names).not.toContain(added.toLowerCase());
   const [event] = await events();
   const open = (account: string) =>
     findEventPanel(prisma, account, event?.id ?? "", "Asia/Kolkata");
