@@ -1,4 +1,4 @@
-import receiver from "./api/index.ts";
+import receiver from "./server.ts";
 import { serve } from "./serve.ts";
 
 const { url } = await serve(receiver.fetch, 4000);
