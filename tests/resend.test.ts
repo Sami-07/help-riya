@@ -224,6 +224,35 @@ test("an event re-sent into a paused route waits with the held ones and goes out
   expect((await routeTo(app.url)).state).toBe("sending");
 });
 
+test("a re-sent event goes out behind an older one that is due and ahead of a newer one", async () => {
+  const app = apps.add();
+  app.answer = ({ body }) => ({
+    status: body.toString() === "1" && app.requests.length === 1 ? 500 : 200,
+  });
+  const { accountId, post, events, finished } = await sendTo([app.url]);
+  const changedRules = {
+    secondsBetweenTries: [2, 2, 2, 2],
+    openTriesPerApp: 1,
+  };
+  const firstWorker = await runWorker(changedRules);
+  const deliveryOf = async (index: number) =>
+    (await events())[index]?.deliveries[0];
+  await post("1");
+  await post("2");
+  await until(async () => (await deliveryOf(1))?.state === "delivered");
+  await firstWorker.stop();
+  expect(app.requests).toHaveLength(2);
+  await post("3");
+  expect(await resend(accountId, [(await deliveryOf(1))?.id ?? ""])).toBe(1);
+  await sleep(3_500);
+  await runWorker(changedRules);
+  await finished();
+  expect(app.requests.map(({ body }) => body.toString())).toEqual([
+    ...["1", "2"],
+    ...["1", "2", "3"],
+  ]);
+}, 20_000);
+
 test("a re-send of ticked events takes only what the filters show, and names each app with its events", async () => {
   const [orders, inventory] = [apps.add(), apps.add()];
   const { accountId, post, finished } = await sendTo([
