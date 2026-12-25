@@ -11,6 +11,7 @@ import {
   secondShortest,
   sendTo,
   until,
+  worker,
 } from "./event-path.ts";
 import { openGate } from "./gate.ts";
 
@@ -216,6 +217,61 @@ test("the checks come less often after a while, and then stop with no job left",
     });
 }, 35_000);
 
+test("a check reaches the app when it is due, at the first pace and at the later one", async () => {
+  const failing = [apps.add(), apps.add()];
+  for (const app of failing) app.switch = "failing";
+  const { post, routeTo } = await sendTo(failing.map(({ url }) => url));
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 2,
+    secondsBetweenLaterChecks: 4,
+  });
+  await post();
+  const routes = () => Promise.all(failing.map(({ url }) => routeTo(url)));
+  await until(async () =>
+    (await routes()).every(({ state }) => state === "paused"),
+  );
+  await until(() => failing.every(({ requests }) => requests.length > 3));
+  await prisma.route.updateMany({
+    data: { pausedAt: new Date(Date.now() - 31 * 60_000) },
+  });
+
+  const ids = (await routes()).map(({ id }) => id);
+  // By the clock of Postgres alone: how long each check was to wait, and how long after the one before it went out.
+  const checksOf = async (routeId: string) => {
+    const { rows } = await pool.query<{ asked: number; waited: number }>(
+      `select extract(epoch from start_after - created_on)::float as asked,
+        extract(epoch from started_on - least(created_on, lag(started_on) over (order by created_on)))::float as waited
+      from pgboss.job where data ->> 'routeId' = $1 and started_on is not null order by created_on`,
+      [routeId],
+    );
+    return rows.map(({ asked, waited }) => ({
+      pace: asked > 2 ? 4 : 2,
+      waited,
+    }));
+  };
+  const checks = () => Promise.all(ids.map(checksOf));
+  await until(
+    async () =>
+      (await checks()).every(
+        (ofRoute) => ofRoute.filter(({ pace }) => pace === 4).length >= 2,
+      ),
+    20_000,
+  );
+  await worker?.stop();
+  const waits = await checks();
+  for (const [index, ofRoute] of waits.entries()) {
+    expect(ofRoute[0]?.pace).toBe(2);
+    expect(failing[index]?.requests).toHaveLength(3 + ofRoute.length);
+  }
+  const isOnTime = (ofRoute: { pace: number; waited: number }[]) =>
+    ofRoute.every(
+      ({ pace, waited }) => waited > pace - 0.25 && waited < pace + 1.5,
+    );
+  // One of the routes may have had a late job.
+  expect(waits.filter(isOnTime), JSON.stringify(waits)).not.toEqual([]);
+}, 35_000);
+
 test("an accepted check brings the route back, and every held event goes out oldest first with a fresh 5 tries", async () => {
   const app = apps.add();
   app.switch = "failing";
@@ -392,53 +448,87 @@ test("sending or holding an event reads only a few deliveries, however many are 
     pool.query(`
       with route as (select * from "Route" where state = '${route}'), event as (
         insert into "Event" (id, "accountId", "senderId", "receivedAt", body, headers)
-        select gen_random_uuid(), "accountId", sender.id, now(), 'old', '[]'
+        select gen_random_uuid(), "accountId", sender.id, now(), '${state}', '[]'
         from route join "Sender" sender on sender.id = "senderId", generate_series(1, ${String(MANY)})
         returning id
       )
       insert into "Delivery" (id, "eventId", "routeId", "appId", state, "triesLeft", "resentAt", "outageId")
       select gen_random_uuid(), event.id, route.id, "appId", '${state}', 5, '{}', "outageId" from event, route`);
-  const deliveriesRead = async () => {
-    const { rows } = await pool.query<{ read: number }>(
-      `select (seq_tup_read + idx_tup_fetch)::int as read from pg_stat_user_tables where relname = 'Delivery'`,
-    );
-    return rows[0]?.read ?? Infinity;
+  /** The rows of "Delivery" that were read, and the pages of the index of the ones that are due. */
+  const readSoFar = async () => {
+    const { rows } = await pool.query<{ deliveries: number; pages: number }>(`
+      select (seq_tup_read + idx_tup_fetch)::int as deliveries, (idx_blks_read + idx_blks_hit)::int as pages
+      from pg_stat_user_tables join pg_statio_user_indexes using (relid)
+      where indexrelname = 'Delivery_due_by_route'`);
+    return rows[0] ?? { deliveries: Infinity, pages: Infinity };
   };
-  /** How many deliveries a new worker reads until these events are sent or held, and only the next check is left. */
-  const readFor = async (posts: (() => Promise<void>)[]) => {
-    const before = await deliveriesRead();
-    const running = await runWorker(rules);
-    for (const post of posts) {
-      await post();
-      await until(async () => (await openJobs()).length === 1);
-    }
-    // A connection that closes reports what it has read.
+  const counted = new URL(databaseUrl);
+  counted.searchParams.set("application_name", "counted");
+  /** A new worker reads only a few until this event is sent or held, and only the next check is left. */
+  const readsFew = async (post?: () => Promise<void>) => {
+    // This connection reports what the test itself has read at once, so that it is not taken for the worker's.
+    await pool.query("select pg_stat_force_next_flush()");
+    const before = await readSoFar();
+    const running = await runWorker(rules, counted.href);
+    await post?.();
+    await until(async () => (await openJobs()).length === 1);
     await running.stop();
-    return (await deliveriesRead()) - before;
+    // The worker's connections report before they are gone.
+    await until(async () => {
+      const { rowCount } = await pool.query(
+        "select from pg_stat_activity where application_name = 'counted'",
+      );
+      return rowCount === 0;
+    });
+    const { deliveries, pages } = await readSoFar();
+    const read = {
+      deliveries: deliveries - before.deliveries,
+      pages: pages - before.pages,
+    };
+    expect(read.deliveries).toBeLessThan(100);
+    expect(read.pages).toBeLessThan(30);
   };
   await save("delivered", "sending");
   await save("waiting", "paused");
   await save("waiting", "sending");
   await pool.query('analyze "Delivery"');
-  const few = MANY / 20;
-  expect(await readFor([toWorking.post, toFailing.post])).toBeLessThan(few);
+  await readsFew(toWorking.post);
+  await readsFew(toFailing.post);
 
-  // The catch-up has just made them all due, and Postgres has not counted them again yet.
-  const ofWorking = `where state = 'waiting' and "routeId" = (select id from "Route" where state = 'sending')`;
-  // The connection reports what this update has read at once, so that it is not taken for the worker's.
+  // All are due now, also older ones on the paused route, and Postgres has not counted them again yet.
   await pool.query(
-    `update "Delivery" set "nextTryAt" = now(), "jobId" = gen_random_uuid() ${ofWorking}; select pg_stat_force_next_flush()`,
+    `update "Delivery" set "nextTryAt" = now(), "jobId" = gen_random_uuid() where state = 'waiting'`,
   );
-  expect(await readFor([() => toWorking.post("new")])).toBeLessThan(few);
+  await readsFew(toWorking.post);
   // Now they are counted, and lie in the order they were saved in, as without the update of this test.
   await pool.query(
-    'cluster "Delivery" using "Delivery_number_key"; analyze "Delivery"; select pg_stat_force_next_flush()',
+    'cluster "Delivery" using "Delivery_number_key"; analyze "Delivery"',
   );
-  expect(await readFor([() => toWorking.post("new")])).toBeLessThan(few);
-  expect(bodies(working.requests)).toEqual(["{}", "old", "old"]);
+  await readsFew(toWorking.post);
+  // The usual case: the job that comes up is the one of the oldest.
+  await toWorking.post();
+  await pool.query(`
+    with newest as (
+      update "Delivery" delivery set "jobId" = null, "nextTryAt" = null
+      from "Delivery" old where old.id = delivery.id and delivery.number = (select max(number) from "Delivery")
+      returning delivery."routeId", old."jobId"
+    )
+    update "Delivery" delivery set "jobId" = newest."jobId"
+    from newest where number = (
+      select min(number) from "Delivery"
+      where state = 'waiting' and "nextTryAt" is not null and "routeId" = newest."routeId"
+    )`);
+  await readsFew();
+  const { rows: oldest } = await pool.query<{ id: string }>(`
+    select event.id from "Delivery" join "Event" event on event.id = "eventId"
+    where "routeId" = (select id from "Route" where state = 'sending') and body = 'waiting'
+    order by number limit 3`);
+  expect(working.requests.slice(1).map(({ eventId }) => eventId)).toEqual(
+    oldest.map(({ id }) => id),
+  );
   // Their jobs were never made, so nothing would ever send the rest.
   await pool.query(
-    `update "Delivery" set state = 'delivered', "jobId" = null, "nextTryAt" = null ${ofWorking}`,
+    `update "Delivery" set state = 'delivered', "jobId" = null, "nextTryAt" = null where state = 'waiting'`,
   );
 }, 45_000);
 

@@ -95,14 +95,16 @@ export async function checkNothingDisagrees(
     )
       disagreements.push(`${id} is Waiting and nothing will ever send it`);
   }
-  // A job may send another delivery than the one it was made for.
-  for (const job of jobs.filter(({ deliveryId }) => deliveryId !== null))
-    if (
-      !deliveries.some(
-        ({ state, jobId }) => state === "waiting" && jobId === job.id,
-      )
-    )
-      disagreements.push(`No waiting delivery expects job ${job.id}`);
+  // A job may send another delivery than the one it was made for, but only one.
+  for (const job of jobs.filter(({ deliveryId }) => deliveryId !== null)) {
+    const { length } = deliveries.filter(
+      ({ state, jobId }) => state === "waiting" && jobId === job.id,
+    );
+    if (length !== 1)
+      disagreements.push(
+        `${String(length)} waiting deliveries expect job ${job.id}`,
+      );
+  }
   for (const { eventId } of unmatched)
     disagreements.push(`An app got ${eventId} and no try says so`);
 
