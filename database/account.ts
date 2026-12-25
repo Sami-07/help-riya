@@ -139,19 +139,67 @@ export function addTestApp(
   testAppsUrl: string,
   untickedSenderIds: string[] = [],
 ) {
+  return createApp(prisma, newTestApp(app, testAppsUrl), untickedSenderIds);
+}
+
+/**
+ * Adds Stripe, Shopify and GitHub as senders and two test apps. Every sender of the account goes to the new apps, and the
+ * new senders to every app. An account that already has one of the three senders is left as it is.
+ */
+export function setUpTest(
+  prisma: PrismaClient,
+  accountId: string,
+  testAppsUrl: string,
+) {
+  return prisma.$transaction(async (tx) => {
+    await lockAccount(tx, accountId);
+    const others = await tx.sender.findMany({
+      where: { accountId },
+      select: { id: true, kind: true },
+    });
+    if (others.some(({ kind }) => kind !== "other")) return;
+    for (const name of ["Test app 1", "Test app 2"])
+      await tx.app.create({
+        data: {
+          ...newTestApp({ accountId, name }, testAppsUrl),
+          routes: { create: others.map(({ id }) => ({ senderId: id })) },
+        },
+      });
+    const apps = await tx.app.findMany({
+      where: { accountId },
+      orderBy: { id: "asc" },
+      select: { id: true },
+    });
+    for (const [kind, name] of [
+      ["stripe", "Stripe"],
+      ["shopify", "Shopify"],
+      ["github", "GitHub"],
+    ] as const)
+      await tx.sender.create({
+        data: {
+          accountId,
+          kind,
+          name,
+          token: createToken(),
+          routes: { create: apps.map(({ id }) => ({ appId: id })) },
+        },
+      });
+  });
+}
+
+function newTestApp(
+  app: { accountId: string; name: string },
+  testAppsUrl: string,
+) {
   const token = createToken();
-  return createApp(
-    prisma,
-    {
-      ...app,
-      kind: "test_app",
-      url: new URL(token, testAppsUrl).href,
-      testAppToken: token,
-      testAppSwitch: "working",
-      minutesBeforeFailingMessage: 1,
-    },
-    untickedSenderIds,
-  );
+  return {
+    ...app,
+    kind: "test_app" as const,
+    url: new URL(token, testAppsUrl).href,
+    testAppToken: token,
+    testAppSwitch: "working" as const,
+    minutesBeforeFailingMessage: 1,
+  };
 }
 
 async function createApp(
@@ -199,7 +247,7 @@ export async function lockAccount(
   await tx.$queryRaw`select id from "Account" where id = ${accountId}::uuid for no key update`;
 }
 
-function createToken() {
+export function createToken() {
   return Array.from({ length: 24 }, () =>
     LETTERS_AND_DIGITS.charAt(randomInt(LETTERS_AND_DIGITS.length)),
   ).join("");

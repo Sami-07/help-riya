@@ -3,7 +3,10 @@ import {
   countEventsByState,
   findEvents,
   findNewerAndOlder,
+  findPlace,
 } from "database/events";
+import { rules } from "database/rules";
+import { findTestBatch } from "database/test-batch";
 import { cn } from "cn";
 import Link from "next/link";
 import type { ReactNode } from "react";
@@ -30,28 +33,38 @@ export default keepLastGood(async function EventsPage({
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const address = readEventsAddress(await searchParams);
-  const { state, app, sender, event: openId, show } = address;
-  const filters = filtersOf(address);
+  const { event: openId, show, ...filtered } = address;
+  const { state, app, sender, batch } = filtered;
   const { id: accountId, timeZone: savedTimeZone } = await getAccount();
   // The browser's is saved the moment a new account first opens the dashboard.
   const timeZone = savedTimeZone ?? "UTC";
-  const [{ senders, apps }, { count, events }, perState, open, beside] =
+  const olderThan = address.olderThan
+    ? await findPlace(prisma, accountId, address.olderThan)
+    : null;
+  const filters = { ...filtersOf(address), ...(olderThan && { olderThan }) };
+  const [{ senders, apps }, { count, events }, perState, sent, open, beside] =
     await Promise.all([
       getSendersAndApps(),
       findEvents(prisma, accountId, filters, show),
       countEventsByState(prisma, accountId, filters),
+      batch ? findTestBatch(prisma, accountId, batch) : null,
       openId ? findEventPanel(prisma, accountId, openId, timeZone) : null,
       openId ? findNewerAndOlder(prisma, accountId, filters, openId) : null,
     ]);
   const hrefTo = (event: string | null | undefined) =>
     event ? eventsHref({ ...address, event }) : null;
   const left = count - events.length;
+  const next = Math.min(
+    SHOWN_AT_A_TIME,
+    left,
+    rules.eventsListedAtMost - events.length,
+  );
   return (
     <div className="space-y-3">
       <h1 className="sr-only">Events</h1>
       <nav aria-label="Filters" className="flex flex-wrap items-center gap-2">
         <Chip
-          href={eventsHref({ app, sender, state: undefined })}
+          href={eventsHref({ ...filtered, state: undefined })}
           isOn={!state}
         >
           Any state
@@ -59,7 +72,7 @@ export default keepLastGood(async function EventsPage({
         {STATES.map((one) => (
           <Chip
             key={one}
-            href={eventsHref({ app, sender, state: one })}
+            href={eventsHref({ ...filtered, state: one })}
             isOn={state === one}
           >
             {stateWords[one]} {perState[one].toLocaleString("en-IN")}
@@ -70,8 +83,7 @@ export default keepLastGood(async function EventsPage({
           <Chip
             key={id}
             href={eventsHref({
-              state,
-              sender,
+              ...filtered,
               app: app === id ? undefined : id,
             })}
             isOn={app === id}
@@ -84,8 +96,7 @@ export default keepLastGood(async function EventsPage({
           <Chip
             key={id}
             href={eventsHref({
-              state,
-              app,
+              ...filtered,
               sender: sender === id ? undefined : id,
             })}
             isOn={sender === id}
@@ -93,10 +104,20 @@ export default keepLastGood(async function EventsPage({
             {name}
           </Chip>
         ))}
+        {batch && (
+          <Chip href={eventsHref({ ...filtered, batch: undefined })} isOn>
+            Sent from Test{sent && `, ${when(sent.sentAt, timeZone)}`} ×
+          </Chip>
+        )}
+        {olderThan && (
+          <Chip href={eventsHref({ ...filtered, olderThan: undefined })} isOn>
+            Older than {when(olderThan.receivedAt, timeZone)} ×
+          </Chip>
+        )}
       </nav>
       <EventList
-        // Other filters start with nothing ticked.
-        key={eventsHref({ state, app, sender })}
+        // Other filters, and the next part of the list, start with nothing ticked.
+        key={eventsHref(filtered)}
         rows={events.map((event) => ({
           id: event.id,
           href: eventsHref({ ...address, event: event.id }),
@@ -113,21 +134,31 @@ export default keepLastGood(async function EventsPage({
         filters={filters}
         openId={openId}
         emptyText={
-          state || app || sender
+          state || app || sender || batch || olderThan
             ? "No event matches these filters."
             : "No events yet. Each one shows here as soon as a sender sends it."
         }
       />
-      {left > 0 && (
+      {next > 0 && (
         <Link
-          href={eventsHref({ ...address, show: show + SHOWN_AT_A_TIME })}
+          href={eventsHref({ ...address, show: events.length + next })}
           prefetch={false}
           scroll={false}
           className={buttonVariants({ variant: "outline" })}
         >
-          {left > SHOWN_AT_A_TIME
-            ? `Show ${String(SHOWN_AT_A_TIME)} more of the ${left.toLocaleString("en-IN")} left`
+          {left > next
+            ? `Show ${String(next)} more of the ${left.toLocaleString("en-IN")} left`
             : `Show the ${String(left)} left`}
+          <LinkSpinner />
+        </Link>
+      )}
+      {left > 0 && next <= 0 && (
+        <Link
+          href={eventsHref({ ...filtered, olderThan: events.at(-1)?.id })}
+          prefetch={false}
+          className={buttonVariants({ variant: "outline" })}
+        >
+          Go on with the {left.toLocaleString("en-IN")} older
           <LinkSpinner />
         </Link>
       )}

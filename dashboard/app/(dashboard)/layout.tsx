@@ -35,6 +35,7 @@ export default keepLastGood(async function DashboardLayout({
         <nav className="order-last flex w-full gap-1 overflow-x-auto text-sm md:order-none md:flex-col md:overflow-x-visible">
           <MenuLink href="/">Home</MenuLink>
           <MenuLink href="/events">Events</MenuLink>
+          <MenuLink href="/test">Test</MenuLink>
           <MenuLink href="/messages">Messages</MenuLink>
           <MenuHeading>Apps</MenuHeading>
           {apps.map((app) => (

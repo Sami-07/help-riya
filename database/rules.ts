@@ -28,4 +28,9 @@ export const rules = {
   stopAskingResendAfterSeconds: 23 * 60 * 60,
   testAppSlowSeconds: 5,
   testAppTooSlowSeconds: 15,
+  // An open page reads them all again every 5 seconds.
+  testAppLinesAtMost: 1_000,
+  eventsListedAtMost: 1_000,
+  // A send is over within 10 seconds, whatever the receiver does.
+  testSendStoppedAfterSeconds: 15,
 };
