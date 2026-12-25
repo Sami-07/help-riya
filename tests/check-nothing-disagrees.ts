@@ -83,7 +83,6 @@ export async function checkNothingDisagrees(
       if (outcome === null) disagreements.push(`${id} has an open try`);
     }
 
-    const itsJobs = jobs.filter((job) => job.deliveryId === id);
     // A held delivery waits for its route: for the next check, the rest of the catch-up or the owner.
     const isHeld =
       jobId === null && (route.state === "paused" || route.jobId !== null);
@@ -92,11 +91,19 @@ export async function checkNothingDisagrees(
     if (
       state === "waiting" &&
       !isHeld &&
-      !itsJobs.some((job) => job.id === jobId)
+      !jobs.some((job) => job.deliveryId !== null && job.id === jobId)
     )
       disagreements.push(`${id} is Waiting and nothing will ever send it`);
-    if (state !== "waiting" && itsJobs.length > 0)
-      disagreements.push(`${id} is ${state} and still has a job`);
+  }
+  // A job may send another delivery than the one it was made for, but only one.
+  for (const job of jobs.filter(({ deliveryId }) => deliveryId !== null)) {
+    const { length } = deliveries.filter(
+      ({ state, jobId }) => state === "waiting" && jobId === job.id,
+    );
+    if (length !== 1)
+      disagreements.push(
+        `${String(length)} waiting deliveries expect job ${job.id}`,
+      );
   }
   for (const { eventId } of unmatched)
     disagreements.push(`An app got ${eventId} and no try says so`);

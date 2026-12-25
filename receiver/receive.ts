@@ -63,6 +63,7 @@ export function createReceiver(connectionString: string) {
             routes: {
               where: { isOn: true },
               select: { id: true, appId: true },
+              orderBy: { appId: "asc" },
             },
           },
         });

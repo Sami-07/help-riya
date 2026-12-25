@@ -19,8 +19,33 @@ const AHEAD_OF_DELIVERIES = 1;
  * lets the receiver go on saving deliveries of the route.
  */
 export async function lockRoute(tx: Transaction, routeId: string) {
-  await tx.$queryRaw`select id from "Route" where id = ${routeId}::uuid for no key update`;
-  return tx.route.findUniqueOrThrow({ where: { id: routeId } });
+  const [route] = await tx.$queryRaw<
+    Route[]
+  >`select * from "Route" where id = ${routeId}::uuid for no key update`;
+  if (!route) throw new Error("There is no route");
+  return route;
+}
+
+/** pg-boss puts jobs back for a moment, and a job can wait for the route's lock, so a newer one may come up first. */
+export async function giveJobToOldest(
+  tx: Transaction,
+  routeId: string,
+  jobId: string,
+) {
+  // With another condition on `newer`, or `oldest` by number alone or below `newer`, Postgres may read far too many rows.
+  await tx.$executeRaw`
+    with newer as materialized (
+      select id, number, "jobId", "nextTryAt" from "Delivery" where "jobId" = ${jobId}::uuid and state = 'waiting'
+    )
+    update "Delivery" delivery
+    set "jobId" = case delivery.id when newer.id then oldest."jobId" else newer."jobId" end
+    from newer, (
+      select id, number, "jobId" from "Delivery"
+      where "routeId" between ${routeId}::uuid and ${routeId}::uuid and state = 'waiting' and "nextTryAt" <= ${new Date()}
+      order by "routeId", number
+      limit 1
+    ) oldest
+    where newer."nextTryAt" is not null and oldest.number < newer.number and delivery.id in (newer.id, oldest.id)`;
 }
 
 export async function queueDelivery(

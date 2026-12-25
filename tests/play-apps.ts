@@ -8,6 +8,8 @@ import {
 type Answer = {
   status: number;
   afterMs?: number;
+  /** Holds the answer back until this is over. */
+  after?: Promise<unknown>;
   headers?: OutgoingHttpHeaders;
   body?: string | Buffer;
   /** Keeps the answer open after its body, as a stream does. */
@@ -78,11 +80,16 @@ export async function playApps() {
       app.requests.push(request);
       void closed.then(() => (request.closedAt = Date.now()));
       const answer: Answer = app.answer?.(request) ?? switches[app.switch];
-      timer = setTimeout(() => {
+      const sendAnswer = () => {
         outgoing.writeHead(answer.status, answer.headers);
         outgoing.write(answer.body ?? "");
         if (!answer.staysOpen) outgoing.end();
-      }, answer.afterMs ?? 0);
+      };
+      const wait = () => {
+        timer = setTimeout(sendAnswer, answer.afterMs ?? 0);
+      };
+      if (answer.after) void answer.after.then(wait);
+      else wait();
     });
   });
   server.listen(0, "127.0.0.1");

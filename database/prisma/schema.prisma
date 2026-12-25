@@ -152,6 +152,7 @@ model Event {
   @@index([senderId, receivedAt(sort: Desc)])
 }
 
+/// The index of the ones that have a time to go out is only in the migration, written by hand.
 model Delivery {
   id         String        @id @default(uuid(7)) @db.Uuid
   /// Rises with every delivery saved. The lowest is the oldest.
@@ -177,6 +178,7 @@ model Delivery {
   @@unique([eventId, routeId])
   @@index([routeId, state, number])
   @@index([outageId, state])
+  @@index([jobId])
 }
 
 /// At most one per app is open. The unique index for that is only in the migration, written by hand.
