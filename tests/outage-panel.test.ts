@@ -1,8 +1,16 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { saveTimeZone } from "database/account";
-import { pauseApp, resumeApp, tryAppNow } from "database/controls";
+import {
+  pauseApp,
+  resumeApp,
+  tryAppNow,
+  turnRouteOff,
+  turnRouteOn,
+} from "database/controls";
 import { findEventPanel } from "database/event-panel";
 import { openQueue } from "database/open-queue";
 import { findOutagePanel } from "database/outage-panel";
+import { countResendable, resendDeliveries } from "database/resend";
 import { rules } from "database/rules";
 import { afterAll, expect, test } from "vitest";
 import {
@@ -110,7 +118,9 @@ test("the panel of an outage that is over shows its four numbers, the last reply
   });
   for (const email of ["asha@shop.in", undefined])
     await owner.post(payment(email));
-  await until(async () => (await owner.steps()).includes(FAILED));
+  await until(
+    async () => (await owner.steps())[1]?.includes(" again 3 times") ?? false,
+  );
   owner.app.switch = "working";
   await owner.finished();
   await owner.isOver();
@@ -137,17 +147,24 @@ test("the panel of an outage that is over shows its four numbers, the last reply
       "No email was sent about it, because it ended before your 30 minutes were up.",
   });
   const steps = await owner.steps();
-  expect(steps[0]).toBe(PAUSED);
-  expect(steps.slice(1, -2).every((text) => text === FAILED)).toBe(true);
-  expect(steps.slice(-2)).toEqual([ANSWERED, OVER]);
+  // However often we tried, the same failure over and over is one step.
+  expect(steps).toEqual([
+    PAUSED,
+    expect.stringMatching(
+      /^We tried Stripe → Orders app again \d+ times, until (yesterday )?\d\d:\d\d\. The app's reply each time: 500 Internal Server Error\.$/,
+    ),
+    ANSWERED,
+    OVER,
+  ]);
+  // The newest first.
   expect(panel.events).toMatchObject([
+    { customer: "no email in this event" },
+    { customer: "asha@shop.in" },
     {
       title: "Payment of ₹1,200 succeeded",
       customer: "asha@shop.in",
       delivery: { state: "delivered" },
     },
-    { customer: "asha@shop.in" },
-    { customer: "no email in this event" },
   ]);
   const [first] = panel.events;
   expect(
@@ -163,6 +180,86 @@ test("the panel of an outage that is over shows its four numbers, the last reply
   expect(
     await findOutagePanel(prisma, stranger.accountId, panel.id, "UTC", 50),
   ).toBeNull();
+}, 30_000);
+
+test("the steps of two senders that fail in turn are told once for each, with every reply", async () => {
+  const owner = await openPanel();
+  const postFromShopify = await owner.addPoster("shopify");
+  await runWorker(QUICK);
+  await owner.post();
+  await postFromShopify();
+  await owner.isFailing();
+  const tried = async () =>
+    (await owner.steps()).filter((text) => text.startsWith("We tried"));
+  await until(
+    async () =>
+      (await tried()).filter((text) => /again [3-9] times/.test(text))
+        .length === 2,
+  );
+  owner.app.answer = () => ({ status: 503 });
+  await until(async () => (await tried()).length === 4);
+  expect(
+    (await tried()).map((text) =>
+      text.replace(/ \d+ times, until .*\d\d\./, ""),
+    ),
+  ).toEqual(
+    expect.arrayContaining([
+      "We tried Stripe → Orders app again The app's reply each time: 500 Internal Server Error.",
+      "We tried Shopify → Orders app again The app's reply each time: 500 Internal Server Error.",
+    ]),
+  );
+  owner.app.answer = undefined;
+  owner.app.switch = "working";
+  await owner.finished();
+  await owner.isOver();
+}, 30_000);
+
+test("the panel knows which of the stuck events can still be re-sent", async () => {
+  const owner = await openPanel();
+  await runWorker({ ...QUICK, secondsBetweenTries: [1, 1, 1, 1] });
+  await owner.post(payment("good@shop.in"));
+  await owner.isFailing();
+  await owner.post(payment("bad@shop.in"));
+  // It answers again, and one event that waited gets stuck.
+  owner.app.answer = ({ body }) => ({
+    status: body.includes("bad") ? 500 : 200,
+  });
+  // A success between its failures keeps the route from being paused again.
+  while ((await owner.outagesOf(owner.app.url)).open) {
+    await owner.post(payment("good@shop.in"));
+    await sleep(200);
+  }
+  await owner.finished();
+  const bad = (await owner.events()).find(
+    ({ customerEmail }) => customerEmail === "bad@shop.in",
+  );
+  expect(await owner.panel()).toMatchObject({
+    stuck: 1,
+    stillStuck: 1,
+    resendable: [bad?.id],
+  });
+  // While its sender is off for the app, a re-send would leave it out.
+  const { senderId } = await owner.routeTo(owner.app.url);
+  await turnRouteOff(prisma, queue, owner.accountId, owner.appId, senderId);
+  expect(await owner.panel()).toMatchObject({ stillStuck: 1, resendable: [] });
+  await turnRouteOn(prisma, queue, owner.accountId, owner.appId, senderId);
+  owner.app.answer = undefined;
+  owner.app.switch = "working";
+  const { deliveryIds, askedAt } = await countResendable(
+    prisma,
+    owner.accountId,
+    {
+      filters: { state: "stuck", appId: owner.appId },
+      eventIds: [bad?.id ?? ""],
+    },
+  );
+  await resendDeliveries(prisma, queue, owner.accountId, deliveryIds, askedAt);
+  await owner.finished();
+  expect(await owner.panel()).toMatchObject({
+    stuck: 1,
+    stillStuck: 0,
+    resendable: [],
+  });
 }, 30_000);
 
 test("what the owner pressed during an outage is among its steps, in time order", async () => {

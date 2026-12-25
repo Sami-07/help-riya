@@ -6,7 +6,7 @@ import {
   tryAppNow,
   turnRouteOff,
 } from "database/controls";
-import { findHome } from "database/home";
+import { findHome, findStatusLine } from "database/home";
 import { openQueue } from "database/open-queue";
 import { countResendable, resendDeliveries } from "database/resend";
 import { rules } from "database/rules";
@@ -71,6 +71,8 @@ async function openHome(...urls: string[]) {
     ...account,
     appId,
     home,
+    /** The line on every other page. */
+    line: () => findStatusLine(prisma, accountId),
     pause: () => pauseApp(...press),
     resume: () => resumeApp(...press),
     tryNow: () => tryAppNow(...press),
@@ -116,9 +118,15 @@ test("with nothing wrong Home says that nothing needs her and counts the events 
     sentence: "Nothing needs you.",
     under: "All 2 events from the last 24 hours were delivered. No app failed.",
   });
+  expect(await owner.line()).toEqual({
+    tone: "good",
+    text: "Nothing needs you",
+    events: 2,
+  });
   expect((await later(DAY_MS, owner.home)).under).toBe(
     "No events arrived in the last 24 hours. No app failed.",
   );
+  expect((await later(DAY_MS, owner.line)).events).toBe(0);
   await stranger.post();
   await stranger.finished();
   expect((await stranger.home()).under).toBe(
@@ -170,6 +178,12 @@ test("stuck events need her, one row per app, until they are re-sent", async () 
     ],
   });
 
+  expect(await owner.line()).toEqual({
+    tone: "trouble",
+    text: "2 stuck events",
+    events: 3,
+  });
+
   await owner.post(payment("kavya@shop.in"));
   await owner.finished();
   expect(await owner.home()).toMatchObject({
@@ -213,6 +227,7 @@ test("a stuck event of a sender she turned off cannot be re-sent, so it does not
     under:
       "The 1 event from the last 24 hours was not delivered. No app failed.",
   });
+  expect((await owner.line()).text).toBe("Nothing needs you");
 });
 
 test("an app she paused herself needs her as well, and stuck events beside it are a second thing", async () => {
@@ -251,6 +266,9 @@ test("an app she paused herself needs her as well, and stuck events beside it ar
       { kind: "paused", waiting: 2 },
     ],
   });
+  expect((await owner.line()).text).toBe(
+    "1 stuck event, Orders app paused by you",
+  );
   expect(both.needsYou[1]?.facts).toEqual([
     `2 events waiting. You paused it at ${inIndia(Date.now())}.`,
   ]);
@@ -289,6 +307,10 @@ test("an app that we stopped checking needs her until she resumes it", async () 
     },
   ]);
   expect([happeningNow, handled]).toEqual([[], []]);
+  expect(await owner.line()).toMatchObject({
+    tone: "trouble",
+    text: "Orders app has failed and we stopped trying",
+  });
   app.switch = "working";
   await owner.resume();
   await owner.says("Nothing needs you.");
@@ -321,6 +343,7 @@ test("a failing app says since when, how often we try and when the message goes 
         ],
         waiting: 2,
         outageId: open?.id,
+        isTold: false,
         isBeingTried: false,
         lastReplyAt: expect.any(String) as string,
       },
@@ -329,6 +352,9 @@ test("a failing app says since when, how often we try and when the message goes 
   const firstFact = async () => (await owner.home()).happeningNow[0]?.facts[0];
   expect(await later(29 * 60_000, firstFact)).toContain("every minute.");
   // The worker of this test has not sent the message that is due by then.
+  expect((await later(31 * 60_000, owner.home)).under).toBe(
+    "You don't need to do anything yet.",
+  );
   expect(await later(31 * 60_000, firstFact)).toBe(
     `Failing since ${inIndia(open?.startedAt, 31 * 60_000)}. We try again every 5 minutes. We will email you in a moment.`,
   );
@@ -369,7 +395,23 @@ test("the row of a failing app says when we emailed her, and a stuck event or a 
   });
   await owner.post();
   await owner.says("Orders app is failing.");
+  expect((await owner.home()).under).toBe("You don't need to do anything yet.");
+  expect(await owner.line()).toEqual({
+    tone: "warn",
+    text: "Orders app is failing. Nothing needs you yet",
+    events: 1,
+  });
   await lookForMessagesAt(Date.now() + 31 * 60_000);
+  // The message says "Action needed", so Home says the same as its text.
+  const [told] = await owner.messages();
+  const whatNext =
+    "When the app answers, we will send everything that is waiting. You do not need to re-send anything.";
+  expect(told).toMatchObject({
+    subject: "[Action needed] Orders app is failing. 1 event is waiting",
+    body: expect.stringContaining(whatNext) as string,
+  });
+  expect((await owner.home()).under).toBe(whatNext);
+  expect((await owner.line()).text).toBe("Orders app is failing");
   const firstFact = async () => (await owner.home()).happeningNow[0]?.facts[0];
   const [message] = await owner.messages();
   expect(await later(32 * 60_000, firstFact)).toMatch(
@@ -381,6 +423,10 @@ test("the row of a failing app says when we emailed her, and a stuck event or a 
   stock.switch = "failing";
   await owner.post();
   await owner.says("2 apps are failing.");
+  // One of the two has been written about.
+  expect((await owner.home()).under).toBe(
+    "When an app answers, we will send everything that is waiting for it. You do not need to re-send anything.",
+  );
   expect((await owner.home()).happeningNow).toHaveLength(2);
   await owner.pause();
   expect(await owner.home()).toMatchObject({
@@ -388,6 +434,10 @@ test("the row of a failing app says when we emailed her, and a stuck event or a 
     under: "Orders app is failing.",
     needsYou: [{ kind: "paused" }],
     happeningNow: [{ kind: "failing" }],
+  });
+  expect(await owner.line()).toMatchObject({
+    tone: "trouble",
+    text: "Orders app paused by you",
   });
 }, 30_000);
 

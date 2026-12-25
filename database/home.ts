@@ -7,7 +7,8 @@ import {
   customersInWords,
   findOutages,
 } from "./outage.ts";
-import { tellNextMessage } from "./outage-message.ts";
+import { outageMessageId } from "./message.ts";
+import { findNextMessage } from "./outage-message.ts";
 import { rules } from "./rules.ts";
 import {
   atClock,
@@ -90,7 +91,9 @@ export async function findHome(
   const failures = handled.reduce((sum, row) => sum + row.outages.length, 0);
   const under =
     things === 0 && areFailing
-      ? "You don't need to do anything yet."
+      ? !failing.some(({ isTold }) => isTold)
+        ? "You don't need to do anything yet."
+        : `When ${failing.length === 1 ? "the app answers, we will send everything that is waiting" : "an app answers, we will send everything that is waiting for it"}. You do not need to re-send anything.`
       : [
           areFailing,
           tellApps(sendingAgain, [
@@ -106,6 +109,70 @@ export async function findHome(
           ? "Nothing else happened in the last 24 hours."
           : `${await tellLastDay(prisma, accountId)} No app failed.`);
   return { sentence, under, needsYou, happeningNow, handled };
+}
+
+/** What Home's big sentence says, in fewer words and with a light read, for the top of every other page. */
+export async function findStatusLine(prisma: PrismaClient, accountId: string) {
+  const [apps, events] = await Promise.all([
+    prisma.app.findMany({
+      where: { accountId },
+      orderBy: { id: "asc" },
+      include: {
+        routes: { where: { isOn: true } },
+        outages: { where: { endedAt: null, waitsFrom: { not: null } } },
+      },
+    }),
+    prisma.event.count({
+      where: { accountId, receivedAt: { gte: new Date(Date.now() - DAY_MS) } },
+    }),
+  ]);
+  const paused = apps.filter(({ pausedByOwnerAt }) => pausedByOwnerAt);
+  const down = apps.flatMap(({ name, pausedByOwnerAt, routes, outages }) => {
+    const held = routes.filter(({ state }) => state === "paused");
+    if (pausedByOwnerAt || held.length === 0) return [];
+    const hasStopped = held.every(({ checkingStoppedAt }) => checkingStoppedAt);
+    return [{ app: { name }, hasStopped, outages }];
+  });
+  const failing = down.filter(({ hasStopped }) => !hasStopped);
+  const [stuck, told] = await Promise.all([
+    prisma.delivery.count({
+      where: {
+        state: "stuck",
+        routeId: {
+          in: apps.flatMap(({ routes }) => routes.map(({ id }) => id)),
+        },
+      },
+    }),
+    prisma.message.count({
+      where: {
+        id: {
+          in: failing.flatMap(({ outages }) =>
+            outages.map((outage) => outageMessageId("failing", outage)),
+          ),
+        },
+      },
+    }),
+  ]);
+  const needs = [
+    ...(stuck > 0 ? [count(stuck, "stuck event")] : []),
+    ...paused.map(({ name }) => `${name} paused by you`),
+    ...down.flatMap(({ app, hasStopped }) =>
+      hasStopped ? `${app.name} has failed and we stopped trying` : [],
+    ),
+  ];
+  if (needs.length > 0)
+    return { tone: "trouble" as const, text: needs.join(", "), events };
+  const areFailing = tellApps(failing, ["is failing", "are failing"]);
+  if (areFailing)
+    return {
+      tone: "warn" as const,
+      text:
+        told === 0
+          ? `${areFailing} Nothing needs you yet`
+          : areFailing.replace(/\.$/, ""),
+      events,
+    };
+  return { tone: "good" as const, text: "Nothing needs you", events };
 }
 
 /** "Orders app is failing." or "2 apps are failing." */
@@ -246,16 +313,19 @@ async function findStates(
             outageId: outage.id,
           },
         ];
+      const nextMessage = await findNextMessage(prisma, outage, app, timeZone);
       return [
         {
           ...row,
           kind: "failing" as const,
+          /** The message about it is out, and it says "Action needed". */
+          isTold: nextMessage.isOut,
           title: app.name,
           facts: [
             [
               `Failing since ${clock(outage.failingSince, timeZone)}.`,
               `We try again every ${every(Math.min(...checked))}.`,
-              await tellNextMessage(prisma, outage, app, timeZone),
+              nextMessage.words,
             ]
               .filter(Boolean)
               .join(" "),

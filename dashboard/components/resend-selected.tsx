@@ -1,7 +1,7 @@
 "use client";
 
 import type { Selection } from "database/resend";
-import { useState, useTransition } from "react";
+import { useState, useTransition, type ComponentProps } from "react";
 import {
   Dialog,
   DialogClose,
@@ -26,11 +26,13 @@ export function ResendSelected({
   number,
   selection,
   onSent,
+  size = "sm",
+  children = `Re-send ${number.toLocaleString("en-IN")}`,
 }: {
   number: number;
   selection: Selection;
-  onSent: () => void;
-}) {
+  onSent?: () => void;
+} & Pick<ComponentProps<typeof Button>, "size" | "children">) {
   const [question, setQuestion] = useState<Question>();
   const [isOpen, setIsOpen] = useState(false);
   const [problem, setProblem] = useState<string>();
@@ -64,7 +66,7 @@ export function ResendSelected({
       try {
         const { deliveryIds, askedAt } = question;
         const resent = await resendDeliveries(deliveryIds, askedAt);
-        onSent();
+        onSent?.();
         if (resent === asked) setIsOpen(false);
         else {
           setQuestion(undefined);
@@ -84,12 +86,12 @@ export function ResendSelected({
     <>
       {number > 0 && (
         <WorkingButton
-          size="sm"
+          size={size}
           isWorking={isCounting}
           workingText="Counting"
           onClick={ask}
         >
-          Re-send {inIndia(number)}
+          {children}
         </WorkingButton>
       )}
       {problem && !isOpen && (

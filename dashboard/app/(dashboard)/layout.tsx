@@ -1,3 +1,4 @@
+import { findStatusLine } from "database/home";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { KeepReading } from "@/components/keep-reading";
@@ -5,7 +6,8 @@ import { Logo } from "@/components/logo";
 import { MenuLink } from "@/components/menu-link";
 import { SaveTimeZone } from "@/components/save-time-zone";
 import { SignOutButton } from "@/components/sign-out-button";
-import { getAccount, getSendersAndApps } from "@/lib/account";
+import { StatusLine } from "@/components/status-line";
+import { getAccount, getSendersAndApps, prisma } from "@/lib/account";
 import { keepLastGood } from "@/lib/keep-last-good";
 import { lastEvent } from "@/lib/last-event";
 
@@ -14,8 +16,11 @@ export default keepLastGood(async function DashboardLayout({
 }: {
   children: ReactNode;
 }) {
-  const { email } = await getAccount();
-  const { senders, apps } = await getSendersAndApps();
+  const { id: accountId, email } = await getAccount();
+  const [{ senders, apps }, status] = await Promise.all([
+    getSendersAndApps(),
+    findStatusLine(prisma, accountId),
+  ]);
   return (
     <div className="min-h-screen md:grid md:grid-cols-[13rem_minmax(0,1fr)]">
       <SaveTimeZone />
@@ -67,9 +72,14 @@ export default keepLastGood(async function DashboardLayout({
           <SignOutButton />
         </div>
       </aside>
-      <main className="min-w-0 p-4">
-        <KeepReading>{children}</KeepReading>
-      </main>
+      <div className="min-w-0">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-2 text-sm empty:hidden">
+          <StatusLine {...status} />
+        </div>
+        <main className="p-4">
+          <KeepReading>{children}</KeepReading>
+        </main>
+      </div>
     </div>
   );
 });

@@ -41,8 +41,8 @@ export async function endOutageIfOver(
 }
 
 /**
- * An outage of the account with its steps and the events that waited in it, the oldest first. Without a limit it reads
- * all of them, however many there are.
+ * An outage of the account with its steps and the events that waited in it, the oldest first. With a limit it reads
+ * only the newest of them, the newest first.
  */
 export async function findOutage(
   prisma: PrismaClient,
@@ -172,25 +172,35 @@ export async function countCustomers(
   return customers ?? { known: 0, eventsWithNoEmail: 0 };
 }
 
+const stillStuckIn = (outageId: string) =>
+  ({
+    state: "stuck",
+    OR: [{ outageId }, { earlierRuns: { some: { outageId, state: "stuck" } } }],
+  }) satisfies Prisma.DeliveryWhereInput;
+
 /** How many of the events that got Stuck in the outage are still, or again, Stuck now. */
-export function countStillStuck(prisma: PrismaClient, outageId: string) {
-  return prisma.delivery.count({
-    where: {
-      state: "stuck",
-      OR: [
-        { outageId },
-        { earlierRuns: { some: { outageId, state: "stuck" } } },
-      ],
-    },
+export const countStillStuck = (prisma: PrismaClient, outageId: string) =>
+  prisma.delivery.count({ where: stillStuckIn(outageId) });
+
+/** Those events, and whether their sender is still on for the app, because only then they can be re-sent. */
+export async function findStillStuck(prisma: PrismaClient, outageId: string) {
+  const deliveries = await prisma.delivery.findMany({
+    where: stillStuckIn(outageId),
+    select: { eventId: true, route: { select: { isOn: true } } },
   });
+  return deliveries.map(({ eventId, route }) => ({
+    eventId,
+    canBeResent: route.isOn,
+  }));
 }
 
-/** The events that waited in the outage, the oldest first, each with its delivery to this app. */
+/** The events that waited in the outage, each with its delivery to this app. */
 async function findWaited(
   prisma: PrismaClient,
   outageId: string,
   atMost?: number,
 ) {
+  const newestFirst = atMost === undefined ? Prisma.empty : Prisma.sql`desc`;
   const events = await prisma.$queryRaw<
     {
       id: string;
@@ -208,10 +218,10 @@ async function findWaited(
     select event.id, "receivedAt", type, "senderEventId", "customerEmail", kind, name, run.id as "deliveryId", state,
       "finishedAt"
     from (
-      select * from (${waitedIn([outageId])}) run order by number limit ${atMost ?? null}::int
+      select * from (${waitedIn([outageId])}) run order by number ${newestFirst} limit ${atMost ?? null}::int
     ) run
     join "Event" event on event.id = "eventId" join "Sender" sender on sender.id = "senderId"
-    order by number`;
+    order by number ${newestFirst}`;
   return events.map(
     ({ kind, name, deliveryId, state, finishedAt, ...event }) => ({
       ...event,
@@ -282,31 +292,48 @@ function tellCustomers(waited: number, customers: Customers) {
   return { known, eventsWithNoEmail, sentence: sentences.join(" ") };
 }
 
+export type Step = {
+  at: Date;
+  text: string;
+  /** Another try that failed. An outage of days has hundreds of the same. */
+  failedTry?: { route: string; words: string; isReply: boolean } | undefined;
+};
+
 function tellSteps(
   { app, endedAt, pauses }: OutageOfApp,
   tries: Awaited<ReturnType<typeof findPausesAndChecks>>,
   presses: Awaited<ReturnType<typeof findPresses>>,
 ) {
-  const steps = tries.map(({ at, kind, outcome, delivery, ...reply }) => {
-    const route = `${delivery.route.sender.name} → ${app.name}`;
-    if (kind === "normal")
+  const steps: Step[] = tries.map(
+    ({ at, kind, outcome, delivery, ...reply }) => {
+      const route = `${delivery.route.sender.name} → ${app.name}`;
+      if (kind === "normal")
+        return {
+          at,
+          text: `${String(rules.failuresInARowBeforePause)} failed tries in a row. We paused ${route} and started holding its events.`,
+        };
+      // Its reason says whether it went out at all.
+      if (outcome === "no_reply_recorded")
+        return { at, text: `Another try of ${route}. ${reply.reason ?? ""}` };
+      const words = replyInWords(reply);
+      const isReply = reply.replyCode !== null;
+      const failedTry =
+        outcome === "failure" ? { route, words, isReply } : undefined;
+      if (!isReply)
+        return {
+          at,
+          text: `We tried ${route} again, and it failed: ${words}.`,
+          failedTry,
+        };
+      const next =
+        outcome === "success" ? " The events we held started going out." : "";
       return {
         at,
-        text: `${String(rules.failuresInARowBeforePause)} failed tries in a row. We paused ${route} and started holding its events.`,
+        text: `We tried ${route} again. The app's reply: ${words}.${next}`,
+        failedTry,
       };
-    // Its reason says whether it went out at all.
-    if (outcome === "no_reply_recorded")
-      return { at, text: `Another try of ${route}. ${reply.reason ?? ""}` };
-    const words = replyInWords(reply);
-    if (reply.replyCode === null)
-      return { at, text: `We tried ${route} again, and it failed: ${words}.` };
-    const next =
-      outcome === "success" ? " The events we held started going out." : "";
-    return {
-      at,
-      text: `We tried ${route} again. The app's reply: ${words}.${next}`,
-    };
-  });
+    },
+  );
   for (const { startedAt, checkingStoppedAt, route } of pauses)
     for (const at of checkingStoppedAt)
       steps.push({

@@ -1,0 +1,193 @@
+import type { findOutagePanel } from "database/outage-panel";
+import { cn } from "cn";
+import Link from "next/link";
+import type { ComponentProps } from "react";
+import { buttonVariants } from "@/components/ui/button";
+import {
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
+import { tryAppNow } from "@/lib/actions";
+import { SHOWN_AT_A_TIME } from "@/lib/events-address";
+import { homeHref } from "@/lib/home-address";
+import { when } from "@/lib/when";
+import { LinkSpinner } from "./link-spinner";
+import { ResendSelected } from "./resend-selected";
+import { SidePanel } from "./side-panel";
+import { StateWord } from "./state-word";
+import { TryNowButton } from "./try-now-button";
+
+type Outage = NonNullable<Awaited<ReturnType<typeof findOutagePanel>>>;
+
+export function OutagePanel({
+  outage,
+  timeZone,
+  show,
+  tryNow,
+}: {
+  outage: Outage;
+  timeZone: string;
+  show: number;
+  /** Only while the app fails and we still try. */
+  tryNow:
+    | Pick<ComponentProps<typeof TryNowButton>, "isBeingTried" | "lastReplyAt">
+    | undefined;
+}) {
+  const { id, app, recoveredAt, events, customers, stuck, resendable } = outage;
+  const left = outage.waited - events.length;
+  return (
+    <SidePanel closeHref={homeHref()}>
+      <SheetHeader className="pr-12">
+        <SheetTitle className="break-words">{outage.title}</SheetTitle>
+        <SheetDescription className="break-words">
+          {outage.summary} {outage.message}
+        </SheetDescription>
+      </SheetHeader>
+      <div className="space-y-5 px-4 pb-28">
+        <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {recoveredAt ? (
+            <Stat label="Waited" value={outage.waited} />
+          ) : (
+            <Stat
+              label="Waiting"
+              value={outage.waiting}
+              className="text-warn"
+            />
+          )}
+          <Stat label="Delivered" value={outage.delivered} />
+          <Stat
+            label="Stuck"
+            value={stuck}
+            className={outage.stillStuck > 0 ? "text-trouble" : undefined}
+          />
+          <Stat
+            label="Customers"
+            value={
+              customers.eventsWithNoEmail === 0
+                ? customers.known
+                : customers.known === 0
+                  ? "Unknown"
+                  : `${customers.known.toLocaleString("en-IN")}+`
+            }
+          />
+        </dl>
+        <div className="space-y-1 break-words">
+          <p>{customers.sentence}</p>
+          {outage.lastReply && (
+            <p>Last reply from the app: {outage.lastReply}.</p>
+          )}
+        </div>
+        <div className="flex flex-wrap gap-2 empty:hidden">
+          {resendable.length > 0 && (
+            <ResendSelected
+              number={resendable.length}
+              selection={{
+                filters: { state: "stuck", appId: app.id },
+                eventIds: resendable,
+              }}
+              size="default"
+            >
+              Re-send {resendable.length.toLocaleString("en-IN")} stuck
+            </ResendSelected>
+          )}
+          {tryNow && (
+            <TryNowButton
+              isBeingTried={tryNow.isBeingTried}
+              lastReplyAt={tryNow.lastReplyAt}
+              size="default"
+              action={tryAppNow.bind(null, app.id)}
+            />
+          )}
+        </div>
+        <ol className="max-h-[32rem] space-y-1.5 overflow-y-auto border-l pl-3">
+          {outage.steps.map(({ at, text }, index) => (
+            <li
+              key={index}
+              className="grid grid-cols-[4.25rem_minmax(0,1fr)] gap-x-2"
+            >
+              <time
+                dateTime={at.toISOString()}
+                className="pt-0.5 font-mono text-xs text-muted-foreground"
+              >
+                {when(at, timeZone, true)}
+              </time>
+              <span className="break-words">{text}</span>
+            </li>
+          ))}
+        </ol>
+        <section>
+          <h3 className="mb-1 font-medium">Events</h3>
+          <ul className="divide-y border-y text-xs">
+            {events.map((event) => (
+              <li key={event.id}>
+                <Link
+                  href={homeHref({ outage: id, show, event: event.id })}
+                  prefetch={false}
+                  scroll={false}
+                  className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-0.5 py-1.5 hover:bg-muted/50 sm:grid-cols-[auto_minmax(0,1fr)_minmax(0,10rem)_auto]"
+                >
+                  <time
+                    dateTime={event.receivedAt.toISOString()}
+                    className="order-last text-right font-mono text-muted-foreground sm:order-none"
+                  >
+                    {when(event.receivedAt, timeZone)}
+                  </time>
+                  <span className="truncate">{event.title ?? "Event"}</span>
+                  <span className="order-3 truncate text-muted-foreground sm:order-none">
+                    {event.customer}
+                  </span>
+                  <span className="text-right">
+                    <StateWord
+                      state={event.delivery.state}
+                      isSendingAgain={
+                        event.delivery.state === "waiting" &&
+                        recoveredAt !== null
+                      }
+                    />
+                  </span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+          {left > 0 && (
+            <Link
+              href={homeHref({ outage: id, show: show + SHOWN_AT_A_TIME })}
+              replace
+              prefetch={false}
+              scroll={false}
+              className={cn(
+                buttonVariants({ variant: "outline", size: "sm" }),
+                "mt-3",
+              )}
+            >
+              {left > SHOWN_AT_A_TIME
+                ? `Show ${String(SHOWN_AT_A_TIME)} older of the ${left.toLocaleString("en-IN")} left`
+                : `Show the ${String(left)} older`}
+              <LinkSpinner />
+            </Link>
+          )}
+        </section>
+      </div>
+    </SidePanel>
+  );
+}
+
+function Stat({
+  label,
+  value,
+  className,
+}: {
+  label: string;
+  value: number | string;
+  className?: string | undefined;
+}) {
+  return (
+    <div className="rounded-md border px-3 py-2">
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className={cn("text-lg font-semibold tabular-nums", className)}>
+        {value.toLocaleString("en-IN")}
+      </dd>
+    </div>
+  );
+}

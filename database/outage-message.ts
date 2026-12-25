@@ -9,19 +9,23 @@ import { atClock, count, time } from "./words.ts";
 
 type App = Prisma.AppGetPayload<{ include: { account: true } }>;
 
-/** When the "failing" message of an open outage goes out, or that it did. Empty when none is on its way. */
-export async function tellNextMessage(
+/** When the "failing" message of an open outage goes out, or that it is out. No words when none is on its way. */
+export async function findNextMessage(
   prisma: PrismaClient,
   outage: Outage,
   app: App,
   timeZone: string | null,
 ) {
-  if (!outage.waitsFrom || app.pausedByOwnerAt) return "";
+  if (!outage.waitsFrom || app.pausedByOwnerAt)
+    return { isOut: false, words: "" };
   const sent = await prisma.message.findUnique({
     where: { id: outageMessageId("failing", outage) },
   });
   if (sent)
-    return `${sent.outcome === "emailed" ? "We emailed you" : "We posted a message here"} ${atClock(sent.createdAt, timeZone)}.`;
+    return {
+      isOut: true,
+      words: `${sent.outcome === "emailed" ? "We emailed you" : "We posted a message here"} ${atClock(sent.createdAt, timeZone)}.`,
+    };
   const dueAt = failingMessageDueAt(app, outage.waitsFrom);
   const { startsAgainAt } = await countEmails(
     prisma,
@@ -31,9 +35,11 @@ export async function tellNextMessage(
   const isEmailed =
     app.account.hasRealInbox && (!startsAgainAt || startsAgainAt <= dueAt);
   const goesOut = isEmailed ? "email you" : "post a message here";
-  return dueAt.getTime() > Date.now()
-    ? `If it is still failing at ${time(dueAt, timeZone)}, we will ${goesOut}.`
-    : `We will ${goesOut} in a moment.`;
+  const words =
+    dueAt.getTime() > Date.now()
+      ? `If it is still failing at ${time(dueAt, timeZone)}, we will ${goesOut}.`
+      : `We will ${goesOut} in a moment.`;
+  return { isOut: false, words };
 }
 
 /** Whether the owner was emailed about an outage, or why not. Empty while there is nothing to say yet. */
@@ -71,7 +77,7 @@ export async function tellMessage(
     }
   }
   if (!outage.recoveredAt)
-    return tellNextMessage(prisma, outage, app, timeZone);
+    return (await findNextMessage(prisma, outage, app, timeZone)).words;
   if (!outage.endedAt) return "";
   const dueAt = failingMessageDueAt(app, outage.waitsFrom ?? outage.pausedAt);
   const none = "No email was sent about it";
