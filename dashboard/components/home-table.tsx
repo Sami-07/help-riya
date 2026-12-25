@@ -66,8 +66,9 @@ export function HomeTable({
         </ul>
       </div>
       <p className="text-sm text-muted-foreground">
-        Counts the events that arrived in these 24 hours. Older ones that still
-        wait are not in it.
+        Arrived, Delivered and Waiting count the events of these 24 hours, so an
+        older one can still be waiting. Stuck counts every stuck event, however
+        old.
       </p>
       <div className="@container rounded-lg border text-sm">
         <div className={cn(ROW, "border-b py-2 text-xs text-muted-foreground")}>
@@ -170,6 +171,10 @@ function statusOf({ id, state }: App, home: Home): Status {
 }
 
 function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
+  // Each row has all the pauses of its app.
+  const pausesOver = (app.rows[0]?.parts ?? []).filter(
+    ({ kind, endedAt }) => kind === "paused_by_owner" && endedAt,
+  );
   return (
     <div className="border-b last:border-b-0">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 bg-muted/40 px-3 py-2">
@@ -177,6 +182,7 @@ function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
           <StatusDot status={status} />
           <Link
             href={`/apps/${app.id}`}
+            prefetch={false}
             title={app.name}
             className="truncate font-semibold hover:underline"
           >
@@ -198,6 +204,15 @@ function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
           {app.url}
         </span>
       </div>
+      {/* A phone has no pointer to hover the parts with, and their click opens the events. */}
+      {pausesOver.map((part) => (
+        <p
+          key={part.startedAt.getTime()}
+          className="px-3 pt-2 text-xs text-muted-foreground @min-[52rem]:hidden"
+        >
+          Paused by you {timesOf(part, day)}
+        </p>
+      ))}
       {app.rows.map((row) => (
         <SenderRow key={row.sender.id} app={app} row={row} day={day} />
       ))}
@@ -213,22 +228,32 @@ function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
 function SenderRow({ app, row, day }: { app: App; row: Row; day: Day }) {
   const { sender, parts, arrived, delivered, waiting, stuck, lastReply } = row;
   const href = eventsHref({ app: app.id, sender: sender.id });
-  const reply =
-    lastReply &&
-    `${replyInWords(lastReply)}, ${clock(lastReply.finishedAt, day.timeZone)}`;
+  const reply = lastReply && (
+    <>
+      <span className="truncate">{replyInWords(lastReply)}</span>
+      <span className="shrink-0">
+        , {clock(lastReply.finishedAt, day.timeZone)}
+      </span>
+    </>
+  );
   return (
     <div className={cn(ROW, "relative gap-y-1.5 py-2 hover:bg-muted/30")}>
       <div className="flex min-w-0 items-center gap-1">
-        <Link href={href} className="truncate after:absolute after:inset-0">
+        <Link
+          href={href}
+          prefetch={false}
+          className="truncate after:absolute after:inset-0"
+        >
           {sender.name}
         </Link>
         <Arrow className="@min-[52rem]:hidden" />
       </div>
       <div className="pointer-events-none relative h-5 overflow-hidden rounded-sm bg-track">
-        {parts.map((part) => (
+        {parts.map((part, index) => (
           <Mark
             key={`${part.kind} ${String(part.startedAt.getTime())}`}
             part={part}
+            next={parts[index + 1]}
             day={day}
             rowHref={href}
           />
@@ -249,7 +274,7 @@ function SenderRow({ app, row, day }: { app: App; row: Row; day: Day }) {
         {count(stuck)}
       </Cell>
       <div className="hidden items-center gap-1 text-xs text-muted-foreground @min-[52rem]:flex">
-        <span className="truncate">{reply}</span>
+        <span className="flex min-w-0">{reply}</span>
         <Arrow />
       </div>
       <div className="text-xs text-muted-foreground @min-[52rem]:hidden">
@@ -263,7 +288,12 @@ function SenderRow({ app, row, day }: { app: App; row: Row; day: Day }) {
             {count(stuck)} stuck
           </span>
         </p>
-        {reply && <p className="truncate">Last reply: {reply}</p>}
+        {reply && (
+          <p className="flex">
+            <span className="shrink-0 whitespace-pre">Last reply: </span>
+            {reply}
+          </p>
+        )}
       </div>
     </div>
   );
@@ -283,24 +313,30 @@ function Arrow({ className }: { className?: string }) {
   );
 }
 
-/** A stretch of the bar that was not delivering. It is wide enough to hit, however short the stretch was. */
+const timesOf = ({ startedAt, endedAt }: Part, { timeZone }: Day) =>
+  endedAt
+    ? fromTo(startedAt, endedAt, timeZone)
+    : `${clock(startedAt, timeZone)} to now`;
+
+/** A stretch of the bar that was not delivering. A short one is drawn 3 px wide, but never up to the next one. */
 function Mark({
   part,
+  next,
   day,
   rowHref,
 }: {
   part: Part;
+  next: Part | undefined;
   day: Day;
   rowHref: string;
 }) {
   const { startedAt, endedAt } = part;
   const from = placeOf(startedAt, day);
   const width = placeOf(endedAt ?? day.to, day) - from;
+  const untilNext = next ? placeOf(next.startedAt, day) - from : 100;
   const isFailure = part.kind === "failing";
   const title = isFailure ? "Every delivery failed" : "Paused by you";
-  const times = endedAt
-    ? fromTo(startedAt, endedAt, day.timeZone)
-    : `${clock(startedAt, day.timeZone)} to now`;
+  const times = timesOf(part, day);
   const lasted = howLong((endedAt ?? day.to).getTime() - startedAt.getTime());
   return (
     <Tooltip>
@@ -308,14 +344,17 @@ function Mark({
         render={
           <Link
             href={isFailure ? homeHref({ outage: part.outageId }) : rowHref}
+            prefetch={false}
+            // Only the panel of an outage opens on this page.
+            scroll={!isFailure}
             aria-label={`${title}, ${times}, ${lasted}`}
             className={cn(
-              "pointer-events-auto absolute inset-y-0 [--least:0.25rem] @min-[52rem]:[--least:0.5rem]",
-              isFailure ? "z-10 bg-warn hover:brightness-110" : HATCHED,
+              "pointer-events-auto absolute inset-y-0 before:absolute before:-inset-x-0.5 before:inset-y-0",
+              isFailure ? "bg-warn hover:brightness-110" : HATCHED,
             )}
             style={{
-              left: `min(${String(from)}%, 100% - var(--least))`,
-              width: `max(${String(width)}%, var(--least))`,
+              left: `min(${String(from)}%, 100% - 3px)`,
+              width: `max(1px, min(max(${String(width)}%, 3px), ${String(untilNext)}% - 2px))`,
             }}
           />
         }

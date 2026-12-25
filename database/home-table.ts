@@ -14,7 +14,7 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
   const from = new Date(to.getTime() - DAY_MS);
   const inTheDay = { OR: [{ endedAt: null }, { endedAt: { gt: from } }] };
   const stretch = { startedAt: true, endedAt: true };
-  const [apps, counts, lastReplies] = await Promise.all([
+  const [apps, counts, stuckEvents, lastReplies] = await Promise.all([
     prisma.app.findMany({
       where: { accountId },
       orderBy: { id: "asc" },
@@ -53,6 +53,7 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
       },
     }),
     countDeliveries(prisma, accountId, from),
+    countStuck(prisma, accountId),
     findLastReplies(prisma, accountId),
   ]);
   return {
@@ -76,7 +77,6 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
               arrived = 0,
               delivered = 0,
               waiting = 0,
-              stuck = 0,
             } = counts.find((one) => one.routeId === routeId) ?? {};
             return {
               sender,
@@ -84,7 +84,8 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
               arrived,
               delivered,
               waiting,
-              stuck,
+              /** Also the ones that arrived before the 24 hours: they need her until she acts. */
+              stuck: stuckEvents.get(routeId) ?? 0,
               /** The newest one, also when it is older than the 24 hours. */
               lastReply: lastReplies.get(routeId) ?? null,
             };
@@ -139,19 +140,26 @@ function countDeliveries(prisma: PrismaClient, accountId: string, from: Date) {
       arrived: number;
       delivered: number;
       waiting: number;
-      stuck: number;
     }[]
   >`
     select delivery."routeId", count(*)::int as arrived,
       count(*) filter (where delivery.state = 'delivered')::int as delivered,
-      count(*) filter (where delivery.state = 'waiting')::int as waiting,
-      count(*) filter (where delivery.state = 'stuck')::int as stuck
+      count(*) filter (where delivery.state = 'waiting')::int as waiting
     from "Event" event
     cross join lateral (
       select "routeId", state from "Delivery" where "eventId" = event.id and state <> 'not_sent' offset 0
     ) delivery
     where event."accountId" = ${accountId}::uuid and event."receivedAt" >= ${from}
     group by delivery."routeId"`;
+}
+
+async function countStuck(prisma: PrismaClient, accountId: string) {
+  const counts = await prisma.$queryRaw<{ routeId: string; stuck: number }[]>`
+    select route.id as "routeId",
+      (select count(*) from "Delivery" where "routeId" = route.id and state = 'stuck')::int as stuck
+    from "App" app join "Route" route on route."appId" = app.id
+    where app."accountId" = ${accountId}::uuid and route."isOn"`;
+  return new Map(counts.map(({ routeId, stuck }) => [routeId, stuck]));
 }
 
 async function findLastReplies(prisma: PrismaClient, accountId: string) {

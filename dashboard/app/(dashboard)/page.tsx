@@ -32,7 +32,11 @@ export default keepLastGood(async function Home({
   const timeZone = savedTimeZone ?? "UTC";
   const [home, table, outage, event] = await Promise.all([
     findHome(prisma, accountId, timeZone),
-    findHomeTable(prisma, accountId),
+    // Home does not go away because the table could not be read.
+    findHomeTable(prisma, accountId).catch((error: unknown) => {
+      console.error("The table on Home could not be read:", error);
+      return null;
+    }),
     outageId
       ? findOutagePanel(prisma, accountId, outageId, timeZone, show)
       : null,
@@ -60,7 +64,13 @@ export default keepLastGood(async function Home({
       )}
       <div className="mt-10 space-y-8">
         <HomeRows home={home} timeZone={timeZone} />
-        <HomeTable table={table} home={home} timeZone={timeZone} />
+        {table ? (
+          <HomeTable table={table} home={home} timeZone={timeZone} />
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            The last 24 hours of your apps could not be read just now.
+          </p>
+        )}
       </div>
       {outage && !event && (
         <OutagePanel
