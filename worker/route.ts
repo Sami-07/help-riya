@@ -110,6 +110,12 @@ export async function pause(
     await boss.deleteJob(DELIVERY_QUEUE, route.jobId, { db: fromPrisma(tx) });
   const pausedAt = new Date();
   const outage = await openOrJoinOutage(tx, route, firstFailedAt, pausedAt);
+  // Empty in a new outage, and after a Resume that followed "we have stopped trying".
+  if (!outage.waitsFrom)
+    await tx.outage.update({
+      where: { id: outage.id },
+      data: { waitsFrom: pausedAt },
+    });
   const paused = await tx.route.update({
     where: { id: route.id },
     data: {
