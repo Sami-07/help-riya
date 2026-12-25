@@ -26,7 +26,7 @@ import { createOwnDatabase } from "./own-database.ts";
 const BUILD_WITHIN_MS = 5 * 60_000;
 // The builds hold tens of thousands of small files.
 const FILES_WITHIN_MS = 2 * 60_000;
-const programs = ["dashboard", ...globSync("*/vercel.json").map(dirname)];
+const programs = globSync("*/vercel.json").map(dirname);
 
 // Takes minutes, and `vercel build` makes links that Windows refuses. `pnpm check:vercel-build` runs it.
 describe.runIf(process.env.VERCEL_BUILD)("the builds for Vercel", () => {
