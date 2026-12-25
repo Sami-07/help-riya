@@ -209,7 +209,7 @@ test("an event that keeps failing gets 5 tries at the set gaps and is Stuck, the
   expect(requests).toHaveLength(5);
   secondsBetweenTries.forEach((gap, index) => {
     const waited = (requests[index + 1]?.at ?? 0) - (requests[index]?.at ?? 0);
-    expect(waited).toBeGreaterThanOrEqual(gap * 1000 - CLOCK_SLACK_MS);
+    expect(waited).toBeGreaterThanOrEqual(gap * 1000 - 250);
     expect(waited).toBeLessThan(gap * 1000 + 500 + CLOCK_SLACK_MS);
   });
   const [bad, ...good] = (await events()).map(
@@ -704,7 +704,7 @@ test("a slow app with 100 events waiting does not hold up a healthy one", async 
       receivedAt.getTime(),
   );
   console.log(`Healthy app, longest wait ${String(Math.max(...waits))} ms`);
-  expect(Math.max(...waits)).toBeLessThan(500);
+  expect(Math.max(...waits)).toBeLessThan(500 + CLOCK_SLACK_MS);
 
   await toSlow.finished();
   expect(slow.requests).toHaveLength(100);

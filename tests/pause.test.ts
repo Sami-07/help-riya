@@ -73,8 +73,8 @@ test("the checks of a paused route go round the held deliveries and use up none 
     .slice(4, 8)
     .map(({ at }, index) => at - (app.requests[index + 3]?.at ?? 0));
   for (const gap of gaps) {
-    expect(gap).toBeGreaterThan(1_000 - CLOCK_SLACK_MS);
-    expect(gap).toBeLessThan(2_000);
+    expect(gap).toBeGreaterThan(750);
+    expect(gap).toBeLessThan(1_500 + CLOCK_SLACK_MS);
   }
   const deliveries = (await events()).map(({ deliveries: [one] }) => one);
   expect(deliveries.map((one) => one?.triesLeft)).toEqual([2, 5, 5]);
@@ -111,9 +111,9 @@ test("the checks come less often after a while, and then stop with no job left",
   const often = waits.filter((wait) => wait < 2_500);
   const later = waits.slice(often.length);
   expect(often.length).toBeGreaterThanOrEqual(2);
-  expect(Math.min(...often)).toBeGreaterThan(1_000 - CLOCK_SLACK_MS);
+  expect(Math.min(...often)).toBeGreaterThan(750);
   expect(later.length).toBeGreaterThanOrEqual(1);
-  expect(Math.min(...later)).toBeGreaterThan(4_000 - CLOCK_SLACK_MS);
+  expect(Math.min(...later)).toBeGreaterThan(3_750);
   expect(checks.at(-1)).toBeLessThan(9_000 + CLOCK_SLACK_MS);
 
   await post();
@@ -384,7 +384,7 @@ test("an app that is failing and paused does not delay or fail the same events a
       receivedAt.getTime()
     );
   });
-  expect(Math.max(...waits)).toBeLessThan(500);
+  expect(Math.max(...waits)).toBeLessThan(500 + CLOCK_SLACK_MS);
 });
 
 test("events of one sender getting through do not stop the route of another from being paused", async () => {

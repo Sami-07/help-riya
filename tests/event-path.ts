@@ -48,8 +48,8 @@ afterAll(async () => {
   await pool.end();
 });
 
-// Postgres times the gaps, and its clock in Docker was seen to jump by 445 ms against the clock of this machine.
-export const CLOCK_SLACK_MS = 600;
+// Postgres times the gaps. On Docker for Windows its clock runs fast and jumps back by up to 800 ms every 29 seconds.
+export const CLOCK_SLACK_MS = 800;
 
 /** An account with one sender whose events go to each of the given URLs. */
 export async function sendTo(urls: string[], kind: SenderKind = "stripe") {
