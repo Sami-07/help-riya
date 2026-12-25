@@ -309,20 +309,34 @@ function SenderRow({ app, row, day }: { app: App; row: Row; day: Day }) {
         </Link>
         <Arrow className="@min-[60rem]:hidden" />
       </div>
-      {/* Each piece is as wide as its time. The least widths keep a short mark visible and apart from the next one, and
-      are small enough that the marks of many short failures still stand at their own times. */}
+      {/* Each piece is as wide as its time. The least widths keep a short mark visible and apart from the next one.
+      What a mark gets more than its time comes from the green after it, so the other marks stay at their own times. */}
       <div className="pointer-events-none relative flex h-5 overflow-hidden rounded-sm">
-        {cutBar(parts, day).map(({ ms, part }, index) =>
-          part ? (
-            <Mark key={index} part={part} ms={ms} day={day} rowHref={href} />
-          ) : (
-            <div
-              key={index}
-              className="min-w-px basis-0 bg-track first:min-w-0 last:min-w-0"
-              style={{ flexGrow: ms }}
-            />
-          ),
-        )}
+        {cutBar(parts, day).map((group, index) => (
+          <div
+            key={index}
+            className="group/run flex basis-0"
+            style={{ flexGrow: group.reduce((sum, { ms }) => sum + ms, 0) }}
+          >
+            {group.map(({ ms, part }, index) =>
+              part ? (
+                <Mark
+                  key={index}
+                  part={part}
+                  ms={ms}
+                  day={day}
+                  rowHref={href}
+                />
+              ) : (
+                <div
+                  key={index}
+                  className="min-w-px basis-0 bg-track group-last/run:min-w-0"
+                  style={{ flexGrow: ms }}
+                />
+              ),
+            )}
+          </div>
+        ))}
       </div>
       <Cell>{count(arrived)}</Cell>
       <Cell>{count(delivered)}</Cell>
