@@ -1,5 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { addApp, addSender, addTestApp, createAccount } from "database/account";
+import {
+  addApp,
+  addSender,
+  addTestApp,
+  changeApp,
+  createAccount,
+  findSendersAndApps,
+} from "database/account";
 import { createPrisma, type SenderKind } from "database/client";
 import { findEvent } from "database/event";
 import { rules } from "database/rules";
@@ -159,6 +166,56 @@ test("a new test app has its own address, starts on Working and gets the events 
     total: 1,
     newest: [{ eventId: "evt_1", timesReceived: 1 }],
   });
+});
+
+test("the list of apps tells a test app from an app with its own URL, and shows its switch", async () => {
+  const { account, app } = await setUp();
+  const orders = await addApp(prisma, {
+    accountId: account.id,
+    name: "Orders app",
+    url: "https://orders.shop.in",
+  });
+  await setTestAppSwitch(prisma, account.id, app.id, "too_slow");
+
+  const { apps } = await findSendersAndApps(prisma, account.id);
+  expect(apps).toMatchObject([
+    {
+      id: app.id,
+      kind: "test_app",
+      testAppSwitch: "too_slow",
+      minutesBeforeFailingMessage: 1,
+    },
+    {
+      id: orders.id,
+      kind: "own_url",
+      testAppSwitch: null,
+      minutesBeforeFailingMessage: 30,
+    },
+  ]);
+});
+
+test("a test app gets no events of a sender that was unticked", async () => {
+  const { account, sender, post, receipts, deliveries } = await setUp();
+  const unticked = await addTestApp(
+    prisma,
+    { accountId: account.id, name: "Test app 2" },
+    hosted.url,
+    [sender.id],
+  );
+  await runWorker();
+  await post();
+  await until(async () => (await deliveries())[0]?.state === "delivered");
+
+  expect(await deliveries(unticked.id)).toEqual([]);
+  expect((await receipts(unticked.id)).total).toBe(0);
+});
+
+test("a renamed test app keeps its address", async () => {
+  const { account, app } = await setUp();
+  await changeApp(prisma, account.id, app.id, { name: "Orders, pretend" });
+
+  const { apps } = await findSendersAndApps(prisma, account.id);
+  expect(apps).toMatchObject([{ name: "Orders, pretend", url: app.url }]);
 });
 
 test("on Slow the event is still Delivered, after about 5 seconds", async () => {
