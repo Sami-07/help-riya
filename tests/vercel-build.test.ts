@@ -1,4 +1,9 @@
-import { execFileSync, execSync, spawn } from "node:child_process";
+import {
+  type ChildProcess,
+  execFileSync,
+  execSync,
+  spawn,
+} from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -11,8 +16,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { addSender, createAccount } from "database/account";
+import { addSender, addTestApp, createAccount } from "database/account";
 import { createPrisma, type SenderKind } from "database/client";
+import { setTestAppSwitch } from "database/test-app";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createOwnDatabase } from "./own-database.ts";
@@ -27,15 +33,28 @@ describe.runIf(process.env.VERCEL_BUILD)("the builds for Vercel", () => {
   const folder = join(tmpdir(), `catchup-vercel-build-${randomUUID()}`);
   const repo = join(folder, "repo");
   let databaseUrl: string;
+  let pool: pg.Pool;
+  let prisma: ReturnType<typeof createPrisma>;
+  let accountId: string;
 
   beforeAll(async () => {
     databaseUrl = await createOwnDatabase();
+    pool = new pg.Pool({ connectionString: databaseUrl });
+    prisma = createPrisma(pool);
+    const account = await createAccount(prisma, {
+      clerkUserId: `user_${randomUUID()}`,
+      email: "riya@shop.in",
+      hasRealInbox: true,
+    });
+    accountId = account.id;
     // What is committed, without `.env`.
     execFileSync("git", ["clone", "--quiet", ".", repo], { stdio: "inherit" });
     mkdirSync(join(repo, ".vercel"));
   }, FILES_WITHIN_MS);
 
-  afterAll(() => {
+  afterAll(async () => {
+    await prisma.$disconnect();
+    await pool.end();
     rmSync(folder, { recursive: true });
   }, FILES_WITHIN_MS);
 
@@ -97,49 +116,47 @@ describe.runIf(process.env.VERCEL_BUILD)("the builds for Vercel", () => {
     });
   });
 
-  describe("the built receiver", () => {
+  /** Starts the build before the tests of its block, and returns what asks it. */
+  function start(program: string) {
     let url: string;
-    let stop: () => void;
+    let child: ChildProcess;
 
     beforeAll(async () => {
-      const child = spawn(
+      child = spawn(
         process.execPath,
-        ["tests/serve-built.ts", join(folder, "receiver")],
+        ["tests/serve-built.ts", join(folder, program)],
         {
           env: { ...process.env, DATABASE_URL: databaseUrl },
           stdio: ["ignore", "pipe", "inherit"],
         },
       );
-      stop = () => child.kill();
+      if (!child.stdout) throw new Error("The child has no output");
       url = await Promise.race([
         once(child.stdout, "data").then(([line]: unknown[]) =>
           String(line).trim(),
         ),
         once(child, "exit").then(() => {
-          throw new Error("The built receiver did not start");
+          throw new Error(`The built ${program} did not start`);
         }),
       ]);
     });
 
     afterAll(() => {
-      stop();
+      child.kill();
     });
 
-    async function answer(path: string, init?: RequestInit) {
+    return async (path: string, init?: RequestInit) => {
       const response = await fetch(url + path, init);
       return [response.status, await response.text()];
-    }
+    };
+  }
+
+  describe("the built receiver", () => {
+    const ask = start("receiver");
 
     test.each<SenderKind>(["stripe", "shopify", "github", "other"])(
       "saves an event of %s",
       async (kind) => {
-        const pool = new pg.Pool({ connectionString: databaseUrl });
-        const prisma = createPrisma(pool);
-        const { id: accountId } = await createAccount(prisma, {
-          clerkUserId: `user_${randomUUID()}`,
-          email: "riya@shop.in",
-          hasRealInbox: true,
-        });
         const sender = await addSender(prisma, {
           accountId,
           kind,
@@ -147,37 +164,76 @@ describe.runIf(process.env.VERCEL_BUILD)("the builds for Vercel", () => {
         });
         const body = `{"from": "${kind}",  "city": "Hyderabād"}`;
         expect(
-          await answer(`/${kind}/${sender.token}`, { method: "POST", body }),
+          await ask(`/${kind}/${sender.token}`, { method: "POST", body }),
         ).toEqual([200, "Received"]);
         const [event] = await prisma.event.findMany({
           where: { senderId: sender.id },
         });
         expect(Buffer.from(event?.body ?? []).toString()).toBe(body);
-        await prisma.$disconnect();
-        await pool.end();
       },
     );
 
     test("refuses an unknown token", async () => {
       expect(
-        await answer("/stripe/unknown", { method: "POST", body: "{}" }),
+        await ask("/stripe/unknown", { method: "POST", body: "{}" }),
       ).toEqual([404, "There is no such receiving URL."]);
     });
 
     test("refuses a GET", async () => {
-      expect(await answer("/stripe/unknown")).toEqual([
+      expect(await ask("/stripe/unknown")).toEqual([
         405,
         "This URL only accepts events.",
       ]);
     });
 
     test("refuses an event that Catchup sent itself", async () => {
-      const [status] = await answer("/stripe/unknown", {
+      const [status] = await ask("/stripe/unknown", {
         method: "POST",
         body: "{}",
         headers: { "Catchup-Event-Id": "1" },
       });
       expect(status).toBe(508);
+    });
+  });
+
+  describe("the built test app", () => {
+    const ask = start("test-app");
+    const event = {
+      method: "POST",
+      body: "{}",
+      headers: { "Catchup-Event-Id": randomUUID() },
+    };
+
+    test("answers as its switch says, and writes the event down", async () => {
+      const { id, url } = await addTestApp(
+        prisma,
+        { accountId, name: "Test app" },
+        "http://127.0.0.1",
+      );
+      const { pathname } = new URL(url);
+      expect(await ask(pathname, event)).toEqual([200, "OK"]);
+      await setTestAppSwitch(prisma, accountId, id, "failing");
+      expect(await ask(pathname, event)).toEqual([
+        500,
+        "This test app is switched to Failing.",
+      ]);
+      expect(
+        await prisma.testAppReceipt.findMany({ where: { appId: id } }),
+      ).toMatchObject([{ timesReceived: 2 }]);
+    });
+
+    test("refuses an unknown token", async () => {
+      expect(await ask("/unknown", event)).toEqual([
+        404,
+        "There is no such test app.",
+      ]);
+    });
+
+    test("refuses a GET", async () => {
+      expect(await ask("/unknown")).toEqual([
+        405,
+        "This URL only accepts events.",
+      ]);
     });
   });
 });
