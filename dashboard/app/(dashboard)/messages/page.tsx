@@ -92,6 +92,8 @@ function Message({
   // The last one is the text of the link to the app.
   const toApp = { text: paragraphs.pop(), href: `/apps/${app.id}` };
   const parts = paragraphs.map((text) => splitAtLinks(text, app.id));
+  const detail = detailOf(kind, subject, paragraphs);
+  const toDo = paragraphs.find((text) => TO_DO.some((one) => one.test(text)));
   const toStuck = parts.flat().find(({ href }) => href)?.href;
   return (
     <li className="grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-4 gap-y-2 px-4 py-3.5 sm:grid-cols-[7.5rem_minmax(0,1fr)_auto]">
@@ -105,8 +107,11 @@ function Message({
       <div className="col-span-2 min-w-0 space-y-1 break-words sm:col-span-1">
         <h2 className="font-medium">{subject}</h2>
         <p className="text-muted-foreground">
-          <TimesInMono>{detailOf(kind, subject, paragraphs)}</TimesInMono>
+          <TimesInMono>{detail}</TimesInMono>
         </p>
+        {toDo && toDo !== detail && (
+          <p className="text-muted-foreground">{toDo}</p>
+        )}
         <p>
           <Link href={toStuck ?? toApp.href} className={LINK}>
             {toStuck ? "See the stuck events" : toApp.text}
@@ -153,21 +158,28 @@ const LINK = "underline underline-offset-4";
 const ON_ITS_WAY = "Email on its way";
 const STILL_PAUSED = " and it is still paused";
 
+/** The paragraphs that ask the owner to do something, as the worker writes them. The other kinds ask in their first one. */
+const TO_DO = [
+  /^We have stopped trying .+\. (Its|Their) events are saved\. Press Resume when the app is fixed\.$/,
+  /^(The|Each) stuck event failed \d+ times and we stopped trying\. Re-send (it|them) in Catchup when the app is ready\.$/,
+  /^The (event is|events are) saved\. Re-send (it|them) in Catchup when the app is ready\.$/,
+];
+
 /** What the message tells first, without what its subject says already. */
 function detailOf(kind: MessageKind, subject: string, paragraphs: string[]) {
   // The first one of these repeats the subject, and the next one has the app's last reply.
   const text = paragraphs[kind === "stuck_events" ? 1 : 0] ?? "";
   const said = subject.replace(/^\[.*?\] /, "");
-  // The text has the time of the pause in the middle of the subject's words.
-  const end = kind === "paused_by_owner" ? STILL_PAUSED : "";
-  const start = said.slice(0, said.length - end.length);
-  const rest = text.slice(start.length);
-  const endsAt = rest.indexOf(end);
-  if (said !== start + end || !text.startsWith(start) || endsAt < 0)
-    return text;
-  const left = (
-    rest.slice(0, endsAt) + rest.slice(endsAt + end.length)
-  ).replace(/^[,.]? /, "");
+  if (kind === "paused_by_owner") {
+    // The text has the time of the pause in the middle of the subject's words.
+    const start = said.slice(0, -STILL_PAUSED.length);
+    const end = text.indexOf(STILL_PAUSED, start.length);
+    return said.endsWith(STILL_PAUSED) && text.startsWith(start) && end >= 0
+      ? `Paused${text.slice(start.length, end)}${text.slice(end + STILL_PAUSED.length)}`
+      : text;
+  }
+  if (!text.startsWith(said)) return text;
+  const left = text.slice(said.length).replace(/^[,.] /, "");
   return left.charAt(0).toUpperCase() + left.slice(1);
 }
 
