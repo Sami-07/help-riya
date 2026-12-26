@@ -25,7 +25,9 @@ export default keepLastGood(async function MessagesPage({
   );
   const [first, ...others] = messages.map(emailState);
   const trueOfAll =
-    first?.tag && others.every((other) => other?.text === first.text)
+    first &&
+    first.tag !== ON_ITS_WAY &&
+    others.every((other) => other?.text === first.text)
       ? first.text
       : null;
   return (
@@ -90,7 +92,7 @@ function Message({
   // The last one is the text of the link to the app.
   const toApp = { text: paragraphs.pop(), href: `/apps/${app.id}` };
   const parts = paragraphs.map((text) => splitAtLinks(text, app.id));
-  const { text, href } = parts.flat().find(({ href }) => href) ?? toApp;
+  const toStuck = parts.flat().find(({ href }) => href)?.href;
   return (
     <li className="grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-4 gap-y-2 px-4 py-3.5 sm:grid-cols-[7.5rem_minmax(0,1fr)_auto]">
       <StatusWord status={STATUSES[kind]} />
@@ -98,7 +100,7 @@ function Message({
         <time dateTime={createdAt.toISOString()} className="font-mono">
           {when(createdAt, timeZone)}
         </time>
-        {email?.tag && <p>{email.tag}</p>}
+        {email && <p>{email.tag}</p>}
       </div>
       <div className="col-span-2 min-w-0 space-y-1 break-words sm:col-span-1">
         <h2 className="font-medium">{subject}</h2>
@@ -106,8 +108,8 @@ function Message({
           <TimesInMono>{detailOf(kind, subject, paragraphs)}</TimesInMono>
         </p>
         <p>
-          <Link href={href ?? toApp.href} className={LINK}>
-            {text}
+          <Link href={toStuck ?? toApp.href} className={LINK}>
+            {toStuck ? "See the stuck events" : toApp.text}
           </Link>
         </p>
         <details className="group">
@@ -148,16 +150,28 @@ function Message({
 }
 
 const LINK = "underline underline-offset-4";
+const ON_ITS_WAY = "Email on its way";
+const STILL_PAUSED = " and it is still paused";
 
 /** What the message tells first, without what its subject says already. */
 function detailOf(kind: MessageKind, subject: string, paragraphs: string[]) {
   // The first one of these repeats the subject, and the next one has the app's last reply.
   const text = paragraphs[kind === "stuck_events" ? 1 : 0] ?? "";
-  const said = `${subject.replace(/^\[.*?\] /, "")}. `;
-  return text.startsWith(said) ? text.slice(said.length) : text;
+  const said = subject.replace(/^\[.*?\] /, "");
+  // The text has the time of the pause in the middle of the subject's words.
+  const end = kind === "paused_by_owner" ? STILL_PAUSED : "";
+  const start = said.slice(0, said.length - end.length);
+  const rest = text.slice(start.length);
+  const endsAt = rest.indexOf(end);
+  if (said !== start + end || !text.startsWith(start) || endsAt < 0)
+    return text;
+  const left = (
+    rest.slice(0, endsAt) + rest.slice(endsAt + end.length)
+  ).replace(/^[,.]? /, "");
+  return left.charAt(0).toUpperCase() + left.slice(1);
 }
 
-/** What to say about the email of a message, with a tag when there was none. */
+/** What to say about the email of a message, with a short tag for its row. */
 function emailState({ outcome, refusal }: Message) {
   switch (outcome) {
     case "no_real_inbox":
@@ -183,7 +197,7 @@ function emailState({ outcome, refusal }: Message) {
             tag: "Not emailed yet",
             text: `Not emailed yet. Resend, our email service, takes no email from us now: “${refusal}” The email goes out when we have repaired that.`,
           }
-        : { tag: null, text: "The email is on its way." };
+        : { tag: ON_ITS_WAY, text: "The email is on its way." };
     case "emailed":
       return null;
   }

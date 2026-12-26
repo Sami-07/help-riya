@@ -1,7 +1,17 @@
+import { pauseApp, resumeApp } from "database/controls";
+import { openQueue } from "database/open-queue";
 import { rules } from "database/rules";
 import type { ReactNode } from "react";
-import { afterEach, beforeAll, expect, test, vi } from "vitest";
-import { apps, pool, resend, runWorker, sendTo, until } from "./event-path.ts";
+import { afterAll, afterEach, beforeAll, expect, test, vi } from "vitest";
+import {
+  apps,
+  pool,
+  prisma,
+  resend,
+  runWorker,
+  sendTo,
+  until,
+} from "./event-path.ts";
 import { at, lookForMessagesAt } from "./look-for-messages.ts";
 
 const login = vi.hoisted(() => ({ accountId: "" }));
@@ -20,7 +30,12 @@ const { renderToStaticMarkup } = await vi.importActual<{
   renderToStaticMarkup: (page: ReactNode) => string;
 }>("../dashboard/node_modules/react-dom/server.js");
 
+// As the dashboard has it.
+const queue = openQueue(pool, "pgboss");
+afterAll(() => queue.stop());
+
 const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
 const NO_INBOX =
   "Not emailed. This login has no real inbox. Sign up with your own email to get this by email.";
 const LIMIT_REACHED = "Email limit reached for today.";
@@ -85,12 +100,14 @@ async function openAccount(hasRealInbox = true) {
   await runWorker({
     secondsBetweenTries: [0, 0, 0, 0],
     secondsBetweenChecks: 1,
+    secondsBetweenLaterChecks: 1,
   });
   const failingAt = Date.now() + 31 * MINUTE;
   const workingAt = failingAt + 2 * MINUTE;
   const isOpen = async () => (await account.outagesOf(app.url)).open !== null;
   return {
     ...account,
+    failingAt,
     workingAt,
     fails: async () => {
       await account.post();
@@ -176,7 +193,7 @@ test("messages that were not emailed for different reasons each say their own", 
   expect(rows[1]?.opened).toContain(message);
 }, 30_000);
 
-test("the row of a stuck event shows the last reply and links to the app's stuck events", async () => {
+test("the row of a stuck event shows the last reply, and its link names the app's stuck events", async () => {
   const app = apps.add();
   app.answer = () => ({ status: 422, body: "No such order." });
   const owner = await sendTo([app.url]);
@@ -190,11 +207,83 @@ test("the row of a stuck event shows the last reply and links to the app's stuck
   const [message] = await owner.messages();
   expect(rows).toHaveLength(1);
   expect(rows[0]?.short).toMatch(
-    /Stuck.*1 event to Orders app is stuck.*422 Unprocessable Entity, No such order\./,
+    /Stuck.*1 event to Orders app is stuck.*422 Unprocessable Entity, No such order\.See the stuck events$/,
   );
   expect(rows[0]?.links).toEqual([
     `/events?state=stuck&app=${message?.app.id ?? ""}`,
   ]);
   expect(rows[0]?.opened).toContain(message?.body.replaceAll("\n\n", ""));
   expect(text).not.toContain("Not emailed");
+}, 30_000);
+
+test("the rows of an app that still fails and of one we stopped trying do not say again what the subject says", async () => {
+  const owner = await openAccount();
+  await owner.fails();
+  await lookForMessagesAt(owner.failingAt + DAY);
+  // 3 days go by for the checks of the app, and the next one is the last.
+  await pool.query(
+    `update "Route" set "pausedAt" = "pausedAt" - interval '3 days'`,
+  );
+  await until(
+    async () =>
+      (await prisma.route.count({
+        where: { checkingStoppedAt: { not: null } },
+      })) === 1,
+  );
+  await lookForMessagesAt(owner.failingAt + 3 * DAY);
+
+  const { rows } = await openPage(owner.failingAt + 3 * DAY);
+  const messages = await owner.messages();
+  expect(messages.map(({ kind }) => kind)).toEqual([
+    "stopped_trying",
+    "still_failing",
+    "failing",
+  ]);
+  const [stopped, still] = rows;
+  expect(stopped?.short).toMatch(
+    /^Stopped trying.*\[Action needed\] Orders app has failed for 3 days and we have stopped trying1 event is saved\. Press Resume when the app is fixed\.Open Orders app in Catchup$/,
+  );
+  expect(still?.short).toMatch(
+    /^Failing.*\[Action needed\] Orders app is still failingSince \w+ \d\d:\d\d UTC\. 1 event is waiting\.Open Orders app in Catchup$/,
+  );
+  for (const [index, { body }] of messages.entries())
+    expect(rows[index]?.opened).toContain(body.replaceAll("\n\n", ""));
+}, 30_000);
+
+test("the row of an app that its owner paused says since when, and not again that it is paused", async () => {
+  const owner = await sendTo([apps.add().url]);
+  login.accountId = owner.accountId;
+  await runWorker();
+  const { id: appId } = await prisma.app.findFirstOrThrow();
+  await pauseApp(prisma, queue, owner.accountId, appId);
+  await owner.post();
+  const remindedAt = Date.now() + 61 * MINUTE;
+  await lookForMessagesAt(remindedAt);
+
+  const { rows } = await openPage(remindedAt);
+  const [message] = await owner.messages();
+  expect(rows).toHaveLength(1);
+  expect(rows[0]?.short).toMatch(
+    /^Paused by you.*\[Action needed\] You paused Orders app and it is still paused(At|On \w+ at) \d\d:\d\d UTC\. 1 event is waiting\. Press Resume to send it\.Open Orders app in Catchup$/,
+  );
+  expect(rows[0]?.opened).toContain(message?.body.replaceAll("\n\n", ""));
+  await resumeApp(prisma, queue, owner.accountId, appId);
+  await owner.finished();
+}, 30_000);
+
+test("a row says that its email is on its way until it has gone out", async () => {
+  const owner = await openAccount();
+  resend.answer = () => ({ status: 503, body: {} });
+  await owner.fails();
+  const waiting = await openPage(owner.failingAt);
+  expect(waiting.above).not.toContain("on its way");
+  expect(waiting.rows[0]?.short).toContain("Email on its way");
+  expect(waiting.rows[0]?.opened).toContain("The email is on its way.");
+  expect(waiting.text).not.toContain("Not emailed");
+
+  resend.answer = undefined;
+  await lookForMessagesAt(owner.failingAt + MINUTE);
+  const sent = await openPage(owner.failingAt + MINUTE);
+  expect(sent.rows).toHaveLength(1);
+  expect(sent.text).not.toContain("on its way");
 }, 30_000);
