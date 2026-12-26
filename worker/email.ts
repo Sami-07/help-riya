@@ -259,6 +259,9 @@ function countsTable(counts: string[]) {
     lineHeight: "20px",
     padding: "6px 0",
   };
+  const mostDigits = Math.max(...counts.map((text) => text.indexOf(" ")));
+  // A digit in MONO is about 8.4 pixels wide at this size.
+  const width = Math.max(24, mostDigits * 9);
   return h(
     "table",
     {
@@ -279,8 +282,15 @@ function countsTable(counts: string[]) {
             "td",
             {
               className: "row text",
-              width: 24,
-              style: { ...cell, fontFamily: MONO, fontWeight: 600 },
+              width,
+              style: {
+                ...cell,
+                fontFamily: MONO,
+                fontWeight: 600,
+                // Outlook on Windows ignores nowrap, and Gmail's apps can break a word that is set to normal.
+                whiteSpace: "nowrap",
+                wordBreak: "normal",
+              },
             },
             text.slice(0, space),
           ),
