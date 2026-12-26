@@ -11,10 +11,11 @@ if (!databaseUrl) throw new Error("DATABASE_URL is not set");
 
 const limits = { connectionTimeoutMillis: 5_000, query_timeout: 5_000 };
 const schemas = schemasOf(databaseUrl);
-const pool = openPool(databaseUrl, limits);
+// Few: each copy on Vercel opens its own, and Supabase's pooler has 15 for dashboard, receiver and test app together.
+const pool = openPool(databaseUrl, { ...limits, max: 4 });
 attachDatabasePool(pool);
 export const prisma = createPrisma(pool, schemas.tables);
-// Few: Supabase's pooler has 15 connections for the whole product, and slow searches must leave some for saving events.
+// Few: these come out of the same 15, and slow searches must leave some for saving events.
 const searchPool = openPool(databaseUrl, {
   max: 4,
   connectionTimeoutMillis: 10_000,
