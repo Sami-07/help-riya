@@ -563,19 +563,19 @@ test("Vercel is asked to keep the function alive until a save that was given up 
 test("a request with a large body that is refused does not break the next one on the same connection", async () => {
   const { sender } = await newRoute();
   const agent = new Agent({ keepAlive: true, maxSockets: 1 });
-  const send = (method: string, body: Buffer, headers = {}) =>
-    new Promise<number | undefined>((resolve, reject) => {
-      httpRequest(
-        `${served.url}/stripe/${sender.token}`,
-        { method, agent, headers },
-        (answer) =>
-          answer.resume().on("end", () => {
-            resolve(answer.statusCode);
-          }),
-      )
-        .on("error", reject)
-        .end(body);
+  const ports = new Set<number | undefined>();
+  const send = async (method: string, body: Buffer, headers = {}) => {
+    const upload = httpRequest(`${served.url}/stripe/${sender.token}`, {
+      method,
+      agent,
+      headers,
     });
+    upload.end(body);
+    const answer = await answerTo(upload);
+    ports.add(answer.socket.localPort);
+    await once(answer.resume(), "end");
+    return answer.statusCode;
+  };
   expect(await send("PUT", Buffer.alloc(1_000_000))).toBe(405);
   expect(await send("POST", Buffer.from("{}"))).toBe(200);
   expect(await send("POST", Buffer.alloc(12_000_000))).toBe(413);
@@ -583,7 +583,36 @@ test("a request with a large body that is refused does not break the next one on
   const inChunks = { "Transfer-Encoding": "chunked" };
   expect(await send("POST", Buffer.alloc(12_000_000), inChunks)).toBe(413);
   expect(await send("POST", Buffer.from("{}"))).toBe(200);
+  expect(ports.size).toBe(1);
   agent.destroy();
+});
+
+test("a body that passes the limit only after the 503 does not break the next request on the same connection", async () => {
+  const { sender } = await newRoute();
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  const start = () =>
+    httpRequest(`${served.url}/stripe/${sender.token}`, {
+      method: "POST",
+      agent,
+    });
+  try {
+    const slow = start();
+    slow.write("{");
+    const late = await answerTo(slow);
+    expect(late.statusCode).toBe(503);
+    const port = late.socket.localPort;
+    late.resume();
+    slow.end(Buffer.alloc(12_000_000));
+
+    const next = start();
+    next.end("{}");
+    const answer = await answerTo(next);
+    expect(answer.statusCode).toBe(200);
+    expect(answer.socket.localPort).toBe(port);
+  } finally {
+    agent.destroy();
+  }
+  expect(await eventsOf(sender.id)).toMatchObject([{ bodyText: "{}" }]);
 });
 
 test.each([

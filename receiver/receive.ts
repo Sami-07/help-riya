@@ -72,9 +72,10 @@ export function createReceiver(connectionString: string) {
     token: string,
     request: Request,
     receivedAt: Date,
+    answered: AbortSignal,
   ) {
     const { headers } = request;
-    const body = await readBody(request.body);
+    const body = await readBody(request.body, answered);
     if (!body) return tooLarge();
     const sender = await findSender(token);
     if (sender?.kind !== kind) return notFound();
@@ -177,7 +178,7 @@ export function createReceiver(connectionString: string) {
         return tooLarge();
 
       const answered = new AbortController();
-      const saving = save(kind, token, request, receivedAt);
+      const saving = save(kind, token, request, receivedAt, answered.signal);
       // After a 503 the save may still have to be undone, and Vercel may stop the function once it has answered.
       waitUntil(saving.catch(() => undefined));
       try {
@@ -207,16 +208,25 @@ export function createReceiver(connectionString: string) {
 }
 
 /** The bytes of the body, or null as soon as more than the limit has arrived. */
-async function readBody(body: ReadableStream<Uint8Array> | null) {
+async function readBody(
+  body: ReadableStream<Uint8Array> | null,
+  answered: AbortSignal,
+) {
+  if (!body) return new Uint8Array();
+  const reader = body.getReader();
+  // Cancelling the rest would close the connection. Once let go, the server can throw it away.
+  answered.addEventListener("abort", () => {
+    reader.releaseLock();
+  });
   const chunks: Uint8Array[] = [];
   let bytes = 0;
-  // Cancelling the rest would close the connection before the sender has its answer.
-  for await (const chunk of body?.values({ preventCancel: true }) ?? []) {
-    bytes += chunk.byteLength;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return new Uint8Array(Buffer.concat(chunks));
+    bytes += value.byteLength;
     if (bytes > rules.largestEventBytes) return null;
-    chunks.push(chunk);
+    chunks.push(value);
   }
-  return new Uint8Array(Buffer.concat(chunks));
 }
 
 function tooLarge() {

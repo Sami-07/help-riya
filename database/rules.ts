@@ -1,5 +1,5 @@
 export const rules = {
-  // Vercel refuses a body over "4.5 MB" itself. Its docs write MiB when they mean it, so this is 4.5 million.
+  // Must never be above Vercel's own "4.5 MB". Its docs give no byte count, so this is the smaller reading on purpose.
   largestEventBytes: 4_500_000,
   replyWaitSeconds: 10,
   secondsBetweenTries: [10, 60, 300, 1800],
