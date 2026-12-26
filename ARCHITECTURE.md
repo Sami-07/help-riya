@@ -8,15 +8,13 @@ Catchup sits between the services that send webhooks (Stripe, Shopify, GitHub) a
 flowchart LR
   S["Senders<br/>Stripe, Shopify, GitHub"]
   U["Owner's browser"]
-  C["Clerk<br/>sign-in"]
-  E["Resend<br/>email"]
-  A["Your apps<br/>such as Riya's server"]
 
   subgraph V["Vercel, one region"]
     R["Receiver<br/>serverless function"]
     D["Dashboard<br/>Next.js 16, React 19, Tailwind"]
-    T["Test app<br/>plays your server"]
   end
+
+  C["Clerk<br/>sign-in"]
 
   subgraph DB["Supabase"]
     PB["Connection pooler<br/>transaction mode"]
@@ -27,14 +25,20 @@ flowchart LR
     W["Worker<br/>one Node process, pg-boss"]
   end
 
+  subgraph AP["Apps that get the events"]
+    A["Your server<br/>such as Riya's"]
+    T["Test app<br/>on Vercel, plays your server"]
+  end
+
+  E["Resend<br/>email"]
+
   S -->|"POST webhook"| R
   U --> D
-  D -->|"sign-in"| C
-  R --> PB
+  U -->|"sign-in"| C
+  R -->|"save, then 200"| PB
   D --> PB
-  T --> PB
   PB --> P
-  W <-->|"own session, LISTEN/NOTIFY"| P
+  P -->|"jobs, woken by LISTEN/NOTIFY"| W
   W -->|"POST event"| A
   W -->|"POST event"| T
   W -->|"alert email"| E
