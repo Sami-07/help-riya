@@ -1,7 +1,12 @@
+import { cn } from "cn";
+import type { MessageKind } from "database/client";
 import { findMessages } from "database/message";
 import { rules } from "database/rules";
 import Link from "next/link";
 import { readShown, ShowOlder, type ShowParams } from "@/components/show-older";
+import { StatusWord, type Status } from "@/components/status-word";
+import { TimesInMono } from "@/components/times-in-mono";
+import { buttonVariants } from "@/components/ui/button";
 import { getAccount, prisma } from "@/lib/account";
 import { keepLastGood } from "@/lib/keep-last-good";
 import { splitAtLinks } from "@/lib/message-links";
@@ -18,8 +23,13 @@ export default keepLastGood(async function MessagesPage({
     accountId,
     await readShown(searchParams),
   );
+  const [first, ...others] = messages.map(emailState);
+  const trueOfAll =
+    first?.tag && others.every((other) => other?.text === first.text)
+      ? first.text
+      : null;
   return (
-    <div className="max-w-xl space-y-8">
+    <div className="max-w-4xl space-y-8">
       <h1 className="text-3xl font-semibold tracking-tight">Messages</h1>
       {emailsStartAgainAt && (
         <p role="status" className="rounded-lg border px-3 py-3 text-sm">
@@ -28,9 +38,19 @@ export default keepLastGood(async function MessagesPage({
         </p>
       )}
       <div className="space-y-3">
+        {trueOfAll && (
+          <p className="text-sm break-words text-muted-foreground">
+            {trueOfAll}
+          </p>
+        )}
         <ul className="divide-y rounded-lg border text-sm">
           {messages.map((message) => (
-            <Message key={message.id} message={message} timeZone={timeZone} />
+            <Message
+              key={message.id}
+              message={message}
+              timeZone={timeZone}
+              email={trueOfAll ? null : emailState(message)}
+            />
           ))}
           {total === 0 && (
             <li className="px-3 py-3 text-muted-foreground">
@@ -47,72 +67,123 @@ export default keepLastGood(async function MessagesPage({
 
 type Message = Awaited<ReturnType<typeof findMessages>>["messages"][number];
 
+const STATUSES: Record<MessageKind, Status> = {
+  failing: "Failing",
+  still_failing: "Failing",
+  stopped_trying: "Stopped trying",
+  working_again: "Recovered",
+  stuck_events: "Stuck",
+  paused_by_owner: "Paused by you",
+};
+
 function Message({
   message,
   timeZone,
+  email,
 }: {
   message: Message;
   timeZone: string | null;
+  email: ReturnType<typeof emailState>;
 }) {
-  const paragraphs = message.body.split("\n\n");
+  const { kind, subject, body, createdAt, app } = message;
+  const paragraphs = body.split("\n\n");
   // The last one is the text of the link to the app.
-  const linkText = paragraphs.pop();
-  const email = emailState(message);
+  const toApp = { text: paragraphs.pop(), href: `/apps/${app.id}` };
+  const parts = paragraphs.map((text) => splitAtLinks(text, app.id));
+  const { text, href } = parts.flat().find(({ href }) => href) ?? toApp;
   return (
-    <li className="space-y-3 px-3 py-3">
-      <div className="flex flex-col gap-1 sm:flex-row sm:items-baseline sm:justify-between sm:gap-6">
-        <h2 className="min-w-0 font-medium break-words">{message.subject}</h2>
-        <time
-          dateTime={message.createdAt.toISOString()}
-          className="shrink-0 font-mono text-xs text-muted-foreground"
-        >
-          {when(message.createdAt, timeZone)}
+    <li className="grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-4 gap-y-2 px-4 py-3.5 sm:grid-cols-[7.5rem_minmax(0,1fr)_auto]">
+      <StatusWord status={STATUSES[kind]} />
+      <div className="text-right text-xs text-muted-foreground sm:order-last">
+        <time dateTime={createdAt.toISOString()} className="font-mono">
+          {when(createdAt, timeZone)}
         </time>
+        {email?.tag && <p>{email.tag}</p>}
       </div>
-      {paragraphs.map((text, index) => (
-        <p key={index} className="break-words whitespace-pre-line">
-          {splitAtLinks(text, message.app.id).map(({ text, href }) =>
-            href ? (
-              <Link
-                key={href}
-                href={href}
-                className="underline underline-offset-4"
-              >
-                {text}
-              </Link>
-            ) : (
-              text
-            ),
-          )}
+      <div className="col-span-2 min-w-0 space-y-1 break-words sm:col-span-1">
+        <h2 className="font-medium">{subject}</h2>
+        <p className="text-muted-foreground">
+          <TimesInMono>{detailOf(kind, subject, paragraphs)}</TimesInMono>
         </p>
-      ))}
-      <p>
-        <Link
-          href={`/apps/${message.app.id}`}
-          className="underline underline-offset-4"
-        >
-          {linkText}
-        </Link>
-      </p>
-      {email && <p className="break-words text-muted-foreground">{email}</p>}
+        <p>
+          <Link href={href ?? toApp.href} className={LINK}>
+            {text}
+          </Link>
+        </p>
+        <details className="group">
+          <summary
+            className={cn(
+              buttonVariants({ variant: "link", size: "xs" }),
+              "cursor-pointer px-0 text-muted-foreground",
+            )}
+          >
+            <span className="group-open:hidden">Show full message</span>
+            <span className="hidden group-open:inline">Hide full message</span>
+          </summary>
+          <div className="space-y-3 pt-1">
+            {parts.map((texts, index) => (
+              <p key={index} className="whitespace-pre-line">
+                {texts.map(({ text, href }) =>
+                  href ? (
+                    <Link key={href} href={href} className={LINK}>
+                      {text}
+                    </Link>
+                  ) : (
+                    text
+                  ),
+                )}
+              </p>
+            ))}
+            <p>
+              <Link href={toApp.href} className={LINK}>
+                {toApp.text}
+              </Link>
+            </p>
+            {email && <p className="text-muted-foreground">{email.text}</p>}
+          </div>
+        </details>
+      </div>
     </li>
   );
 }
 
+const LINK = "underline underline-offset-4";
+
+/** What the message tells first, without what its subject says already. */
+function detailOf(kind: MessageKind, subject: string, paragraphs: string[]) {
+  // The first one of these repeats the subject, and the next one has the app's last reply.
+  const text = paragraphs[kind === "stuck_events" ? 1 : 0] ?? "";
+  const said = `${subject.replace(/^\[.*?\] /, "")}. `;
+  return text.startsWith(said) ? text.slice(said.length) : text;
+}
+
+/** What to say about the email of a message, with a tag when there was none. */
 function emailState({ outcome, refusal }: Message) {
   switch (outcome) {
     case "no_real_inbox":
-      return "Not emailed. This login has no real inbox. Sign up with your own email to get this by email.";
+      return {
+        tag: "Not emailed",
+        text: "Not emailed. This login has no real inbox. Sign up with your own email to get this by email.",
+      };
     case "limit_reached":
-      return `Not emailed. The limit of ${String(rules.emailsPerAccount)} emails in 24 hours was reached.`;
+      return {
+        tag: "Not emailed",
+        text: `Not emailed. The limit of ${String(rules.emailsPerAccount)} emails in 24 hours was reached.`,
+      };
     case "refused":
-      return refusal
-        ? `Not emailed. Resend, our email service, refused it: “${refusal}”`
-        : "Not emailed. Resend, our email service, did not answer.";
+      return {
+        tag: "Not emailed",
+        text: refusal
+          ? `Not emailed. Resend, our email service, refused it: “${refusal}”`
+          : "Not emailed. Resend, our email service, did not answer.",
+      };
     case null:
       return refusal
-        ? `Not emailed yet. Resend, our email service, takes no email from us now: “${refusal}” The email goes out when we have repaired that.`
-        : "The email is on its way.";
+        ? {
+            tag: "Not emailed yet",
+            text: `Not emailed yet. Resend, our email service, takes no email from us now: “${refusal}” The email goes out when we have repaired that.`,
+          }
+        : { tag: null, text: "The email is on its way." };
     case "emailed":
       return null;
   }
