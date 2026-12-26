@@ -26,7 +26,7 @@ Take last night as the example. A customer paid while her server was down, so Ca
 
 In the morning Riya opens the dashboard and reads "Nothing needs you." Below that, one line tells her how many events waited during the outage and that all of them were delivered.
 
-Alerts are debounced. By default, she gets one email only if the app is still failing after 30 minutes, and another when it recovers. If one event keeps failing while others get through, Catchup stops after 5 attempts, marks it stuck (the dead-letter state) and tells her.
+By default, she hears about an outage only if the app is still failing after 30 minutes. She gets one email then, and another when it works again. If one event keeps failing while others get through, Catchup stops after 5 attempts, marks it stuck (the dead-letter state) and tells her.
 
 ## What I added
 
