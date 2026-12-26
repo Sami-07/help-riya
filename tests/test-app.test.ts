@@ -436,10 +436,10 @@ test("an unknown token gets a 404 and nothing is written down", async () => {
   const { account, app, post, deliveries } = await setUp();
   const wrong = await Promise.all(
     ["k7Qm2xVb9TfLw4Zr8NcJ6pHd", `${String(app.testAppToken)}/more`, ""].map(
-      (path) =>
+      (path, index) =>
         addApp(prisma, {
           accountId: account.id,
-          name: "Wrong",
+          name: `Wrong ${String(index)}`,
           url: `${hosted.url}/${path}`,
         }),
     ),

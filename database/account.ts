@@ -1,6 +1,9 @@
 import { randomInt } from "node:crypto";
 import { assertUrl } from "./app-url.ts";
+import { firstFreeName, numberedName } from "./free-name.ts";
 import type { Prisma, PrismaClient, SenderKind } from "./generated/client.ts";
+import { tellNameTaken } from "./name-taken.ts";
+import { inShortSave } from "./short-save.ts";
 
 const LETTERS_AND_DIGITS =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -103,24 +106,26 @@ export function addSender(
   sender: { accountId: string; kind: SenderKind; name: string },
   untickedAppIds: string[] = [],
 ) {
-  return prisma.$transaction(async (tx) => {
-    await lockAccount(tx, sender.accountId);
-    const apps = await tx.app.findMany({
-      where: { accountId: sender.accountId },
-      select: { id: true },
-    });
-    return tx.sender.create({
-      data: {
-        ...sender,
-        token: createToken(),
-        routes: {
-          create: apps
-            .filter((app) => !untickedAppIds.includes(app.id))
-            .map((app) => ({ appId: app.id })),
+  return prisma
+    .$transaction(async (tx) => {
+      await lockAccount(tx, sender.accountId);
+      const apps = await tx.app.findMany({
+        where: { accountId: sender.accountId },
+        select: { id: true },
+      });
+      return tx.sender.create({
+        data: {
+          ...sender,
+          token: createToken(),
+          routes: {
+            create: apps
+              .filter((app) => !untickedAppIds.includes(app.id))
+              .map((app) => ({ appId: app.id })),
+          },
         },
-      },
-    });
-  });
+      });
+    })
+    .catch(tellNameTaken("sender", sender.name));
 }
 
 /** The app receives from every sender of the account except the unticked ones. */
@@ -144,7 +149,8 @@ export function addTestApp(
 
 /**
  * Adds Stripe, Shopify and GitHub as senders and two test apps. Every sender of the account goes to the new apps, and the
- * new senders to every app. An account that already has one of the three senders is left as it is.
+ * new senders to every app. A name that is taken gets a number. An account that already has one of the three senders is
+ * left as it is.
  */
 export function setUpTest(
   prisma: PrismaClient,
@@ -158,13 +164,25 @@ export function setUpTest(
       select: { id: true, kind: true },
     });
     if (others.some(({ kind }) => kind !== "other")) return;
-    for (const name of ["Test app 1", "Test app 2"])
+    // In Postgres's own small letters, which are what it compares.
+    const takenByApps = await tx.$queryRaw<{ name: string }[]>`
+      select lower(btrim(name)) as name from "App" where "accountId" = ${accountId}::uuid`;
+    const takenBySenders = await tx.$queryRaw<{ name: string }[]>`
+      select lower(btrim(name)) as name from "Sender" where "accountId" = ${accountId}::uuid`;
+    const appNames = takenByApps.map(({ name }) => name);
+    for (let added = 0; added < 2; added += 1) {
+      const name = firstFreeName(
+        appNames,
+        (number) => `Test app ${String(number)}`,
+      );
+      appNames.push(name);
       await tx.app.create({
         data: {
           ...newTestApp({ accountId, name }, testAppsUrl),
           routes: { create: others.map(({ id }) => ({ senderId: id })) },
         },
       });
+    }
     const apps = await tx.app.findMany({
       where: { accountId },
       orderBy: { id: "asc" },
@@ -179,7 +197,10 @@ export function setUpTest(
         data: {
           accountId,
           kind,
-          name,
+          name: numberedName(
+            takenBySenders.map((sender) => sender.name),
+            name,
+          ),
           token: createToken(),
           routes: { create: apps.map(({ id }) => ({ appId: id })) },
         },
@@ -208,23 +229,25 @@ async function createApp(
   untickedSenderIds: string[],
 ) {
   assertUrl(app.url);
-  return prisma.$transaction(async (tx) => {
-    await lockAccount(tx, app.accountId);
-    const senders = await tx.sender.findMany({
-      where: { accountId: app.accountId },
-      select: { id: true },
-    });
-    return tx.app.create({
-      data: {
-        ...app,
-        routes: {
-          create: senders
-            .filter((sender) => !untickedSenderIds.includes(sender.id))
-            .map((sender) => ({ senderId: sender.id })),
+  return prisma
+    .$transaction(async (tx) => {
+      await lockAccount(tx, app.accountId);
+      const senders = await tx.sender.findMany({
+        where: { accountId: app.accountId },
+        select: { id: true },
+      });
+      return tx.app.create({
+        data: {
+          ...app,
+          routes: {
+            create: senders
+              .filter((sender) => !untickedSenderIds.includes(sender.id))
+              .map((sender) => ({ senderId: sender.id })),
+          },
         },
-      },
-    });
-  });
+      });
+    })
+    .catch(tellNameTaken("app", app.name));
 }
 
 export async function renameSender(
@@ -233,13 +256,19 @@ export async function renameSender(
   senderId: string,
   name: string,
 ) {
-  await prisma.sender.update({
-    where: { id: senderId, accountId },
-    data: { name },
-  });
+  await inShortSave(prisma, async (tx) => {
+    await lockAccount(tx, accountId);
+    await tx.sender.update({
+      where: { id: senderId, accountId },
+      data: { name },
+    });
+  }).catch(tellNameTaken("sender", name));
 }
 
-/** Without this, a sender and an app added at the same moment would not see each other and get no route. */
+/**
+ * Without this, a sender and an app added at the same moment would not see each other and get no route, and a name that
+ * "Set up a test" found free could be taken before it is saved.
+ */
 export async function lockAccount(
   tx: Prisma.TransactionClient,
   accountId: string,

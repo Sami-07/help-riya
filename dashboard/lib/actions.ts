@@ -6,6 +6,7 @@ import type { TestAppSwitch } from "database/client";
 import * as controls from "database/controls";
 import { SlowSearch } from "database/events";
 import * as merge from "database/merge";
+import { NameTaken } from "database/name-taken";
 import * as resend from "database/resend";
 import * as testApp from "database/test-app";
 import { revalidatePath } from "next/cache";
@@ -65,7 +66,7 @@ const selection = z.strictObject({
   toAppId: z.uuid().optional(),
 });
 
-/** Each form action gives back what is wrong with the form, or nothing. */
+/** Each form action gives back what is wrong with the form, or nothing. A taken name is told beside the name. */
 export async function addSender(form: FormData) {
   const { id: accountId } = await getAccount();
   const { data, error } = newSender.safeParse({
@@ -73,11 +74,14 @@ export async function addSender(form: FormData) {
     unticked: form.getAll("unticked"),
   });
   if (error) return firstProblem(error);
-  const sender = await account.addSender(
-    prisma,
-    { accountId, kind: data.kind, name: data.name },
-    data.unticked,
-  );
+  const sender = await account
+    .addSender(
+      prisma,
+      { accountId, kind: data.kind, name: data.name },
+      data.unticked,
+    )
+    .catch(toNameProblem);
+  if ("nameProblem" in sender) return sender;
   revalidatePath("/", "layout");
   redirect(`/senders/${sender.id}`);
 }
@@ -89,19 +93,21 @@ export async function addApp(form: FormData) {
     unticked: form.getAll("unticked"),
   });
   if (error) return firstProblem(error);
-  const app =
+  const app = await (
     data.kind === "own_url"
-      ? await account.addApp(
+      ? account.addApp(
           prisma,
           { accountId, name: data.name, url: data.url },
           data.unticked,
         )
-      : await account.addTestApp(
+      : account.addTestApp(
           prisma,
           { accountId, name: data.name },
           testAppsUrl(),
           data.unticked,
-        );
+        )
+  ).catch(toNameProblem);
+  if ("nameProblem" in app) return app;
   revalidatePath("/", "layout");
   redirect(`/apps/${app.id}`);
 }
@@ -117,7 +123,10 @@ export async function renameSender(senderId: string, form: FormData) {
   const { id: accountId } = await getAccount();
   const { data, error } = name.safeParse(form.get("name"));
   if (error) return firstProblem(error);
-  await account.renameSender(prisma, accountId, senderId, data);
+  const taken = await account
+    .renameSender(prisma, accountId, senderId, data)
+    .catch(toNameProblem);
+  if (taken) return taken;
   revalidatePath("/", "layout");
 }
 
@@ -125,7 +134,10 @@ export async function changeApp(appId: string, form: FormData) {
   const { id: accountId } = await getAccount();
   const { data, error } = appChange.safeParse(Object.fromEntries(form));
   if (error) return firstProblem(error);
-  await controls.updateApp(prisma, accountId, appId, data);
+  const taken = await controls
+    .updateApp(prisma, accountId, appId, data)
+    .catch(toNameProblem);
+  if (taken) return taken;
   for (const senderId of senderIds.parse(form.getAll("unticked")))
     await controls.turnRouteOff(prisma, queue, accountId, appId, senderId);
   for (const senderId of senderIds.parse(form.getAll("ticked")))
@@ -250,6 +262,11 @@ export async function resendDelivery(deliveryId: string) {
   ]);
   revalidatePath("/", "layout");
   return resent === 1;
+}
+
+function toNameProblem(error: unknown) {
+  if (error instanceof NameTaken) return { nameProblem: error.message };
+  throw error;
 }
 
 function firstProblem(error: z.ZodError) {

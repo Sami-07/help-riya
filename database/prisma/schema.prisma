@@ -96,6 +96,8 @@ model Account {
   resendQuestions ResendQuestion[]
 }
 
+/// No two of an account have the same name, whatever the letter case and the spaces at the ends. The unique index for that
+/// is only in the migration, written by hand, as is the one of the apps.
 model Sender {
   id          String      @id @default(uuid(7)) @db.Uuid
   accountId   String      @db.Uuid
@@ -108,6 +110,7 @@ model Sender {
   testBatches TestBatch[]
 }
 
+/// Its name is unique in the account, as a sender's is.
 model App {
   id                          String           @id @default(uuid(7)) @db.Uuid
   accountId                   String           @db.Uuid

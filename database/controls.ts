@@ -3,6 +3,7 @@ import { lockAccount } from "./account.ts";
 import { assertUrl } from "./app-url.ts";
 import type { App, Prisma, PrismaClient, Route } from "./generated/client.ts";
 import { outageMessageId } from "./message.ts";
+import { tellNameTaken } from "./name-taken.ts";
 import { DELIVERY_QUEUE } from "./queue.ts";
 import {
   clearStep,
@@ -14,11 +15,9 @@ import {
   secondsChecked,
 } from "./route.ts";
 import { rules } from "./rules.ts";
+import { inShortSave } from "./short-save.ts";
 
 type Transaction = Prisma.TransactionClient;
-
-// A route can be locked for as long as the receiver may take to save an event.
-const TRANSACTION = { maxWait: 5_000, timeout: 10_000 };
 
 /** The app gets no request any more, checks included, until its owner resumes it. */
 export function pauseApp(
@@ -152,15 +151,18 @@ export async function updateApp(
     !MINUTES_BEFORE_FAILING_MESSAGE.includes(minutes)
   )
     throw new Error("The wait can be 1, 5, 15, 30 or 60 minutes");
-  const { count } = await prisma.app.updateMany({
-    where: {
-      id: appId,
-      accountId,
-      // We host a test app, so its URL is ours.
-      ...(url !== undefined && { kind: "own_url" }),
-    },
-    data: { name, url, minutesBeforeFailingMessage: minutes },
-  });
+  const { count } = await inShortSave(prisma, async (tx) => {
+    await lockAccount(tx, accountId);
+    return tx.app.updateMany({
+      where: {
+        id: appId,
+        accountId,
+        // We host a test app, so its URL is ours.
+        ...(url !== undefined && { kind: "own_url" }),
+      },
+      data: { name, url, minutesBeforeFailingMessage: minutes },
+    });
+  }).catch(tellNameTaken("app", name ?? ""));
   if (count === 0) throw new Error("The account has no such app");
 }
 
@@ -300,21 +302,6 @@ async function onApp(
     for (const { id } of app.routes) routes.push(await lockRoute(tx, id));
     await change(tx, app, routes);
   });
-}
-
-/**
- * The receiver and the worker wait for the locks taken here. When this program stops or hangs in the middle, Postgres
- * lets go of them soon enough for the receiver to still save its event.
- */
-export function inShortSave<Result>(
-  prisma: PrismaClient,
-  change: (tx: Transaction) => Promise<Result>,
-) {
-  return prisma.$transaction(async (tx) => {
-    await tx.$queryRaw`
-      select set_config('idle_in_transaction_session_timeout', '1s', true), set_config('statement_timeout', '3s', true)`;
-    return change(tx);
-  }, TRANSACTION);
 }
 
 /** Takes away the job of a route that is about to get another one, or none. */

@@ -1,14 +1,16 @@
 "use client";
 
+import { numberedName } from "database/free-name";
 import { useState } from "react";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { senderKinds } from "@/lib/sender-kinds";
 import { NameField } from "./text-field";
 
-export function SenderKindAndName() {
+/** `taken` has the names of the senders that are there, so that the name it starts with is a free one. */
+export function SenderKindAndName({ taken }: { taken: string[] }) {
   const [kind, setKind] = useState("stripe");
-  const label = senderKinds.find((one) => one.kind === kind)?.label;
+  const label = senderKinds.find((one) => one.kind === kind)?.label ?? "";
   return (
     <>
       <RadioGroup
@@ -32,7 +34,7 @@ export function SenderKindAndName() {
       </RadioGroup>
       <NameField
         key={kind}
-        defaultValue={kind === "other" ? "" : label}
+        defaultValue={kind === "other" ? "" : numberedName(taken, label)}
         placeholder={kind === "other" ? "PayPal" : label}
       />
     </>

@@ -21,6 +21,7 @@ import { rules } from "database/rules";
 import { afterAll, expect, test, vi } from "vitest";
 import {
   apps,
+  nameOfApp,
   openJobs,
   pool,
   prisma,
@@ -170,7 +171,9 @@ test("60 events to 5 apps, 300 deliveries, are re-sent in one step, and each app
     await Promise.all(Array.from({ length: 10 }, () => post()));
   await finished(30_000);
 
-  expect(await counts(accountId)).toEqual(Array(5).fill(["Orders app", 60]));
+  expect(await counts(accountId)).toEqual(
+    five.map((_, index) => [nameOfApp(index), 60]),
+  );
   const started = Date.now();
   expect(await askAndResend(accountId)).toBe(300);
   console.log(`Re-sending 300 took ${String(Date.now() - started)} ms`);
@@ -205,7 +208,7 @@ test("one press re-sends everything that matches, however many that is", async (
   rules.eventsCountedAtOnce = 7;
   try {
     expect(await counts(accountId)).toEqual(
-      Array(101).fill(["Orders app", 100]),
+      many.map((_, index) => [nameOfApp(index), 100]),
     );
   } finally {
     rules.eventsCountedAtOnce = eventsCountedAtOnce;
