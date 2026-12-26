@@ -104,6 +104,10 @@ const NAMES = {
   other: "Loyalty points",
 };
 
+/** The name of an account's app, counted from 0 in the order in which `sendTo` adds them. */
+export const nameOfApp = (index: number) =>
+  index === 0 ? "Orders app" : `Orders app ${String(index + 1)}`;
+
 /** An account with one sender whose events go to each of the given URLs. */
 export async function sendTo(
   urls: string[],
@@ -136,8 +140,12 @@ export async function sendTo(
     };
   };
   const post = await addPoster(kind);
-  for (const url of urls)
-    await addApp(prisma, { accountId: account.id, name: "Orders app", url });
+  for (const [index, url] of urls.entries())
+    await addApp(prisma, {
+      accountId: account.id,
+      name: nameOfApp(index),
+      url,
+    });
 
   const events = async () => {
     const saved = await prisma.event.findMany({

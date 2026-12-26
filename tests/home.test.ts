@@ -197,7 +197,7 @@ test("stuck events need her, one row per app, until they are re-sent", async () 
     needsYou: [
       { title: "2 events to Orders app" },
       {
-        title: "1 event to Orders app",
+        title: "1 event to Orders app 2",
         facts: ["Failed 5 times. Last reply: 422 Unprocessable Entity."],
       },
     ],

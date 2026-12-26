@@ -53,7 +53,7 @@ export async function deliverThroughBothPorts(
     await prisma.app.create({
       data: {
         accountId,
-        name: "An app",
+        name: `App at ${url}`,
         kind: "own_url",
         url,
         routes: { create: { senderId: senders[0]?.id ?? "" } },

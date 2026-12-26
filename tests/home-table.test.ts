@@ -13,7 +13,15 @@ import { findHomeTable } from "database/home-table";
 import { openQueue } from "database/open-queue";
 import { countResendable, resendCounted } from "database/resend";
 import { afterAll, expect, test, vi } from "vitest";
-import { apps, pool, prisma, runWorker, sendTo, until } from "./event-path.ts";
+import {
+  apps,
+  nameOfApp,
+  pool,
+  prisma,
+  runWorker,
+  sendTo,
+  until,
+} from "./event-path.ts";
 
 // As the dashboard has it.
 const queue = openQueue(pool, "pgboss");
@@ -46,8 +54,10 @@ async function openHome(...urls: string[]) {
   const setUp = <T>(act: () => Promise<T>) => at((longAgo += 1), act);
   const account = await setUp(() => sendTo([]));
   const { accountId } = account;
-  for (const url of urls)
-    await setUp(() => addApp(prisma, { accountId, name: "Orders app", url }));
+  for (const [index, url] of urls.entries())
+    await setUp(() =>
+      addApp(prisma, { accountId, name: nameOfApp(index), url }),
+    );
   const { id: appId } = await prisma.app.findFirstOrThrow({
     where: { accountId },
     orderBy: { id: "asc" },
@@ -102,7 +112,7 @@ test("on a normal day each app is a group with its address and one row per sende
   const rows = [row("Stripe", 2), row("Loyalty points", 1)];
   expect((await owner.table()).apps).toMatchObject([
     { ...WORKING, name: "Orders app", url: orders.url, rows },
-    { ...WORKING, name: "Orders app", url: analytics.url, rows },
+    { ...WORKING, name: "Orders app 2", url: analytics.url, rows },
   ]);
   const atAnalytics = (await owner.table()).apps[1];
   const delivery = (await owner.events())

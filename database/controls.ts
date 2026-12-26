@@ -3,6 +3,7 @@ import { lockAccount } from "./account.ts";
 import { assertUrl } from "./app-url.ts";
 import type { App, Prisma, PrismaClient, Route } from "./generated/client.ts";
 import { outageMessageId } from "./message.ts";
+import { tellNameTaken } from "./name-taken.ts";
 import { DELIVERY_QUEUE } from "./queue.ts";
 import {
   clearStep,
@@ -152,15 +153,18 @@ export async function updateApp(
     !MINUTES_BEFORE_FAILING_MESSAGE.includes(minutes)
   )
     throw new Error("The wait can be 1, 5, 15, 30 or 60 minutes");
-  const { count } = await prisma.app.updateMany({
-    where: {
-      id: appId,
-      accountId,
-      // We host a test app, so its URL is ours.
-      ...(url !== undefined && { kind: "own_url" }),
-    },
-    data: { name, url, minutesBeforeFailingMessage: minutes },
-  });
+  const { count } = await inShortSave(prisma, async (tx) => {
+    await lockAccount(tx, accountId);
+    return tx.app.updateMany({
+      where: {
+        id: appId,
+        accountId,
+        // We host a test app, so its URL is ours.
+        ...(url !== undefined && { kind: "own_url" }),
+      },
+      data: { name, url, minutesBeforeFailingMessage: minutes },
+    });
+  }).catch(tellNameTaken("app", name ?? ""));
   if (count === 0) throw new Error("The account has no such app");
 }
 

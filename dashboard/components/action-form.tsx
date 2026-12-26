@@ -1,8 +1,18 @@
 "use client";
 
 import { unstable_rethrow } from "next/navigation";
-import { startTransition, useActionState, type ReactNode } from "react";
+import {
+  createContext,
+  startTransition,
+  useActionState,
+  type ReactNode,
+} from "react";
 import { WorkingButton } from "./working-button";
+
+/** What is wrong with a form. The name field itself shows what is wrong with the name. */
+type Problem = string | { nameProblem: string } | undefined;
+
+export const NameProblem = createContext<string | undefined>(undefined);
 
 export function ActionForm({
   action,
@@ -10,13 +20,13 @@ export function ActionForm({
   workingText,
   children,
 }: {
-  action: (form: FormData) => Promise<string | undefined>;
+  action: (form: FormData) => Promise<Problem>;
   button: string;
   workingText: string;
   children: ReactNode;
 }) {
   const [problem, submit, isWorking] = useActionState(
-    async (_: string | undefined, form: FormData) => {
+    async (_: Problem, form: FormData) => {
       try {
         return await action(form);
       } catch (error) {
@@ -38,8 +48,12 @@ export function ActionForm({
         });
       }}
     >
-      {children}
-      {problem && (
+      <NameProblem
+        value={typeof problem === "object" ? problem.nameProblem : undefined}
+      >
+        {children}
+      </NameProblem>
+      {typeof problem === "string" && (
         <p role="alert" className="text-sm text-trouble">
           {problem}
         </p>
