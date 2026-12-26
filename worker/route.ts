@@ -288,7 +288,8 @@ export async function queueCheck(
   askedToWaitUntil: Date | null,
 ) {
   const usualAt = await saveWait(tx, route, lastAt, askedToWaitUntil);
-  await queueRouteJob(tx, boss, route, {}, usualAt);
+  const afterSeconds = (usualAt.getTime() - Date.now()) / 1000;
+  await queueRouteJob(tx, boss, route, {}, afterSeconds);
 }
 
 /** Only a wait that is longer than usual is saved, because the pages tell it as the time of the next check. */
