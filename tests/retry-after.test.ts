@@ -46,6 +46,16 @@ const { HomeRows } = await vi.importActual<{
     timeZone: string;
   }) => unknown;
 }>("../dashboard/components/home-rows.tsx");
+const { TestAppSwitch } = await vi.importActual<{
+  TestAppSwitch: (props: {
+    appId: string;
+    position: string;
+    waitSeconds: number;
+  }) => unknown;
+}>("../dashboard/components/test-app-switch.tsx");
+const { createElement } = await vi.importActual<{
+  createElement: (type: unknown, props: object) => unknown;
+}>("../dashboard/node_modules/react/index.js");
 const { default: AppPage } = await vi.importActual<{
   default: (props: {
     params: Promise<{ id: string }>;
@@ -809,3 +819,16 @@ test("a rate limited app that we stopped trying is told as before", async () => 
     /^\[Action needed\] Orders app has failed for \d+ seconds? and we have stopped trying$/,
   );
 }, 30_000);
+
+test("the wait of a test app can be picked only while its switch is on Rate limited", () => {
+  const show = (position: string) =>
+    textOf(
+      createElement(TestAppSwitch, { appId: "", position, waitSeconds: 180 }),
+    );
+  const help = "The test app tells us to wait this long before we try again.";
+  expect(show("rate_limited")).toContain(
+    `${help} 90 seconds 3 minutes 10 minutes`,
+  );
+  expect(show("failing")).toContain("Rate limited");
+  expect(show("failing")).not.toContain(help);
+});

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   addApp,
   addSender,
@@ -8,10 +9,16 @@ import {
 } from "database/account";
 import { findApp } from "database/app";
 import { createPrisma, type SenderKind } from "database/client";
-import { updateApp } from "database/controls";
+import { tryAppNow, updateApp } from "database/controls";
 import { findEvent } from "database/event";
+import { findHome } from "database/home";
+import { openQueue } from "database/open-queue";
 import { rules } from "database/rules";
-import { listReceipts, setTestAppSwitch } from "database/test-app";
+import {
+  listReceipts,
+  setTestAppSwitch,
+  setTestAppWait,
+} from "database/test-app";
 import pg from "pg";
 import { createReceiver } from "receiver/receive";
 import { serve } from "receiver/serve";
@@ -26,6 +33,8 @@ const pool = new pg.Pool({ connectionString: databaseUrl });
 const prisma = createPrisma(pool);
 const receiver = createReceiver(databaseUrl);
 const testApp = createTestApp(databaseUrl);
+// As the dashboard has it.
+const queue = openQueue(pool, "pgboss");
 const normalRules = { ...rules };
 // Every request the test-app program got, by the URL of the test app.
 const asked = new Map<
@@ -70,6 +79,7 @@ afterAll(async () => {
   await hosted.close();
   await receiver.close();
   await testApp.close();
+  await queue.stop();
   await prisma.$disconnect();
   await pool.end();
 });
@@ -516,4 +526,81 @@ test("on Failing the route is paused after 3 failures in a row, and back on Work
     ),
   ).toHaveLength(1);
   expect((await receipts()).total).toBe(4);
+});
+
+test("on Rate limited nothing goes out before the wait that the test app asks for, and back on Working everything held is delivered", async () => {
+  const { account, app, post, receipts, deliveries } = await setUp();
+  await setTestAppSwitch(prisma, account.id, app.id, "rate_limited");
+  await setTestAppWait(prisma, account.id, app.id, 180);
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 1],
+    secondsBetweenChecks: 1,
+  });
+  await post();
+  await until(
+    async () => (await deliveries())[0]?.tries[0]?.outcome === "failure",
+  );
+  const [first] = await deliveries();
+  expect(first?.tries).toMatchObject([
+    {
+      replyCode: 429,
+      reason: null,
+      replyText: "This test app is switched to Rate limited.",
+    },
+  ]);
+  expect(Number(first?.nextTryAt)).toBeGreaterThanOrEqual(
+    Number(first?.tries[0]?.finishedAt) + 180_000,
+  );
+
+  const route = async () =>
+    (await findApp(prisma, account.id, app.id))?.routes[0];
+  for (const id of ["evt_2", "evt_3"]) await post(`{"id":"${id}"}`);
+  await until(async () => (await route())?.state === "paused");
+  // Three checks at the usual pace.
+  await sleep(3_500);
+  expect(asked.get(app.url)?.requests).toHaveLength(3);
+  expect((await receipts()).total).toBe(3);
+  const last = Math.max(
+    ...(await deliveries()).map(({ tries: [only] }) =>
+      Number(only?.finishedAt),
+    ),
+  );
+  const askedUntil = new Date(last + 180_000).toISOString().slice(11, 16);
+  const { sentence, happeningNow } = await findHome(prisma, account.id, "UTC");
+  expect(sentence).toBe("Test app 1 is rate limited.");
+  expect(happeningNow[0]?.facts[0]).toContain(
+    `The app asked us to wait. We try again at ${askedUntil}.`,
+  );
+
+  await setTestAppSwitch(prisma, account.id, app.id, "working");
+  await tryAppNow(prisma, queue, account.id, app.id);
+  await until(async () =>
+    (await deliveries()).every(({ state }) => state === "delivered"),
+  );
+}, 30_000);
+
+test("a test app on Rate limited asks for 90 seconds until its owner picks another of the three waits", async () => {
+  const { account, app } = await setUp();
+  const other = await setUp();
+  await setTestAppSwitch(prisma, account.id, app.id, "rate_limited");
+  const ask = async () => {
+    const reply = await fetch(app.url, {
+      method: "POST",
+      body: '{"id":"evt_1"}',
+    });
+    expect(reply.status).toBe(429);
+    return reply.headers.get("Retry-After");
+  };
+  expect(await ask()).toBe("90");
+  await setTestAppWait(prisma, account.id, app.id, 600);
+  expect(await ask()).toBe("600");
+  await expect(setTestAppWait(prisma, account.id, app.id, 45)).rejects.toThrow(
+    "The wait can be 90, 180 or 600 seconds",
+  );
+  await expect(
+    setTestAppWait(prisma, other.account.id, app.id, 90),
+  ).rejects.toThrow();
+  expect(await ask()).toBe("600");
+  // No worker sent these.
+  asked.clear();
 });
