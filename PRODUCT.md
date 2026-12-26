@@ -22,7 +22,9 @@ Riya should not have to do anything after 20 minutes of downtime. Catchup saves 
 
 A delivery that fails is tried again after 10 seconds, then 1 minute, 5 minutes and 30 minutes. After 3 failures in a row from one sender, Catchup stops sending that sender's events to the app and holds them. It checks the app once a minute at first, for up to 3 days. When one event gets through, it sends the rest by itself, oldest first.
 
-So after last night, the customer's payment would have reached her server about a minute after it came back. Riya would open the dashboard to "Nothing needs you." and one line saying how many events waited and that all of them were delivered.
+Take last night as the example. A customer paid while her server was down, so Catchup held that payment event. About a minute after her server was up again, Catchup delivered it and the order went through.
+
+In the morning Riya opens the dashboard and reads "Nothing needs you." Below that, one line tells her how many events waited during the outage and that all of them were delivered.
 
 By default, she hears about an outage only if the app is still failing after 30 minutes. She gets one email then, and another when it works again. If one event keeps failing while others get through, Catchup stops after 5 tries and tells her.
 
