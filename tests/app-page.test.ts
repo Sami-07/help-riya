@@ -354,6 +354,23 @@ test("the page counts the stuck events of each sender, and what arrived and was 
   expect(await last24Hours()).toMatchObject({ arrived: 6, delivered: 4 });
 });
 
+test("an address with the ID of the app in capitals tells of its failed try too", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openAppPage(app.url);
+  await runWorker({
+    secondsBetweenTries: [0, 0, 0, 0],
+    failuresInARowBeforePause: 10,
+  });
+  await owner.post();
+  await owner.finished();
+  for (const id of [owner.appId, owner.appId.toUpperCase()])
+    expect(await findApp(prisma, owner.accountId, id)).toMatchObject({
+      id: owner.appId,
+      last24Hours: { hasFailedTry: true },
+    });
+});
+
 test("the page counts every event that came in at the same moment, also when the first one is saved last", async () => {
   const app = apps.add();
   app.switch = "failing";

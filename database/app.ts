@@ -125,7 +125,7 @@ export async function findApp(
         (sum, { last24Hours: { delivered } }) => sum + delivered,
         0,
       ),
-      hasFailedTry: withFailedTry.has(appId),
+      hasFailedTry: withFailedTry.has(app.id),
     },
     lastReply,
   };
