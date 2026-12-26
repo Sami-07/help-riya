@@ -1,9 +1,18 @@
 "use client";
 
 import { unstable_rethrow } from "next/navigation";
-import { startTransition, useActionState, type ReactNode } from "react";
+import {
+  startTransition,
+  useActionState,
+  useEffect,
+  useState,
+  type ReactNode,
+} from "react";
 import { WorkingButton } from "./working-button";
 
+type Result = { problem: string | undefined };
+
+/** An action that stays on the page shows "Saved" for a moment when it finds no problem. */
 export function ActionForm({
   action,
   button,
@@ -15,17 +24,31 @@ export function ActionForm({
   workingText: string;
   children: ReactNode;
 }) {
-  const [problem, submit, isWorking] = useActionState(
-    async (_: string | undefined, form: FormData) => {
+  const [result, submit, isWorking] = useActionState(
+    async (_: Result | undefined, form: FormData): Promise<Result> => {
       try {
-        return await action(form);
+        return { problem: await action(form) };
       } catch (error) {
         unstable_rethrow(error);
-        return "No answer came back, so this may not be saved. Reload the page to see before you try again.";
+        return {
+          problem:
+            "No answer came back, so this may not be saved. Reload the page to see before you try again.",
+        };
       }
     },
     undefined,
   );
+  const [seen, setSeen] = useState<Result>();
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setSeen(result);
+    }, 2_000);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [result]);
+  const problem = result?.problem;
+  const isSaved = result && !problem && result !== seen && !isWorking;
   return (
     <form
       className="space-y-6"
@@ -44,14 +67,20 @@ export function ActionForm({
           {problem}
         </p>
       )}
-      <WorkingButton
-        type="submit"
-        size="lg"
-        isWorking={isWorking}
-        workingText={workingText}
-      >
-        {button}
-      </WorkingButton>
+      <div className="flex items-center gap-3">
+        <WorkingButton
+          type="submit"
+          size="lg"
+          isWorking={isWorking}
+          workingText={workingText}
+        >
+          {button}
+        </WorkingButton>
+        {/* Always here: a screen reader tells only what changes in it. */}
+        <p role="status" className="text-sm text-muted-foreground">
+          {isSaved && "Saved"}
+        </p>
+      </div>
     </form>
   );
 }

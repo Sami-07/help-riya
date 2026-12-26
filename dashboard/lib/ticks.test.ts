@@ -120,3 +120,8 @@ test("only one ticked event that goes to one app is re-sent without a question",
   expect(goesWithoutQuestion(1, [{ count: 1 }, { count: 1 }])).toBe(false);
   expect(goesWithoutQuestion(1, [])).toBe(false);
 });
+
+test("a button that always asks does so for one event to one app too", () => {
+  expect(goesWithoutQuestion(1, [{ count: 1 }], true)).toBe(false);
+  expect(goesWithoutQuestion(1, [{ count: 1 }], false)).toBe(true);
+});

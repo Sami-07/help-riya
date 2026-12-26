@@ -48,12 +48,16 @@ export function KeepResendNote({ children }: { children: ReactNode }) {
   );
 }
 
-/** Asks how many events go to each app, and then sends exactly those. One event alone goes out without the question. */
+/**
+ * Asks how many events go to each app, and then sends exactly those. Without `alwaysAsks` one event alone goes out
+ * without the question.
+ */
 export function ResendSelected({
   number,
   ticked = number,
   selection,
   onSent,
+  alwaysAsks = false,
   size = "sm",
   children = `Re-send ${number.toLocaleString("en-IN")}`,
 }: {
@@ -63,6 +67,7 @@ export function ResendSelected({
   ticked?: number;
   selection: Selection;
   onSent?: () => void;
+  alwaysAsks?: boolean;
 } & Pick<ComponentProps<typeof Button>, "size" | "children">) {
   const [question, setQuestion] = useState<Question>();
   const [isOpen, setIsOpen] = useState(false);
@@ -90,7 +95,8 @@ export function ResendSelected({
         if (typeof answer === "string") setProblem(answer);
         else {
           setQuestion(answer);
-          if (goesWithoutQuestion(ticked, answer.apps)) send(answer.id, 1);
+          if (goesWithoutQuestion(ticked, answer.apps, alwaysAsks))
+            send(answer.id, 1);
           else setIsOpen(true);
         }
       } catch {
@@ -133,7 +139,7 @@ export function ResendSelected({
         <WorkingButton
           size={size}
           isWorking={isCounting || (isSending && !isOpen)}
-          workingText={ticked === 1 ? "Re-sending" : "Counting"}
+          workingText={ticked === 1 && !alwaysAsks ? "Re-sending" : "Counting"}
           onClick={ask}
         >
           {children}

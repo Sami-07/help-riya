@@ -15,6 +15,18 @@ import { countResendable, resendCounted } from "database/resend";
 import { afterAll, expect, test, vi } from "vitest";
 import { apps, pool, prisma, runWorker, sendTo, until } from "./event-path.ts";
 
+// Not plain imports: the types of the dashboard are checked with its own settings, not with those of the tests.
+const { HomeTable } = await vi.importActual<{
+  HomeTable: (props: {
+    table: Awaited<ReturnType<typeof findHomeTable>>;
+    home: Awaited<ReturnType<typeof findHome>>;
+    timeZone: string;
+  }) => unknown;
+}>("../dashboard/components/home-table.tsx");
+const { renderToStaticMarkup } = await vi.importActual<{
+  renderToStaticMarkup: (element: unknown) => string;
+}>("../dashboard/node_modules/react-dom/server.js");
+
 // As the dashboard has it.
 const queue = openQueue(pool, "pgboss");
 afterAll(() => queue.stop());
@@ -73,6 +85,16 @@ async function openHome(...urls: string[]) {
   };
 }
 
+/** What Home's table says of each app that works, up to its address. */
+async function tellWorking(accountId: string) {
+  const table = await findHomeTable(prisma, accountId);
+  const home = await findHome(prisma, accountId, "UTC");
+  return renderToStaticMarkup(HomeTable({ table, home, timeZone: "UTC" }))
+    .replace(/<[^>]+>/g, "")
+    .match(/Working.*?(?=http)/g);
+}
+const HAD_NONE = "Working. No failed delivery in the last 24 hours";
+
 const WORKING = { state: "working", since: null };
 const POLL = { timeout: 12_000, interval: 50 };
 const QUICK = { secondsBetweenTries: [0, 0, 0, 0], secondsBetweenChecks: 0.5 };
@@ -111,6 +133,61 @@ test("on a normal day each app is a group with its address and one row per sende
   expect(atAnalytics?.rows[1]?.lastReply?.finishedAt).toEqual(
     delivery?.finishedAt,
   );
+});
+
+test("only an app without a failed try in the last 24 hours is said to have had none, as on its own page", async () => {
+  const [flaky, healthy] = [apps.add(), apps.add()];
+  flaky.answer = () => ({ status: flaky.requests.length < 3 ? 500 : 200 });
+  const owner = await openHome(flaky.url, healthy.url);
+  await runWorker(QUICK);
+  await owner.post();
+  await owner.finished();
+  expect(await owner.outagesOf(flaky.url)).toMatchObject({ last24Hours: [] });
+  const { deliveries = [] } = (await owner.events())[0] ?? {};
+  expect(deliveries.map(({ state }) => state)).toEqual([
+    "delivered",
+    "delivered",
+  ]);
+
+  const told = async () => {
+    const { apps } = await owner.table();
+    const pages = await Promise.all(
+      apps.map(({ id }) => findApp(prisma, owner.accountId, id)),
+    );
+    return {
+      onHome: await tellWorking(owner.accountId),
+      onPages: pages.map((page) => page?.last24Hours.hasFailedTry),
+    };
+  };
+  expect(await told()).toEqual({
+    onHome: ["Working", HAD_NONE],
+    onPages: [true, false],
+  });
+  expect(await at(Date.now() + DAY + MINUTE, told)).toEqual({
+    onHome: [HAD_NONE, HAD_NONE],
+    onPages: [false, false],
+  });
+});
+
+test("an app whose only stuck event is older than 24 hours is not said to have had no failed delivery", async () => {
+  const app = apps.add();
+  app.switch = "failing";
+  const owner = await openHome(app.url);
+  await runWorker({ ...QUICK, failuresInARowBeforePause: 100 });
+  await owner.post();
+  await owner.finished();
+  const aDayLater = <T>(look: () => Promise<T>) =>
+    at(Date.now() + DAY + MINUTE, look);
+  expect((await aDayLater(owner.table)).apps).toMatchObject([
+    { ...WORKING, hasFailedTry: false, rows: [{ stuck: 0 }] },
+  ]);
+  const told = () => tellWorking(owner.accountId);
+  expect(await aDayLater(told)).toEqual(["Working"]);
+
+  app.switch = "working";
+  await owner.resendAll();
+  await owner.finished();
+  expect(await aDayLater(told)).toEqual([HAD_NONE]);
 });
 
 test("an amber mark begins when the app's failure did, and a sender that failed later has a mark of its own", async () => {
@@ -725,6 +802,7 @@ test("Not sent is in no count, a sender turned off has no row, and Stuck and Wai
   expect(await counts()).toEqual([shopify]);
   // Its stuck event still needs her, so the app did not go without a failed delivery.
   expect((await owner.table()).apps).toMatchObject([{ hasStuck: true }]);
+  expect((await owner.table()).apps).toMatchObject([{ hasFailedTry: true }]);
   await owner.tick(senderId ?? "");
   expect(await counts()).toEqual([
     ["Stripe", { arrived: 2, delivered: 1, waiting: 0, stuck: 1 }],
