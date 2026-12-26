@@ -50,6 +50,12 @@ describe.runIf(process.env.VERCEL_BUILD)("the builds for Vercel", () => {
     // What is committed, without `.env`.
     execFileSync("git", ["clone", "--quiet", ".", repo], { stdio: "inherit" });
     mkdirSync(join(repo, ".vercel"));
+    execSync("pnpm install --frozen-lockfile", {
+      cwd: repo,
+      // `vercel build` sets it too. Without it pnpm would see other settings there and install again.
+      env: { ...process.env, CI: "1" },
+      stdio: "inherit",
+    });
   }, FILES_WITHIN_MS);
 
   afterAll(async () => {
@@ -62,6 +68,11 @@ describe.runIf(process.env.VERCEL_BUILD)("the builds for Vercel", () => {
     const output = join(folder, program);
 
     beforeAll(() => {
+      // Vercel brings `node_modules` back from the last build, but not this folder.
+      rmSync(join(repo, "database/generated"), {
+        recursive: true,
+        force: true,
+      });
       // With this file there the build does not ask Vercel for the project. The `vercel.json` of a program wins over it.
       writeFileSync(
         join(repo, ".vercel/project.json"),
