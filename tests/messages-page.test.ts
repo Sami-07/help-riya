@@ -224,7 +224,7 @@ test.each([
   30_000,
 );
 
-test("the row of an app that we still try for one sender says to press Resume for the senders we stopped trying", async () => {
+test("the row of an app that we still try for one sender says to press Send all for the senders we stopped trying", async () => {
   const owner = await openAccount();
   const posters = [
     await owner.addPoster("shopify"),
@@ -257,10 +257,10 @@ test("the row of an app that we still try for one sender says to press Resume fo
   ]);
   const [still, failing] = rows;
   expect(failing?.short).toMatch(
-    /for \d+ minutes now\.We have stopped trying Shopify\. Its events are saved\. Press Resume when the app is fixed\.Open Orders app in Catchup$/,
+    /for \d+ minutes now\.We have stopped trying Shopify\. Its events are saved\. Press Send all when the app is fixed\.Open Orders app in Catchup$/,
   );
   expect(still?.short).toMatch(
-    /3 events are waiting\.We have stopped trying (Shopify and GitHub|GitHub and Shopify)\. Their events are saved\. Press Resume when the app is fixed\.Open Orders app in Catchup$/,
+    /3 events are waiting\.We have stopped trying (Shopify and GitHub|GitHub and Shopify)\. Their events are saved\. Press Send all when the app is fixed\.Open Orders app in Catchup$/,
   );
 }, 30_000);
 
@@ -336,7 +336,7 @@ test("the rows of an app that still fails and of one we stopped trying do not sa
   ]);
   const [stopped, still] = rows;
   expect(stopped?.short).toMatch(
-    /^Stopped trying.*\[Action needed\] Orders app has failed for 3 days and we have stopped trying1 event is saved\. Press Resume when the app is fixed\.Open Orders app in Catchup$/,
+    /^Stopped trying.*\[Action needed\] Orders app has failed for 3 days and we have stopped trying1 event is saved\. Press Send all when the app is fixed\.Open Orders app in Catchup$/,
   );
   expect(still?.short).toMatch(
     /^Failing.*\[Action needed\] Orders app is still failingSince \w+ \d\d:\d\d UTC\. 1 event is waiting\.Open Orders app in Catchup$/,

@@ -495,16 +495,15 @@ test("what the owner pressed during an outage is among its steps, in time order"
   await owner.pause();
   await owner.resume();
 
-  const RESUMED = "You pressed Resume. The events we held started going out.";
   expect(await owner.steps()).toEqual([
     FIRST,
     PAUSED,
     "You pressed Try now.",
     FAILED,
     "You paused Orders app, and we stopped sending to it.",
-    RESUMED,
+    "You pressed Resume. The events we held started going out.",
     PAUSED,
-    RESUMED,
+    "You pressed Send all. The events we held started going out.",
     "The 1 waiting event was delivered.",
   ]);
   const times = (await owner.panel()).steps.map(({ at }) => at.getTime());

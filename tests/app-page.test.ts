@@ -22,6 +22,7 @@ import { afterAll, expect, onTestFinished, test, vi } from "vitest";
 import {
   countStuckToResend,
   isSendingAgain,
+  tellButtons,
   tellResume,
   tellState,
   tellStoppedTrying,
@@ -274,11 +275,16 @@ test("a failing app that its owner pauses is not checked, and Resume sends again
     waiting: 1,
     lastReply: { replyCode: 500, replyText: "Something broke" },
   });
+  expect(tellResume(await owner.page())).toBe("Send all");
+  expect(tellButtons(await owner.page())).toBe(
+    "Try now sends one waiting event to see if the app works again. Send all sends every waiting event now. Pause stops the checks until you resume.",
+  );
   await owner.pause();
   for (const body of ["2", "3", "4"]) await owner.post(body);
   await sleep(3_000);
   expect(app.requests).toHaveLength(3);
   expect((await owner.page()).state).toBe("paused_by_owner");
+  expect(tellResume(await owner.page())).toBe("Resume and send 4");
 
   await owner.resume();
   await until(async () => (await owner.page()).routes[0]?.pauseNumber === 3);
@@ -1737,7 +1743,12 @@ test("the page tells how many events are saved for an app that we stopped trying
     20_000,
   );
   expect(tellStoppedTrying(await owner.page())).toBe(
-    "Orders app has failed for 0 minutes and we have stopped trying. 5 events are saved. Press Resume when the app is fixed.",
+    "Orders app has failed for 0 minutes and we have stopped trying. 5 events are saved. Press Send all when the app is fixed.",
+  );
+  expect(tellResume(await owner.page())).toBe("Send all");
+  // The checks have stopped already, so Pause has none to stop.
+  expect(tellButtons(await owner.page())).toBe(
+    "Try now sends one waiting event from each failing sender to see if the app works again. Send all sends every waiting event now.",
   );
   const goOn = await untickHalfWay(owner);
   const page = await owner.page();

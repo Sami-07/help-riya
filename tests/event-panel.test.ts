@@ -266,7 +266,7 @@ test("one that is stuck after a try was lost to a restart says that no reply of 
   ]);
 }, 60_000);
 
-test("what was held says whether it was sent when the app answered again or after the owner pressed Resume", async () => {
+test("what was held says whether it was sent when the app answered again or after the owner pressed Send all", async () => {
   const { app, post, panels, finished, routeTo, resume } = await setUp();
   const lastLines = async () =>
     (await panels()).map(({ delivery }) => delivery.history.at(-1)?.words);
@@ -296,7 +296,7 @@ test("what was held says whether it was sent when the app answered again or afte
   await resume();
   await finished();
   expect((await lastLines()).at(-1)).toBe(
-    "Sent after you pressed Resume: 200 OK",
+    "Sent after you pressed Send all: 200 OK",
   );
 }, 30_000);
 
