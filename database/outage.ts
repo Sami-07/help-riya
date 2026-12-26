@@ -649,7 +649,7 @@ function tellSteps(
       at,
       text:
         button === "resume"
-          ? "You pressed Resume. The events we held started going out."
+          ? `You pressed ${presses.pauses.some(({ endedAt }) => endedAt?.getTime() === at.getTime()) ? "Resume" : "Send all"}. The events we held started going out.`
           : "You pressed Try now.",
     });
   for (const { startedAt } of presses.pauses)

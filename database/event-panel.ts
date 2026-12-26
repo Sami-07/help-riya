@@ -223,9 +223,9 @@ function historyOf(
       );
     const lastPauseBefore = (at: Date) =>
       [...pauses, ...ownerPauses]
-        .flatMap(({ endedAt, isAnswered }) =>
+        .flatMap(({ startedAt, endedAt, isAnswered }) =>
           endedAt && ranFrom < endedAt && endedAt <= at
-            ? [{ endedAt, isAnswered }]
+            ? [{ startedAt, endedAt, isAnswered }]
             : [],
         )
         .sort((a, b) => Number(a.endedAt) - Number(b.endedAt))
@@ -246,7 +246,7 @@ function historyOf(
         wasHeld && one.outcome === "success" && one.kind === "normal"
           ? pause.isAnswered
             ? "Sent when the app answered again"
-            : "Sent after you pressed Resume"
+            : `Sent after you pressed ${ownerPauses.some(({ endedAt }) => endedAt && pause.startedAt <= endedAt && endedAt <= pause.endedAt) ? "Resume" : "Send all"}`
           : `${nth(number)} try`;
       return {
         at: one.startedAt,

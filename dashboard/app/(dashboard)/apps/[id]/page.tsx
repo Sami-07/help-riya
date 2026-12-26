@@ -40,6 +40,7 @@ import {
   countStuckToResend,
   hasStoppedTrying,
   isSendingAgain,
+  tellButtons,
   tellResume,
   tellState,
   tellStoppedTrying,
@@ -68,6 +69,7 @@ export default keepLastGood(async function AppPage({
   const app = await findApp(prisma, accountId, id);
   if (!app) notFound();
   const { senders } = await getSendersAndApps();
+  const hasGithubSender = senders.some(({ kind }) => kind === "github");
   const routes = senders.map((sender) => ({
     sender,
     route: app.routes.find(({ senderId }) => senderId === sender.id),
@@ -127,6 +129,7 @@ export default keepLastGood(async function AppPage({
           tryNow={tryNow}
           message={failingMessage}
           code={code}
+          hasGithubSender={hasGithubSender}
           timeZone={timeZone}
         />
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -241,6 +244,7 @@ export default keepLastGood(async function AppPage({
               labelledBy="repository"
               repositoryId={app.repositoryId}
               repositories={repositories}
+              hasGithubSender={hasGithubSender}
               canRemove
             />
           </div>
@@ -289,6 +293,7 @@ export default keepLastGood(async function AppPage({
       {outage && !event && (
         <OutagePanel
           outage={outage}
+          hasGithubSender={hasGithubSender}
           timeZone={zone}
           show={show}
           onPageOfApp={app.id}
@@ -357,16 +362,17 @@ function Status({
   tryNow,
   message,
   code,
+  hasGithubSender,
   timeZone,
 }: {
   app: App;
   tryNow: { isBeingTried: boolean; lastReplyAt: string } | false;
   message: FailingMessage;
   code: Awaited<ReturnType<typeof findAppCodeLine>>;
+  hasGithubSender: boolean;
   timeZone: string | null;
 }) {
   const { state, lastReply } = app;
-  const failing = app.routes.filter((route) => route.state === "paused");
   const isPaused = state === "paused_by_owner";
   const hasStopped = hasStoppedTrying(app);
   const stoppedTrying = tellStoppedTrying(app);
@@ -401,7 +407,11 @@ function Status({
             , {when(lastReply.finishedAt, timeZone, true)}.
           </p>
         )}
-        <CodeNote appId={app.id} code={code} />
+        <CodeNote
+          appId={app.id}
+          code={code}
+          hasGithubSender={hasGithubSender}
+        />
       </div>
       <div className="mt-3 flex flex-wrap gap-2">
         {tryNow && (
@@ -424,7 +434,7 @@ function Status({
           <ActionButton
             variant={state === "failing" && !hasStopped ? "outline" : "default"}
             action={resumeApp.bind(null, app.id)}
-            workingText="Resuming"
+            workingText={state === "failing" ? "Sending" : "Resuming"}
           >
             {tellResume(app)}
           </ActionButton>
@@ -440,12 +450,7 @@ function Status({
         )}
       </div>
       {state === "failing" && (
-        <p className="mt-3 text-muted-foreground">
-          Try now sends one waiting event
-          {failing.length > 1 &&
-            ` from each ${failingWord(failing.every(({ isRateLimited }) => isRateLimited))} sender`}{" "}
-          to see if the app works again. Resume sends them all.
-        </p>
+        <p className="mt-3 text-muted-foreground">{tellButtons(app)}</p>
       )}
     </section>
   );

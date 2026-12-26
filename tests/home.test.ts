@@ -542,7 +542,7 @@ test("an app that we stopped checking needs her until she resumes it", async () 
       app: { id: owner.appId, name: "Orders app" },
       title: "Orders app has failed for 3 days",
       facts: [
-        "We have stopped trying. 2 events are saved. Press Resume when the app is fixed.",
+        "We have stopped trying. 2 events are saved. Press Send all when the app is fixed.",
         "Last reply: 500 Internal Server Error.",
       ],
       code: NOT_LINKED,
@@ -583,7 +583,7 @@ test("a sender we stopped trying needs her, also while we still try another one 
       {
         kind: "stopped",
         facts: [
-          "We have stopped trying Stripe. 1 event is saved. Press Resume when the app is fixed.",
+          "We have stopped trying Stripe. 1 event is saved. Press Send all when the app is fixed.",
           "Last reply: 500 Internal Server Error.",
         ],
         code: null,

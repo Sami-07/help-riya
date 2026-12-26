@@ -246,7 +246,7 @@ Last reply from the app: 429 Too Many Requests, Slow down.
 
 The app asked us to wait. We try Stripe again at 13:05. When the app answers, we will send everything that is waiting from Stripe. You do not need to re-send anything.
 
-We have stopped trying Shopify. Its events are saved. Press Resume when the app is fixed.
+We have stopped trying Shopify. Its events are saved. Press Send all when the app is fixed.
 
 We will email you when it is working again.
 
@@ -264,12 +264,12 @@ Open Orders app in Catchup`,
     heading: "Orders app has failed for 3 days and we have stopped trying",
     labels: ["That is", "Last reply from the app:"],
     rows: ["12 from Stripe", "8 from Shopify", "6 from GitHub"],
-    text: `Orders app has failed for 3 days and we have stopped trying. 26 events are saved. Press Resume when the app is fixed.
+    text: `Orders app has failed for 3 days and we have stopped trying. 26 events are saved. Press Send all when the app is fixed.
 
 That is 12 from Stripe, 8 from Shopify, 6 from GitHub.
 Last reply from the app: 500 Internal Server Error, Something broke.
 
-New events are still saved. When you press Resume, we will send everything that is saved.
+New events are still saved. When you press Send all, we will send everything that is saved.
 
 Open Orders app in Catchup`,
   },
@@ -349,6 +349,30 @@ Open Orders app in Catchup`,
         : []),
       ["Open Orders app in Catchup", LINK],
     ]);
+  },
+);
+
+test.each([
+  [7, 24],
+  [14, 24],
+  [100, 27],
+  [12_345, 45],
+  [1_234_567, 63],
+])(
+  "with a longest count of %i every count has %i pixels and stays on one line",
+  async (count, width) => {
+    const { html } = await send(
+      "failing",
+      failingWords({ ...failing, waiting: waiting(count, 5, 0) }),
+    );
+    const cells = [...html.matchAll(/<td[^>]*>(\d+)<\/td>/g)];
+    expect(cells.map(([, text]) => text)).toEqual([String(count), "5"]);
+    for (const [cell] of cells) {
+      expect(cell).toContain(` width="${String(width)}"`);
+      expect(cell).not.toMatch(/[;"]width:/);
+      expect(cell).toContain("white-space:nowrap");
+      expect(cell).not.toContain("word-break:break-word");
+    }
   },
 );
 

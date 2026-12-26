@@ -87,9 +87,9 @@ export function stoppedTryingWords(facts: Failure) {
   return {
     subject: `[Action needed] ${failed}`,
     paragraphs: [
-      `${failed}. ${are(waiting.length, "saved")}. Press Resume when the app is fixed.`,
+      `${failed}. ${are(waiting.length, "saved")}. Press Send all when the app is fixed.`,
       lines(thatIs(waiting), lastReplyIs(facts.lastReply)),
-      "New events are still saved. When you press Resume, we will send everything that is saved.",
+      "New events are still saved. When you press Send all, we will send everything that is saved.",
     ],
   };
 }
@@ -189,7 +189,7 @@ function weGoOn(facts: Checked) {
     `${pace} When the app answers, we will send everything that is waiting${from}. You do not need to re-send anything.`,
     ...(stopped.length > 0
       ? [
-          `We have stopped trying ${list(stopped)}. ${stopped.length === 1 ? "Its" : "Their"} events are saved. Press Resume when the app is fixed.`,
+          `We have stopped trying ${list(stopped)}. ${stopped.length === 1 ? "Its" : "Their"} events are saved. Press Send all when the app is fixed.`,
         ]
       : []),
     `We will ${facts.hasRealInbox ? "email you" : "post a message here"} when it is working again.`,

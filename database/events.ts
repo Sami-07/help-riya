@@ -18,8 +18,8 @@ import { rules } from "./rules.ts";
 /** What is read of older events in one go. */
 const BYTES_AT_ONCE = 16_000_000;
 /**
- * Of the whole database, however many copies of the dashboard run. Supabase's pooler has 15 connections for the whole
- * product, and searches must leave most of them for saving events.
+ * Of the whole database, however many copies of the dashboard run. Supabase's pooler has 15 connections for dashboard,
+ * receiver and test app together, and searches must leave most of them for saving events.
  */
 export const SEARCHES_AT_ONCE = 6;
 const TRY_AGAIN_AFTER_MS = 50;
