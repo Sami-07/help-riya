@@ -2,6 +2,7 @@
 .env*
 !.env.example
 !.env.development
+demo-logins.*.txt
 node_modules/
 .next/
 next-env.d.ts
