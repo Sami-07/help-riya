@@ -1,6 +1,8 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  // At its usual place it covers the sign-out icon.
+  devIndicators: { position: "bottom-right" },
   // Without these two, "next dev" writes a notes file into this folder.
   agentRules: false,
   experimental: { agentUpgrade: false },

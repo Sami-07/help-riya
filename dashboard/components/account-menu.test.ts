@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, expect, test, vi } from "vitest";
-import { AccountMenu } from "./account-menu";
+import { AccountBlock, AccountMenu } from "./account-menu";
 
 type Item = { closeOnClick?: boolean; onClick?: () => void };
 
@@ -41,41 +41,81 @@ beforeEach(() => {
   signOut.mockReset();
 });
 
-/** What stands in the open menu, line by line. */
-function opened() {
-  const html = renderToStaticMarkup(
-    createElement(AccountMenu, { email: "riya@shop.in" }),
-  );
-  const [, menu = ""] = html.split("<section");
-  const [label = "", item = ""] = menu.split(/(?=<[^>]*role="menuitem")/);
-  const textOf = (part: string) => part.replace(/^[^<]*>|<[^>]+>/g, "");
+const EMAIL = "riya.with.a.very.long.name@orders.of.a.shop.example.in";
+
+const LAYOUTS = [
+  {
+    width: "phone",
+    Account: AccountMenu,
+    before: ["R"],
+    inMenu: [EMAIL, "Sign out"],
+  },
+  {
+    width: "wide screen",
+    Account: AccountBlock,
+    before: ["R", EMAIL],
+    inMenu: ["Sign out"],
+  },
+];
+
+/** What stands there before a press, and what the open menu adds. */
+function opened(Account: typeof AccountMenu) {
+  const html = renderToStaticMarkup(createElement(Account, { email: EMAIL }));
+  const [before = "", menu = ""] = html.split("<section");
+  const textsOf = (part: string) => part.match(/(?<=>)[^<]+/g) ?? [];
   return {
-    label: textOf(label),
-    item: textOf(item),
-    canBePressed: !item.includes('aria-disabled="true"'),
+    before: textsOf(before),
+    inMenu: textsOf(menu),
+    title: / title="([^"]*)"[^>]*>[^<]*@/.exec(html)?.[1],
+    canBePressed: !menu.includes('aria-disabled="true"'),
   };
 }
-const READY = { label: "riya@shop.in", item: "Sign out", canBePressed: true };
-const WORKING = { ...READY, item: "Signing out", canBePressed: false };
 
-test("the menu shows the email and signs out to the sign-in page, and stays open meanwhile", () => {
-  signOut.mockReturnValue(new Promise(() => {}));
-  expect(opened()).toEqual(READY);
-  expect(page.item.closeOnClick).toBe(false);
-  expect(signOut).not.toHaveBeenCalled();
-  page.item.onClick?.();
-  expect(signOut.mock.calls).toEqual([[{ redirectUrl: "/sign-in" }]]);
-  expect(opened()).toEqual(WORKING);
-});
+test.each(LAYOUTS)(
+  "on a $width the menu signs out to the sign-in page, and stays open meanwhile",
+  ({ Account, before, inMenu }) => {
+    signOut.mockReturnValue(new Promise(() => {}));
+    expect(opened(Account)).toEqual({
+      before,
+      inMenu,
+      title: EMAIL,
+      canBePressed: true,
+    });
+    expect(page.item.closeOnClick).toBe(false);
+    expect(signOut).not.toHaveBeenCalled();
+    page.item.onClick?.();
+    expect(signOut.mock.calls).toEqual([[{ redirectUrl: "/sign-in" }]]);
+    expect(opened(Account)).toEqual({
+      before,
+      inMenu: [...inMenu.slice(0, -1), "Signing out"],
+      title: EMAIL,
+      canBePressed: false,
+    });
+  },
+);
 
-test("a sign-out that failed can be tried again", async () => {
-  signOut.mockRejectedValue(new Error("No connection"));
-  opened();
-  page.item.onClick?.();
-  expect(opened()).toEqual(WORKING);
-  await vi.waitFor(() => {
-    expect(opened()).toEqual(READY);
-  });
-  page.item.onClick?.();
-  expect(signOut).toHaveBeenCalledTimes(2);
+test.each(LAYOUTS)(
+  "on a $width a sign-out that failed can be tried again",
+  async ({ Account }) => {
+    signOut.mockRejectedValue(new Error("No connection"));
+    const ready = opened(Account);
+    page.item.onClick?.();
+    expect(opened(Account).canBePressed).toBe(false);
+    await vi.waitFor(() => {
+      expect(opened(Account)).toEqual(ready);
+    });
+    page.item.onClick?.();
+    expect(signOut).toHaveBeenCalledTimes(2);
+  },
+);
+
+test("a long email wraps in the phone's menu, where no title can be read, and stays on one line on a wide screen", () => {
+  const classesOfEmail = (Account: typeof AccountMenu) => {
+    const html = renderToStaticMarkup(createElement(Account, { email: EMAIL }));
+    const [tag = ""] = /<[^>]*>(?=[^<]*@)/.exec(html) ?? [];
+    return /class="([^"]*)"/.exec(tag)?.[1]?.split(" ") ?? [];
+  };
+  expect(classesOfEmail(AccountMenu)).toContain("wrap-anywhere");
+  expect(classesOfEmail(AccountMenu)).not.toContain("truncate");
+  expect(classesOfEmail(AccountBlock)).toContain("truncate");
 });

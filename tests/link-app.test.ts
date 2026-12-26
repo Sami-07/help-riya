@@ -11,7 +11,9 @@ vi.mock("../dashboard/lib/account.ts", async () => {
   const { findSendersAndApps } = await import("database/account");
   return {
     prisma,
+    savePrisma: prisma,
     getAccount: () => ({ id: login.accountId, timeZone: null }),
+    getAccountToSave: () => ({ id: login.accountId }),
     getSendersAndApps: () => findSendersAndApps(prisma, login.accountId),
   };
 });
