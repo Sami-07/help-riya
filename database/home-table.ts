@@ -103,7 +103,6 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
             : isFailing
               ? ("failing" as const)
               : ("working" as const),
-          /** Whether its open outage is told as rate limited and not as failing. */
           isRateLimited: outages.some(
             ({ id, isRateLimited }) => id === open?.id && isRateLimited,
           ),

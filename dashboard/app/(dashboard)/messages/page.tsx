@@ -78,7 +78,7 @@ const STATUSES: Record<MessageKind, Status> = {
   paused_by_owner: "Paused by you",
 };
 
-/** The end of the two subjects that say so, as the worker writes them. */
+/** Only the subject says so. It is as the worker writes it. */
 const IS_RATE_LIMITED =
   / is (still rate limited|rate limited\. .+ (is|are) waiting)$/;
 

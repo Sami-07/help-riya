@@ -26,7 +26,7 @@ export async function findOutagePanel(
 ) {
   const outage = await findOutage(prisma, accountId, outageId, eventsAtMost);
   if (!outage) return null;
-  const { app, startedAt, recoveredAt, overAt, lastReply } = outage;
+  const { app, startedAt, recoveredAt, overAt, lastFailure } = outage;
   const [message, [stillStuck], resendable, resent, events, code, now, routes] =
     await Promise.all([
       tellMessage(prisma, outage, timeZone),
@@ -76,7 +76,7 @@ export async function findOutagePanel(
     /** What became since of those that were re-sent. The numbers above stay as they were. */
     resentSince: tellResent(resent),
     customers: outage.customers,
-    lastReply: lastReply && replyInWords(lastReply),
+    lastReply: lastFailure && replyInWords(lastFailure),
     code,
     steps: foldSteps(outage.steps, timeZone),
     /** The link to all of them. */

@@ -24,8 +24,8 @@ type Failure = Facts & {
 };
 type Checked = Failure & {
   secondsBetweenChecks: number;
-  /** When we try next, while that waits longer than usual because the app asked for it. */
-  waitsUntil: Date | null;
+  /** Stands in for how often we try, while the app has asked us to wait. */
+  asked: string | null;
   stillTried: string[];
   /** The senders that we have stopped trying while we still try the others. */
   stopped: string[];
@@ -177,14 +177,14 @@ export function pausedByOwnerWords(
 }
 
 function weGoOn(facts: Checked) {
-  const { secondsBetweenChecks, waitsUntil, stillTried, stopped } = facts;
+  const { secondsBetweenChecks, asked, stillTried, stopped } = facts;
   const [tried, from] =
     stopped.length > 0
       ? [` ${list(stillTried)}`, ` from ${list(stillTried)}`]
       : ["", ""];
-  const pace = waitsUntil
-    ? `The app asked us to wait. We try${tried} again at ${timeOf(waitsUntil, facts)}.`
-    : `We are still trying${tried} every ${every(secondsBetweenChecks)}.`;
+  const pace =
+    asked ??
+    `We are still trying${tried} every ${every(secondsBetweenChecks)}.`;
   return [
     `${pace} When the app answers, we will send everything that is waiting${from}. You do not need to re-send anything.`,
     ...(stopped.length > 0
@@ -276,7 +276,7 @@ const every = (seconds: number) => inUnits(seconds).replace(/^1 /, "");
 const clock = (at: Date, facts: Facts) =>
   [dayOf(at, facts), timeOf(at, facts)].filter((text) => text !== "").join(" ");
 
-function timeOf(at: Date, { timeZone }: Facts) {
+export function timeOf(at: Date, { timeZone }: Facts) {
   const time = at.toLocaleTimeString("en-GB", {
     timeZone: timeZone ?? "UTC",
     hour: "2-digit",

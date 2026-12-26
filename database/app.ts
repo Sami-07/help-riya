@@ -80,7 +80,6 @@ export async function findApp(
         isBeingChecked: openCheck !== null,
         /** How often we check it at this moment, or null when we do not. */
         secondsBetweenChecks: isChecked ? secondsBetweenChecks(route) : null,
-        /** When we check it next, while that waits longer than usual because the app asked for it. */
         waitsUntil: isChecked ? waitsUntil(route) : null,
         isRateLimited: isRateLimit(lastFailure),
         lastReply: reply,
@@ -112,7 +111,6 @@ export async function findApp(
     ...own,
     routes,
     state,
-    /** Whether its last outage is told as rate limited and not as failing. */
     isRateLimited: lastOutage?.isRateLimited ?? false,
     /** Since when it is paused, or fails. After a Resume it counts as failing until it answers. */
     since:

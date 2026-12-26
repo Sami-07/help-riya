@@ -28,7 +28,7 @@ export async function queueRouteJob(
   boss: PgBoss,
   route: Route,
   step: Omit<RouteJob, "routeId">,
-  afterSeconds: number,
+  startAfter: Date | number,
 ) {
   const jobId = randomUUID();
   await tx.route.update({ where: { id: route.id }, data: { jobId } });
@@ -39,7 +39,7 @@ export async function queueRouteJob(
       id: jobId,
       group: { id: route.appId },
       priority: AHEAD_OF_DELIVERIES,
-      startAfter: afterSeconds,
+      startAfter,
       db: fromPrisma(tx),
     },
   );
@@ -199,33 +199,50 @@ export function secondsBetweenChecks(route: Route) {
     : rules.secondsBetweenLaterChecks;
 }
 
-/** When the next check of a paused route goes out, while it waits longer than usual because the app asked for that. */
 export const waitsUntil = ({ askedToWaitUntil }: Route) =>
   Number(askedToWaitUntil) > Date.now() ? askedToWaitUntil : null;
 
-/** Of senders that are not tried equally often it has the shortest time, and of those that all wait the first to go out. */
-export function paceOf(routes: Route[]) {
-  const paces = routes.map((route) => ({
-    seconds: secondsBetweenChecks(route),
-    until: waitsUntil(route),
-  }));
-  const usual = paces.filter(({ until }) => !until);
-  const asked = paces.flatMap(({ until }) => until ?? []);
-  return {
-    secondsBetweenChecks: Math.min(
-      ...(usual.length > 0 ? usual : paces).map(({ seconds }) => seconds),
-    ),
-    waitsUntil:
-      usual.length > 0 ? null : new Date(Math.min(...asked.map(Number))),
-  };
+/** "The app asked us to wait. We try Stripe again at 09:31 and Shopify every minute.", or null when none of them waits. */
+export function tellWaits(
+  routes: (Route & { sender: { name: string } })[],
+  tellTime: (at: Date) => string,
+  isNamed = false,
+) {
+  const waiting = routes
+    .filter(waitsUntil)
+    .toSorted(
+      (one, other) =>
+        Number(one.askedToWaitUntil) - Number(other.askedToWaitUntil),
+    );
+  if (waiting.length === 0) return null;
+  const named = new Map<string, string[]>();
+  for (const route of new Set([...waiting, ...routes])) {
+    const until = waitsUntil(route);
+    const pace = until
+      ? `at ${tellTime(until)}`
+      : `every ${every(secondsBetweenChecks(route))}`;
+    named.set(pace, [...(named.get(pace) ?? []), route.sender.name]);
+  }
+  const list = new Intl.ListFormat("en-GB");
+  const tries = [...named].map(([pace, senders], index) =>
+    [
+      (isNamed || named.size > 1) && list.format(senders),
+      index === 0 && "again",
+      pace,
+    ]
+      .filter(Boolean)
+      .join(" "),
+  );
+  return `The app asked us to wait. We try ${list.format(tries)}.`;
 }
 
-export function tellPace(routes: Route[], timeZone: string | null) {
-  const { secondsBetweenChecks, waitsUntil } = paceOf(routes);
-  return waitsUntil
-    ? `The app asked us to wait. We try again at ${time(waitsUntil, timeZone)}.`
-    : `We try again every ${every(secondsBetweenChecks)}.`;
-}
+/** Of senders that are not tried equally often it tells the shortest time, unless one of them waits for the app. */
+export const tellPace = (
+  routes: Parameters<typeof tellWaits>[0],
+  timeZone: string | null,
+) =>
+  tellWaits(routes, (at) => time(at, timeZone)) ??
+  `We try again every ${every(Math.min(...routes.map(secondsBetweenChecks)))}.`;
 
 /** The try of the last check of a paused route, while its reply is not here. */
 export async function findOpenCheck(

@@ -53,7 +53,7 @@ const PUBLIC_ADDRESSES_ONLY = {
 const httpAgent = new RequestFilteringHttpAgent(PUBLIC_ADDRESSES_ONLY);
 const httpsAgent = new RequestFilteringHttpsAgent(PUBLIC_ADDRESSES_ONLY);
 
-// Its three forms in RFC 9110, section 5.6.7. The last one does not name its zone, which is GMT too.
+// The three forms in RFC 9110, section 5.6.7. The last one is in GMT too and does not say so.
 const HTTP_DATE =
   /^(\w{3}, \d\d \w{3} \d{4} [\d:]{8} GMT|\w{6,9}, \d\d-\w{3}-\d\d [\d:]{8} GMT|\w{3} \w{3} [ \d]\d [\d:]{8} \d{4})$/;
 
@@ -93,7 +93,7 @@ export async function send(event: SavedEvent, url: string) {
   }
 }
 
-/** Until when the app asks us to wait, or null. A wrong or hostile value must not hold an event back for days. */
+/** It has a limit, so that a wrong or hostile value cannot hold an event back for days. */
 function readRetryAfter({ statusCode, headers }: IncomingMessage, now: Date) {
   const asked = headers["retry-after"];
   if (!asked || (statusCode !== 429 && statusCode !== 503)) return null;

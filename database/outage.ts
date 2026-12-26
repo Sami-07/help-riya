@@ -63,19 +63,31 @@ export async function findOutage(
     include: WITH_APP,
   });
   if (!outage) return null;
-  const [counts, answers, customers, events, firstTry, tries, presses] =
-    await Promise.all([
-      countWaited(prisma, [outageId]),
-      findAnswers(prisma, [outageId]),
-      countCustomers(prisma, [outageId]),
-      findWaited(prisma, outageId, eventsAtMost),
-      findFirstTry(prisma, outage),
-      findPausesAndChecks(prisma, outageId),
-      findPresses(prisma, outage),
-    ]);
+  const [
+    counts,
+    answers,
+    customers,
+    events,
+    firstTry,
+    tries,
+    presses,
+    failures,
+  ] = await Promise.all([
+    countWaited(prisma, [outageId]),
+    findAnswers(prisma, [outageId]),
+    countCustomers(prisma, [outageId]),
+    findWaited(prisma, outageId, eventsAtMost),
+    findFirstTry(prisma, outage),
+    findPausesAndChecks(prisma, outageId),
+    findPresses(prisma, outage),
+    findLastFailures(prisma, [outageId]),
+  ]);
   const told = tell(outage, counts, answers);
   const lastReply =
     tries.findLast(({ outcome }) => outcome === "failure") ?? null;
+  const lastFailure = told.overAt
+    ? lastReply
+    : (failures.get(outageId) ?? null);
   const stuckReplies =
     outage.endedAt && told.stuck > 0
       ? await findStuckReplies(prisma, outageId)
@@ -85,7 +97,9 @@ export async function findOutage(
     customers: tellCustomers(told.waited, customers),
     /** What the app answered while it failed, not the answer that ended the outage. */
     lastReply,
-    isRateLimited: isRateLimit(lastReply),
+    /** While it goes on, also of a try that is not one of its steps. */
+    lastFailure,
+    isRateLimited: isRateLimit(lastFailure),
     events,
     steps: [
       ...tellSteps(outage, firstTry, tries, presses),
@@ -159,29 +173,45 @@ export async function findOutages(
     include: WITH_APP,
   });
   const ids = outages.map(({ id }) => id);
-  const [counts, answers, rateLimited] = await Promise.all([
+  const [counts, answers, failures] = await Promise.all([
     countWaited(prisma, ids),
     findAnswers(prisma, ids),
-    findRateLimited(prisma, ids),
+    findLastFailures(prisma, ids),
   ]);
   return outages.map((outage) => ({
     ...tell(outage, counts, answers),
-    isRateLimited: rateLimited.has(outage.id),
+    isRateLimited: isRateLimit(failures.get(outage.id)),
   }));
 }
 
-/** The IDs of those of these outages whose latest failed reply is a 429. */
-export async function findRateLimited(
+/** Of any try and not only of the steps of an outage, because the pages show the last reply of any. */
+export async function findLastFailures(
   prisma: PrismaClient,
   outageIds: string[],
 ) {
-  if (outageIds.length === 0) return new Set<string>();
-  const replies = await prisma.$queryRaw<
-    { outageId: string; replyCode: number | null }[]
+  if (outageIds.length === 0) return new Map<string, never>();
+  // A sender that gets through again must not hide what the app answers to one that does not.
+  const failures = await prisma.$queryRaw<
+    {
+      outageId: string;
+      replyCode: number | null;
+      reason: string | null;
+      replyText: string | null;
+    }[]
   >`
-    select distinct on ("outageId") "outageId", "replyCode" from "Try"
-    where "outageId" = any(${outageIds}::uuid[]) and outcome = 'failure' order by "outageId", "finishedAt" desc`;
-  return new Set(replies.filter(isRateLimit).map(({ outageId }) => outageId));
+    select distinct on (pause."outageId") pause."outageId", failed.*
+    from "RoutePause" pause
+    join "Outage" outage on outage.id = pause."outageId"
+    cross join lateral (
+      select "replyCode", reason, "replyText", "finishedAt" from "Try"
+      where "routeId" = pause."routeId" and outcome = 'failure' and "finishedAt" >= outage."startedAt"
+        and "finishedAt" <= coalesce(outage."endedAt", 'infinity')
+      order by "finishedAt" desc
+      limit 1
+    ) failed
+    where pause."outageId" = any(${outageIds}::uuid[])
+    order by pause."outageId", pause."endedAt" is null desc, failed."finishedAt" desc`;
+  return new Map(failures.map((failure) => [failure.outageId, failure]));
 }
 
 /** The newest outage of the app, however long ago, without what waited in it. */
@@ -192,9 +222,9 @@ export async function findLastOutage(prisma: PrismaClient, appId: string) {
     include: WITH_APP,
   });
   if (!outage) return null;
-  const [answers, rateLimited] = await Promise.all([
+  const [answers, failures] = await Promise.all([
     findAnswers(prisma, [outage.id]),
-    findRateLimited(prisma, [outage.id]),
+    findLastFailures(prisma, [outage.id]),
   ]);
   const told = tell(outage, [], answers);
   // Nobody waits for an answer to a sender that is off, also while the last of its events are still being cleared.
@@ -203,7 +233,7 @@ export async function findLastOutage(prisma: PrismaClient, appId: string) {
   );
   return {
     ...told,
-    isRateLimited: rateLimited.has(outage.id),
+    isRateLimited: isRateLimit(failures.get(outage.id)),
     /** Since when nothing shows that the app fails, or null while something does. */
     worksSince:
       told.overAt ??

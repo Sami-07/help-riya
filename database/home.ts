@@ -6,7 +6,7 @@ import {
   countStillStuck,
   customersInWords,
   findOutages,
-  findRateLimited,
+  findLastFailures,
   tellReply,
   tellSince,
 } from "./outage.ts";
@@ -179,7 +179,7 @@ export async function findStatusLine(prisma: PrismaClient, accountId: string) {
   if (apps.length === 0)
     return { tone: "warn" as const, text: "No apps yet", events };
   const paused = apps.filter(({ pausedByOwnerAt }) => pausedByOwnerAt);
-  const rateLimited = await findRateLimited(
+  const failures = await findLastFailures(
     prisma,
     apps.flatMap(({ routes }) =>
       routes.flatMap(({ state, outageId }) =>
@@ -193,7 +193,7 @@ export async function findStatusLine(prisma: PrismaClient, accountId: string) {
     const stopped = held.filter(({ checkingStoppedAt }) => checkingStoppedAt);
     const isWhole = stopped.length === routes.length;
     const isRateLimited = held.some(
-      ({ outageId }) => outageId && rateLimited.has(outageId),
+      ({ outageId }) => outageId && isRateLimit(failures.get(outageId)),
     );
     return [{ app: { name }, stopped, isWhole, isRateLimited }];
   });
@@ -226,7 +226,7 @@ export async function findStatusLine(prisma: PrismaClient, accountId: string) {
 export const tellSenders = (routes: { sender: { name: string } }[]) =>
   new Intl.ListFormat("en-GB").format(routes.map(({ sender }) => sender.name));
 
-/** All of them have to be rate limited to be called so. A 429 is a failure too. */
+/** A 429 is a failure too, so one that fails in another way makes all of them failing. */
 const failingWordOf = (rows: { isRateLimited: boolean }[]) =>
   failingWord(rows.every(({ isRateLimited }) => isRateLimited));
 

@@ -37,7 +37,7 @@ export async function queueDelivery(
   boss: PgBoss,
   delivery: { id: string; number: number; appId: string },
   triesLeft: number,
-  afterSeconds: number,
+  at: Date,
 ) {
   const jobId = randomUUID();
   await tx.delivery.update({
@@ -45,7 +45,7 @@ export async function queueDelivery(
     data: {
       jobId,
       triesLeft,
-      nextTryAt: new Date(Date.now() + afterSeconds * 1000),
+      nextTryAt: at,
     },
   });
   await boss.send(
@@ -56,7 +56,7 @@ export async function queueDelivery(
       group: { id: delivery.appId },
       // pg-boss takes the highest priority first, so the oldest delivery goes out first.
       priority: -delivery.number,
-      startAfter: afterSeconds,
+      startAfter: at,
       db: fromPrisma(tx),
     },
   );
@@ -279,28 +279,32 @@ async function startsWaitAgain(
   return taken !== null && pausedToo === 0 && told === 0;
 }
 
-/**
- * The time to the next check is counted from the start of the last one, not from its reply. It is longer when the app
- * asked for that.
- */
+/** The time to the next check is counted from the start of the last one, not from its reply. */
 export async function queueCheck(
   tx: Transaction,
   boss: PgBoss,
   route: Route,
   lastAt: Date,
-  askedToWaitUntil: Date | null = null,
+  askedToWaitUntil: Date | null,
 ) {
-  const usualAt = lastAt.getTime() + secondsBetweenChecks(route) * 1000;
-  const isLonger = Number(askedToWaitUntil) > usualAt;
+  const usualAt = await saveWait(tx, route, lastAt, askedToWaitUntil);
+  await queueRouteJob(tx, boss, route, {}, usualAt);
+}
+
+/** Only a wait that is longer than usual is saved, because the pages tell it as the time of the next check. */
+export async function saveWait(
+  tx: Transaction,
+  route: Route,
+  lastAt: Date,
+  askedToWaitUntil: Date | null,
+) {
+  const usualAt = new Date(
+    lastAt.getTime() + secondsBetweenChecks(route) * 1000,
+  );
+  const isLonger = Number(askedToWaitUntil) > usualAt.getTime();
   await tx.route.update({
     where: { id: route.id },
     data: { askedToWaitUntil: isLonger ? askedToWaitUntil : null },
   });
-  await queueRouteJob(
-    tx,
-    boss,
-    route,
-    {},
-    (Math.max(usualAt, Number(askedToWaitUntil)) - Date.now()) / 1000,
-  );
+  return usualAt;
 }
