@@ -1,4 +1,4 @@
-import type { PrismaClient, Route } from "./generated/client.ts";
+import { Prisma, type PrismaClient, type Route } from "./generated/client.ts";
 import { findLastOutage } from "./outage.ts";
 import { findOpenCheck, secondsBetweenChecks } from "./route.ts";
 import { rules } from "./rules.ts";
@@ -30,35 +30,30 @@ export async function findApp(
     },
   });
   if (!app) return null;
-  const lastOutage = await findLastOutage(prisma, appId);
+  const [lastOutage, withFailedTry] = await Promise.all([
+    findLastOutage(prisma, appId),
+    findAppsWithFailedTry(prisma, accountId, aDayAgo, appId),
+  ]);
   const isPausedByOwner = app.pausedByOwnerAt !== null;
   const routes = await Promise.all(
     app.routes.map(async (route) => {
       const isFailing = route.state === "paused";
       const isPaused = isFailing || isPausedByOwner;
-      const [
-        waiting,
-        stuck,
-        isSendingAgain,
-        openCheck,
-        reply,
-        arrived,
-        hasFailedTry,
-      ] = await Promise.all([
-        prisma.delivery.count({
-          where: { routeId: route.id, state: "waiting" },
-        }),
-        prisma.delivery.count({
-          where: { routeId: route.id, state: "stuck" },
-        }),
-        isPaused || !route.isOn || route.heldUpTo === null
-          ? false
-          : isHeldGoingOut(prisma, route),
-        findOpenCheck(prisma, route),
-        findLastReply(prisma, route.id),
-        countArrived(prisma, route.id, aDayAgo),
-        hasFailedSince(prisma, route.id, aDayAgo),
-      ]);
+      const [waiting, stuck, isSendingAgain, openCheck, reply, last24Hours] =
+        await Promise.all([
+          prisma.delivery.count({
+            where: { routeId: route.id, state: "waiting" },
+          }),
+          prisma.delivery.count({
+            where: { routeId: route.id, state: "stuck" },
+          }),
+          isPaused || !route.isOn || route.heldUpTo === null
+            ? false
+            : isHeldGoingOut(prisma, route),
+          findOpenCheck(prisma, route),
+          findLastReply(prisma, route.id),
+          countArrived(prisma, route.id, aDayAgo),
+        ]);
       return {
         ...route,
         waiting,
@@ -73,7 +68,7 @@ export async function findApp(
             ? secondsBetweenChecks(route)
             : null,
         lastReply: reply,
-        last24Hours: { ...arrived, hasFailedTry },
+        last24Hours,
       };
     }),
   );
@@ -130,25 +125,33 @@ export async function findApp(
         (sum, { last24Hours: { delivered } }) => sum + delivered,
         0,
       ),
-      // An outage can be from this time with no try in it: we had stopped trying, or the owner had paused the app.
-      hasFailedTry:
-        (lastOutage !== null &&
-          Number(lastOutage.endedAt ?? Infinity) >= Number(aDayAgo)) ||
-        routes.some(({ last24Hours }) => last24Hours.hasFailedTry),
+      hasFailedTry: withFailedTry.has(appId),
     },
     lastReply,
   };
 }
 
-async function hasFailedSince(
+/** The IDs of the account's apps, or of this one, that had a failed try or an outage since then. */
+export async function findAppsWithFailedTry(
   prisma: PrismaClient,
-  routeId: string,
+  accountId: string,
   since: Date,
+  appId?: string,
 ) {
+  const apps = Prisma.sql`
+    select id from "App"
+    where "accountId" = ${accountId}::uuid ${appId ? Prisma.sql`and id = ${appId}::uuid` : Prisma.empty}`;
   // Not through Prisma: it sends 'failure' as a parameter, and then Postgres can't use the index of the failures.
-  const failed = await prisma.$queryRaw<unknown[]>`
-    select 1 from "Try" where "routeId" = ${routeId}::uuid and "finishedAt" >= ${since} and outcome = 'failure' limit 1`;
-  return failed.length > 0;
+  const failed = await prisma.$queryRaw<{ appId: string }[]>`
+    select route."appId" from "Route" route
+    cross join lateral (
+      select from "Try" where "routeId" = route.id and "finishedAt" >= ${since} and outcome = 'failure' limit 1
+    ) failed
+    where route."appId" in (${apps})
+    union
+    -- An outage can be from this time with no try in it: we had stopped trying, or the owner had paused the app.
+    select "appId" from "Outage" where "appId" in (${apps}) and ("endedAt" is null or "endedAt" >= ${since})`;
+  return new Set(failed.map(({ appId }) => appId));
 }
 
 /** How many came in, and how many of them are Delivered. */

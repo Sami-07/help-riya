@@ -2,7 +2,7 @@
 
 import type { Selection } from "database/resend";
 import { cn } from "cn";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -51,6 +51,17 @@ type Row = {
 
 const EVERY_APP = "every app";
 const NONE: Ticks<Row> = { isAll: false, rows: [] };
+
+/** Presses the row's link. One stretched over the row would lie over the whole table in Safari before its 2026 fix. */
+function openRow({ target, currentTarget }: MouseEvent<HTMLElement>) {
+  const isOnControl =
+    target instanceof Element &&
+    target.closest("a, button, input, [role=checkbox]");
+  if (isOnControl) return;
+  // She has just marked text in the row by dragging.
+  if (getSelection()?.isCollapsed === false) return;
+  currentTarget.querySelector("a")?.click();
+}
 
 /** On a phone each row stacks: the status words, then the event, then its facts. */
 export function EventList({
@@ -256,7 +267,8 @@ export function EventList({
                     ? "selected"
                     : undefined
                 }
-                className="max-md:grid max-md:grid-cols-[2.25rem_minmax(0,1fr)] max-md:py-2"
+                onClick={openRow}
+                className="cursor-pointer max-md:grid max-md:grid-cols-[2.25rem_minmax(0,1fr)] max-md:py-2"
               >
                 <TableCell className="py-1.5 pl-3 max-md:row-start-1">
                   <Checkbox

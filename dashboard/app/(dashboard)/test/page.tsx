@@ -40,7 +40,9 @@ export default keepLastGood(async function TestPage() {
     <div className="space-y-8">
       <h1 className="sr-only">Test</h1>
       <p className="text-muted-foreground">
-        Send made-up events and control the test apps we host for you.
+        Try Catchup without setting anything up. A sender plays a service like
+        Stripe. A test app plays your own server: it gets every event, and you
+        choose how it answers.
       </p>
       {first ? (
         <section className="max-w-xl space-y-4">
@@ -69,8 +71,8 @@ export default keepLastGood(async function TestPage() {
               No test apps yet.{" "}
               <Link href="/apps/new" className="underline underline-offset-4">
                 Add one
-              </Link>{" "}
-              and choose how it answers.
+              </Link>
+              .
             </p>
           )}
           <div className="grid gap-6 lg:grid-cols-2 lg:gap-4">
