@@ -1,4 +1,6 @@
 export const rules = {
+  // Must never be above Vercel's own "4.5 MB". Its docs give no byte count, so this is the smaller reading on purpose.
+  largestEventBytes: 4_500_000,
   replyWaitSeconds: 10,
   secondsBetweenTries: [10, 60, 300, 1800],
   failuresInARowBeforePause: 3,
