@@ -25,6 +25,26 @@ vi.mock("../dashboard/lib/account.ts", async () => {
   };
 });
 
+const worker = vi.hoisted(() => ({ button: "Send all" }));
+
+// The worker wrote "Press Resume" before the button said "Send all", and those messages are still on the page.
+vi.mock("../worker/words.ts", async (importActual) => {
+  const words = await importActual<typeof import("../worker/words.ts")>();
+  const asWritten = (said: { subject: string; paragraphs: string[] }) => ({
+    ...said,
+    paragraphs: said.paragraphs.map((text) =>
+      text.replace("Press Send all", `Press ${worker.button}`),
+    ),
+  });
+  return {
+    ...words,
+    failingWords: (...facts: Parameters<typeof words.failingWords>) =>
+      asWritten(words.failingWords(...facts)),
+    stillFailingWords: (...facts: Parameters<typeof words.stillFailingWords>) =>
+      asWritten(words.stillFailingWords(...facts)),
+  };
+});
+
 // Not a plain import: the types of the dashboard are checked with its own settings, not with those of the tests.
 const { renderToStaticMarkup } = await vi.importActual<{
   renderToStaticMarkup: (page: ReactNode) => string;
@@ -50,6 +70,7 @@ beforeAll(() =>
 const { emailsPerAccount } = rules;
 afterEach(() => {
   rules.emailsPerAccount = emailsPerAccount;
+  worker.button = "Send all";
 });
 
 const textOf = (html: string) =>
@@ -224,45 +245,54 @@ test.each([
   30_000,
 );
 
-test("the row of an app that we still try for one sender says to press Send all for the senders we stopped trying", async () => {
-  const owner = await openAccount();
-  const posters = [
-    await owner.addPoster("shopify"),
-    await owner.addPoster("github"),
-  ];
-  for (const post of [owner.post, ...posters]) await post();
-  const routesWhere = (where: object) => prisma.route.count({ where });
-  await until(async () => (await routesWhere({ state: "paused" })) === 3);
-  /** 3 days go by for the checks of this sender, and the next one is the last. */
-  const stopTrying = async (kind: string, stopped: number) => {
-    await pool.query(
-      `update "Route" set "pausedAt" = "pausedAt" - interval '3 days'
+test.each(["Send all", "Resume"])(
+  "the row of an app that we still try for one sender says to press %s for the senders we stopped trying",
+  async (button) => {
+    worker.button = button;
+    const owner = await openAccount();
+    const posters = [
+      await owner.addPoster("shopify"),
+      await owner.addPoster("github"),
+    ];
+    for (const post of [owner.post, ...posters]) await post();
+    const routesWhere = (where: object) => prisma.route.count({ where });
+    await until(async () => (await routesWhere({ state: "paused" })) === 3);
+    /** 3 days go by for the checks of this sender, and the next one is the last. */
+    const stopTrying = async (kind: string, stopped: number) => {
+      await pool.query(
+        `update "Route" set "pausedAt" = "pausedAt" - interval '3 days'
        where "senderId" = (select id from "Sender" where kind = $1::"SenderKind")`,
-      [kind],
-    );
-    await until(
-      async () =>
-        (await routesWhere({ checkingStoppedAt: { not: null } })) === stopped,
-    );
-  };
-  await stopTrying("shopify", 1);
-  await lookForMessagesAt(owner.failingAt);
-  await stopTrying("github", 2);
-  await lookForMessagesAt(owner.failingAt + DAY);
+        [kind],
+      );
+      await until(
+        async () =>
+          (await routesWhere({ checkingStoppedAt: { not: null } })) === stopped,
+      );
+    };
+    await stopTrying("shopify", 1);
+    await lookForMessagesAt(owner.failingAt);
+    await stopTrying("github", 2);
+    await lookForMessagesAt(owner.failingAt + DAY);
 
-  const { rows } = await openPage(owner.failingAt + DAY);
-  expect((await owner.messages()).map(({ kind }) => kind)).toEqual([
-    "still_failing",
-    "failing",
-  ]);
-  const [still, failing] = rows;
-  expect(failing?.short).toMatch(
-    /for \d+ minutes now\.We have stopped trying Shopify\. Its events are saved\. Press Send all when the app is fixed\.Open Orders app in Catchup$/,
-  );
-  expect(still?.short).toMatch(
-    /3 events are waiting\.We have stopped trying (Shopify and GitHub|GitHub and Shopify)\. Their events are saved\. Press Send all when the app is fixed\.Open Orders app in Catchup$/,
-  );
-}, 30_000);
+    const { rows } = await openPage(owner.failingAt + DAY);
+    expect((await owner.messages()).map(({ kind }) => kind)).toEqual([
+      "still_failing",
+      "failing",
+    ]);
+    const [still, failing] = rows;
+    expect(failing?.short).toMatch(
+      new RegExp(
+        String.raw`for \d+ minutes now\.We have stopped trying Shopify\. Its events are saved\. Press ${button} when the app is fixed\.Open Orders app in Catchup$`,
+      ),
+    );
+    expect(still?.short).toMatch(
+      new RegExp(
+        String.raw`3 events are waiting\.We have stopped trying (Shopify and GitHub|GitHub and Shopify)\. Their events are saved\. Press ${button} when the app is fixed\.Open Orders app in Catchup$`,
+      ),
+    );
+  },
+  30_000,
+);
 
 test.each([
   [
