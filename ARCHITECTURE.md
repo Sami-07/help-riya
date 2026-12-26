@@ -56,29 +56,26 @@ The limit of this is 11 slow apps at the same moment. They fill all 33 places, a
 
 ## What breaks first at 100 times the traffic?
 
-I planned for 100 events in 10 seconds, so 100 times that is about 1,000 a second. I wrote a load test (`tests/load.ts`, run it with `pnpm test:load`) that sends 100 to 1,000 events a second for 10 seconds each. I ran it on my laptop against a local Postgres. The live hosts will give other numbers.
+I planned for 100 events in 10 seconds, so 100 times that is about 1,000 a second. I measured it with a load test (`tests/load.ts`, run with `pnpm test:load`) on my laptop against a local Postgres. The live hosts will give other numbers.
 
-**The receiver broke first, between 100 and 200 events a second.** Each cell is how many events were accepted out of those sent in 10 seconds.
+**The receiver broke first, between 100 and 200 events a second.** One receiver process kept a full processor core busy while Postgres mostly waited for it. The table shows how many events were accepted, with 11 apps that each answer in 200 ms.
 
-| Sent per second | Sent in 10 s | 1 receiver, 1 app that answers at once | 1 receiver, 11 apps that answer in 200 ms | 2 receivers, 11 apps that answer in 200 ms |
-| --------------- | ------------ | -------------------------------------- | ----------------------------------------- | ------------------------------------------ |
-| 100             | 1,000        | 1,000                                  | 1,000                                     | 1,000                                      |
-| 200             | 2,000        | 1,064                                  | 840                                       | 2,000                                      |
-| 250             | 2,500        | 493                                    | 887                                       | 2,042                                      |
-| 500             | 5,000        | 235                                    | 292                                       | 976                                        |
-| 1,000           | 10,000       | 573                                    | 928                                       | 1,492                                      |
+| Sent per second | Sent in 10 s | 1 receiver | 2 receivers |
+| --------------- | ------------ | ---------- | ----------- |
+| 100             | 1,000        | 1,000      | 1,000       |
+| 200             | 2,000        | 840        | 2,000       |
+| 250             | 2,500        | 887        | 2,042       |
+| 500             | 5,000        | 292        | 976         |
+| 1,000           | 10,000       | 928        | 1,492       |
 
-- Every accepted event was saved and delivered exactly once, in every run.
-- The events that were not accepted got a 503 or no connection, so the sender knows to send them again.
-- The receiver's one process kept a full processor core busy while Postgres mostly waited for it. With a second receiver it took all 2,000 at 200 a second, and 2,042 of 2,500 at 250.
-- Past the limit the numbers vary from run to run. An earlier run with one receiver and 11 apps took all 2,000 at 200 a second.
+Every accepted event was saved and delivered exactly once. The others got a 503 or no connection, so the sender knows to send them again. Past the limit the numbers vary from run to run.
 
-1. **Database connections run out.** I expect this next on the live site, where Vercel starts more receivers by itself. I have not measured it there. The receiver, dashboard and test app already go through a connection pooler in transaction mode (like PgBouncer). A connection is held only while a transaction runs, so many requests share a few. The pool has 15. A save that can't finish in 4.5 seconds is answered with a 503, and the sender has to send again.
-2. **The worker falls behind.** With 11 apps that answer in 200 ms, one worker delivered at most 126 events a second. The 33 open requests alone would allow 165, and the database work around each one takes the rest. One such app gets 12 a second, because it has only 3 places. Accepted events are safe but arrive late. I would raise the limits and run several workers. The limit per app is counted in the worker's memory today, so that count has to move into Postgres first.
-3. **Storage fills up.** This one is not measured. Events are never deleted, and the current plan holds 500 MB. I would move old events to cheaper storage.
+After the receiver, I expect these limits, in this order:
 
-To accept more events I would first save them in batches, several in one transaction, because today each event has its own transaction and commit. Next comes a larger database, which writes faster and allows a larger pool. A larger pool alone is no fix, because every connection still writes to the same Postgres. When one Postgres can't write fast enough at all, I would split the data by account across several databases (sharding), or put Kafka in front so that accepting an event is no longer a database write. That is the point where Kafka becomes worth it.
+1. **Database connections.** On the live site Vercel starts more receivers by itself, and they share 15 connections behind a pooler in transaction mode. I have not measured this.
+2. **The worker.** One worker delivered at most 126 events a second. Accepted events are safe but arrive late. I would run several workers, after moving the limit per app from the worker's memory into Postgres.
+3. **Storage.** Events are never deleted, and the current plan holds 500 MB. I would move old events to cheaper storage.
 
-I would not start with Kafka. Every delivery needs its own state, retry time and history, and those rows would still live in Postgres. Kafka becomes worth adding when a load test shows that Postgres itself is the limit, or when events must still be accepted while Postgres is down.
+To accept more events I would first save them in batches, several in one transaction, and then move to a larger database. A larger pool alone is no fix, because every connection still writes to the same Postgres. When one Postgres can't write fast enough, I would split the data by account (sharding) or put Kafka in front.
 
-Kafka would sit right behind the receiver. The receiver appends each event to a Kafka topic and answers 200 once Kafka confirms. A consumer then copies the events into Postgres, and the worker delivers them as it does today. Accepting an event becomes an append to a log, which is faster than an insert and still works while Postgres is down. The cost is a delay before an event shows in the dashboard, and one more system to run.
+I would not start with Kafka, because each delivery's state, retry time and history would still live in Postgres. With Kafka, the receiver appends each event to a topic and answers 200 once Kafka confirms. A consumer copies the events into Postgres, and the worker delivers them as it does today. Accepting an event becomes an append to a log, which is faster than an insert and still works while Postgres is down. The cost is a delay before an event shows in the dashboard, and one more system to run.
