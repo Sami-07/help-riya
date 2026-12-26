@@ -32,25 +32,31 @@ By default, she hears about an outage only if the app is still failing after 30 
 
 When an app starts failing, Catchup shows the last code merged before it: "Code merged 2 minutes before this started: 'fix refund rounding' by arjun-dev. It may be related."
 
-I chose this because the first question in an outage is what changed, and the GitHub events passing through Catchup can often answer it. Riya picks the app's repository once. Anyone can try it with sample events, without connecting a real account.
+I chose this because the first thing Riya asks in an outage is which pull request or commit caused it. GitHub sends an event every time code is merged, and those events already pass through Catchup. So Catchup can often answer that question before she starts looking. Riya picks the app's repository once. Anyone can try it with sample events, without connecting a real account.
 
-I rejected these as the main addition:
+These are the other ideas I weighed for the extra feature and did not pick:
 
-- **Search by customer.** I built it, but Hookdeck's search can already find an event by customer ID.
+- **Search by customer.** It is in the product, but it is not new. Hookdeck's search can already find an event by customer ID.
 - **AI that explains a failure.** A plain rule can already say that every delivery got a 500 error.
 - **An alert when a sender goes quiet.** A shop is quiet at night, so I would be guessing how long is too long.
 - **Asking Stripe or GitHub for missed events.** It needs a key to Riya's account, so nobody could try it without one.
 
 ## Look and feel
 
-I wanted a status screen Riya understands at first sight on a bad morning: few words, lined-up columns, and color only to show what state something is in.
+I wanted a screen Riya understands at first sight on a bad morning. So the app is minimal. Each page has few words, and color is used only to show what state something is in.
 
-The first AI-made version looked generic. It had the default font and greys, and blocks of text with a colored line down the side. I kept the layout, turned the blocks into short rows that line up with the table of apps, and changed the font and greys. I also turned down three full redesigns.
+The AI's first version was three different layouts, and none was right alone. From one I took the top: one big sentence that says whether anything needs her, with the button to fix it right there. From another I took the table: every app in view, with a bar for the last 24 hours that shows when an app was failing. I dropped the third.
+
+After that I kept improving the same screen. The blocks of text under the big sentence became short rows, and I chose the font, the greys and the three status colors on purpose. I also turned down three restyles that would have changed the whole screen.
 
 ## What I would build next
 
 One gap is left. If Catchup itself is down when a sender calls, it can't save the event. Stripe and Shopify send it again later, but GitHub never does, so that event is lost.
 
-Stripe and GitHub each keep their own list of what they sent, Stripe for 30 days and GitHub for 3. Next I would have Catchup read those lists, find every event it never saved, and fetch it. Riya would connect each account once with a read-only key.
+I would close it in two steps.
+
+First, make Catchup harder to take down. Today the receiver runs in one region and the database is one server. I would run the receiver in more than one region, and keep a second copy of the database that takes over when the first one fails (replication with failover).
+
+Second, catch what still slips through. Stripe and GitHub each keep their own list of what they sent, Stripe for 30 days and GitHub for 3. I would have Catchup read those lists, find every event it never saved, and fetch it. Riya would connect each account once with a read-only key.
 
 To check that it works, I would switch Catchup off, have GitHub send 10 events, and switch Catchup back on. GitHub will not send them again, so Catchup has to find them in GitHub's list and fetch them itself. It works if all 10 then reach Riya's app without anyone pressing a button.
