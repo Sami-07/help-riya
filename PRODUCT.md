@@ -1,0 +1,44 @@
+# Catchup
+
+Services like Stripe, Shopify and GitHub tell your app that something happened by sending it an HTTP request, called an event. If your app is down at that moment, the event can be lost. [Catchup](https://trycatchup.cloud) sits in between. It saves each event, delivers it to your apps, and keeps trying when an app is down.
+
+## Riya's problem
+
+Riya is one of three engineers at a small online store. Her server was down for 20 minutes last night, and this morning a customer wrote in: they paid, but the order never arrived.
+
+I think her real problem is the morning after. She doesn't know what she missed, who is affected, or how to get it back. The most important thing she needs to do is find out if anything needs her, and fix it if it does. So the first screen opens with one sentence, such as "Nothing needs you." or "2 events need you."
+
+## How people solve this today
+
+Without a tool, Riya depends on each sender's own rules. Stripe retries for up to 3 days, Shopify 8 times over 4 hours, and GitHub never retries.
+
+Hookdeck, Svix Ingest and Convoy save events and retry them. I tested Hookdeck on its default settings with a simulated 20-minute outage. It counts tries per event, so 9 of 31 events ran out of tries before the app came back and stayed failed until I pressed a button. It sent three emails in the first minute, then none when events got stuck or when the outage ended. I only read the docs for Svix Ingest and Convoy.
+
+Catchup watches the app instead. After 3 failures in a row from one sender, it holds that sender's events for the app and checks the app regularly, for up to 3 days. When one event gets through, it sends the rest by itself.
+
+By default, Riya gets an email only if an app is still failing after 30 minutes, and another when it works again. If one event keeps failing while others get through, Catchup stops after 5 tries and tells her.
+
+## What I added
+
+When an app starts failing, Catchup shows the last code merged before it: "Code merged 2 minutes before this started: 'fix refund rounding' by arjun-dev. It may be related."
+
+I chose this because the first question in an outage is what changed, and the GitHub events passing through Catchup can often answer it. Anyone can also try it with sample events, without connecting a real account.
+
+I rejected these as the main addition:
+
+- **Search by customer.** I built it, but Hookdeck's search can already find an event by customer ID.
+- **AI that explains a failure.** A plain rule can already say that every delivery got a 500 error.
+- **An alert when a sender goes quiet.** A shop is quiet at night, so I would be guessing how long is too long.
+- **Asking Stripe or GitHub for missed events.** It needs a key to Riya's account, so nobody could try it without one.
+
+## Look and feel
+
+I wanted a status screen Riya understands at first sight on a bad morning: few words, facts in lined-up columns, and color only to show what state something is in.
+
+The first AI-made version looked generic. It had the default font and greys, and blocks of text with a colored line down the side. I kept the layout, turned the blocks into short rows that line up with the table of apps, and changed the font and greys. I also turned down three full redesigns.
+
+## What I would build next
+
+I would ask Stripe and GitHub for their own list of events and compare it with what Catchup saved. This closes a real gap: if Catchup itself is down when GitHub sends an event, GitHub does not try again. It worked if every event we find missing gets delivered without Riya doing anything.
+
+For the whole product, I would track the share of outages that end with every event delivered and no button pressed.
