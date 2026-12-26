@@ -17,6 +17,8 @@ You don't need a server. Catchup hosts test apps that play the part of yours.
 
 A test app can also be Slow, Too slow or Rate limited.
 
+When an app keeps failing, Catchup emails you. The ready-made logins have no real inbox, so they get no email. Every message still shows on the **Messages** page. To get the emails too, sign up with your own email.
+
 To send your own event, open a sender, copy its receiving URL and run this. It needs no signature.
 
 ```sh
