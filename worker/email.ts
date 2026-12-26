@@ -279,8 +279,15 @@ function countsTable(counts: string[]) {
             "td",
             {
               className: "row text",
-              width: 24,
-              style: { ...cell, fontFamily: MONO, fontWeight: 600 },
+              width: 1,
+              style: {
+                ...cell,
+                fontFamily: MONO,
+                fontWeight: 600,
+                // Outlook on Windows ignores nowrap, and Gmail's apps can break a word that is set to normal.
+                whiteSpace: "nowrap",
+                wordBreak: "normal",
+              },
             },
             text.slice(0, space),
           ),
