@@ -7,9 +7,11 @@ import { RepositoryPicker } from "./repository-picker";
 export function CodeNote({
   appId,
   code,
+  hasGithubSender,
 }: {
   appId: string;
   code: Awaited<ReturnType<typeof findCodeLine>>;
+  hasGithubSender: boolean;
 }) {
   const lineId = useId();
   if (!code) return null;
@@ -23,6 +25,7 @@ export function CodeNote({
           labelledBy={lineId}
           repositoryId={null}
           repositories={code.repositories}
+          hasGithubSender={hasGithubSender}
         />
       </div>
     );
