@@ -84,6 +84,7 @@ const EXPIRED_UNDER_LONG_NAMES = () => {
 };
 const EXPIRED_WITHOUT_ITS_TIME = () =>
   EXPIRED().replace(/__client_uat=\d+/, "__client_uat=0");
+const WITHOUT_ITS_TOKEN = () => login(5).replace(/; __session=.+/, "");
 
 const FULL_LOAD = {
   Accept: "text/html,*/*;q=0.8",
@@ -120,6 +121,7 @@ async function ask(
     // Clerk hands a request on to its own address, together with what it knows of the login.
     isLetThrough: response.headers.get("x-middleware-rewrite") === url,
     goesTo: location === null ? null : new URL(location),
+    cacheControl: response.headers.get("cache-control"),
     // Next.js adds the time of day at which it ends, beside Max-Age.
     setsCookie:
       response.headers
@@ -145,6 +147,7 @@ const LEADS_TO_A_FULL_LOAD = {
   status: 401,
   isLetThrough: false,
   goesTo: null,
+  cacheControl: "no-store",
   setsCookie: "full_load=asked; Path=/; Max-Age=300; HttpOnly; SameSite=lax",
 };
 
@@ -225,12 +228,24 @@ test.each([
   ["that is still expired after it was renewed", EXPIRED],
   ["that is still expired, under Clerk's long names", EXPIRED_UNDER_LONG_NAMES],
   ["that has a token but no time of signing in", EXPIRED_WITHOUT_ITS_TIME],
+  ["that has a time of signing in but no token", WITHOUT_ITS_TOKEN],
 ])(
   "a login %s gets one full load, not one after another",
   async (_, cookieOf) => {
     expect(await follow(cookieOf() + GAVE_UP)).toEqual(ONE_FULL_LOAD);
   },
 );
+
+test("what a form posts to a page without a valid login gets Clerk's own answer and leaves no note", async () => {
+  for (const cookie of [EXPIRED(), BETWEEN_COOKIES(), SIGNED_OUT()])
+    expect(await ask("/events", FORM_POST, cookie)).toEqual({
+      status: 401,
+      isLetThrough: false,
+      goesTo: null,
+      cacheControl: null,
+      setsCookie: null,
+    });
+});
 
 test("a click still leads to a full load after its link was only fetched ahead", async () => {
   const cookie = `${EXPIRED()}; full_load=asked`;
