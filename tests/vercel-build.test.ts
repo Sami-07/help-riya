@@ -159,7 +159,7 @@ describe.runIf(process.env.VERCEL_BUILD)("the builds for Vercel", () => {
         const sender = await addSender(prisma, {
           accountId,
           kind,
-          name: "A sender",
+          name: `A sender of ${kind}`,
         });
         const body = `{"from": "${kind}",  "city": "Hyderabād"}`;
         expect(

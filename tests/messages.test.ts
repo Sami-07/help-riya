@@ -1195,14 +1195,14 @@ Open Orders app in Catchup`,
       const messages = await owner.messages();
       expect(messages).toHaveLength(2);
       expect(new Set(messages.map((message) => message.app.id)).size).toBe(2);
-      for (const { subject, body } of messages) {
-        expect(subject).toBe(
-          "[Action needed] Orders app is failing. 3 events are waiting",
-        );
+      expect(messages.map(({ subject }) => subject).toSorted()).toEqual([
+        "[Action needed] Orders app 2 is failing. 3 events are waiting",
+        "[Action needed] Orders app is failing. 3 events are waiting",
+      ]);
+      for (const { body } of messages)
         expect(body).toContain(
           "3 events are waiting: 2 from Shopify, 1 from Stripe.",
         );
-      }
     });
 
     test("a message names only the sender whose events fail while another one gets through", async () => {
