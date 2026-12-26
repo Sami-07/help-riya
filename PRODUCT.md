@@ -14,17 +14,17 @@ Without a tool, Riya depends on each sender's own retry policy. Stripe retries f
 
 Hookdeck, Svix Ingest and Convoy persist events and retry them. I tested Hookdeck on its default settings with a simulated 20-minute outage. Its retry limit is per event, so 9 of 31 events used up their retries before the app came back, and they stayed failed until I replayed them by hand. It sent three alert emails in the first minute, then none when events got stuck or the outage ended. I only read the docs for Svix Ingest and Convoy.
 
-Catchup tracks the health of the app instead of counting retries per event. So during an outage events are queued, and they don't use up their retries.
+Catchup tracks the health of the app instead of counting retries per event. So during an outage events wait, and they don't use up their retries.
 
 ## A short outage fixes itself
 
 Riya should not have to do anything after 20 minutes of downtime. Catchup commits every event to Postgres before it acknowledges the sender with a 200, so nothing is lost while her server is down.
 
-A failed delivery is retried with backoff, after 10 seconds, 1 minute, 5 minutes and 30 minutes. After 3 consecutive failures from one sender to one app, a circuit breaker opens. Catchup pauses that route and queues its events. It probes the app with one queued event a minute at first, for up to 3 days. When a probe succeeds, the circuit closes and the queue drains by itself, oldest first.
+A failed delivery is retried with backoff, after 10 seconds, 1 minute, 5 minutes and 30 minutes. After 3 failures in a row from one sender, Catchup stops sending that sender's events to the app and holds them. It checks the app once a minute at first, for up to 3 days. When one event gets through, it sends the rest by itself, oldest first.
 
-Take last night as the example. A customer paid while her server was down, so Catchup queued that payment event. About a minute after her server was up again, Catchup delivered it and the order went through.
+Take last night as the example. A customer paid while her server was down, so Catchup held that payment event. About a minute after her server was up again, Catchup delivered it and the order went through.
 
-In the morning Riya opens the dashboard and reads "Nothing needs you." Below that, one line tells her how many events were queued during the outage and that all of them were delivered.
+In the morning Riya opens the dashboard and reads "Nothing needs you." Below that, one line tells her how many events waited during the outage and that all of them were delivered.
 
 Alerts are debounced. By default, she gets one email only if the app is still failing after 30 minutes, and another when it recovers. If one event keeps failing while others get through, Catchup stops after 5 attempts, marks it stuck (the dead-letter state) and tells her.
 
@@ -39,7 +39,7 @@ These are the other ideas I weighed for the extra feature and did not pick:
 - **Search by customer.** It is in the product, but it is not new. Hookdeck's search can already find an event by customer ID.
 - **An LLM that explains a failure.** A plain rule can already say that every delivery got a 500 error.
 - **An alert when a sender goes quiet.** A shop is quiet at night, so any threshold would be a guess.
-- **Reconciling with Stripe and GitHub.** It needs an API key to Riya's account, so nobody could try it without one.
+- **Asking Stripe or GitHub for missed events.** It needs an API key to Riya's account, so nobody could try it without one.
 
 ## Look and feel
 
@@ -57,6 +57,6 @@ I would close it in two steps.
 
 First, high availability. Today the receiver runs in one region and Postgres is a single instance, so each is a single point of failure. I would run the receiver in more than one region, and add a standby replica of the database with automatic failover.
 
-Second, reconciliation for what still slips through. Stripe's Events API lists what it sent in the last 30 days, and GitHub's deliveries API does the same for 3 days. A scheduled job would compare those lists with what Catchup persisted and fetch every event that is missing. Riya would connect each account once with a read-only API key.
+Second, catch what still slips through. Stripe and GitHub each keep their own list of what they sent, Stripe for 30 days and GitHub for 3. I would have Catchup read those lists, find every event it never saved, and fetch it. Riya would connect each account once with a read-only API key.
 
-To check that it works, I would switch Catchup off, have GitHub send 10 events, and switch Catchup back on. GitHub will not retry them, so the reconciliation job has to find them and fetch them itself. It works if all 10 then reach Riya's app without anyone pressing a button.
+To check that it works, I would switch Catchup off, have GitHub send 10 events, and switch Catchup back on. GitHub will not retry them, so Catchup has to find them in GitHub's list and fetch them itself. It works if all 10 then reach Riya's app without anyone pressing a button.
