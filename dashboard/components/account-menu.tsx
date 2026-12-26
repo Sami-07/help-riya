@@ -34,7 +34,7 @@ export function AccountMenu({ email }: { email: string }) {
         </DropdownMenuTrigger>
       }
       label={
-        <DropdownMenuLabel className="truncate" title={email}>
+        <DropdownMenuLabel className="wrap-anywhere" title={email}>
           {email}
         </DropdownMenuLabel>
       }
