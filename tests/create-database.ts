@@ -14,25 +14,33 @@ const server = "postgresql://postgres:postgres@127.0.0.1:15432";
 
 // Each run gets its own databases, so two runs at once do not see each other's rows.
 export default async function createDatabase(project: TestProject) {
-  const name = `catchup_test_${randomUUID().replaceAll("-", "")}`;
-  await onServer(`create database ${name}`);
-  execSync("pnpm --filter database run migrate", {
-    env: {
-      ...process.env,
-      DIRECT_URL: `${server}/${name}?sslmode=disable`,
-      DO_NOT_TRACK: "1",
-    },
-    stdio: ["ignore", "ignore", "inherit"],
-  });
+  const { name, drop } = await createMigratedDatabase();
   project.provide("databaseServer", server);
   project.provide("migratedDatabase", name);
-  return async () => {
+  return drop;
+}
+
+export async function createMigratedDatabase() {
+  const name = `catchup_test_${randomUUID().replaceAll("-", "")}`;
+  await onServer(`create database ${name}`);
+  const url = `${server}/${name}?sslmode=disable`;
+  const drop = async () => {
     const { rows } = await onServer<{ datname: string }>(
       `select datname from pg_database where datname like '${name}%'`,
     );
     for (const { datname } of rows)
       await onServer(`drop database ${datname} with (force)`);
   };
+  try {
+    execSync("pnpm --filter database run migrate", {
+      env: { ...process.env, DIRECT_URL: url, DO_NOT_TRACK: "1" },
+      stdio: ["ignore", "ignore", "inherit"],
+    });
+  } catch (error) {
+    await drop();
+    throw error;
+  }
+  return { name, url, drop };
 }
 
 async function onServer<Row extends pg.QueryResultRow>(sql: string) {

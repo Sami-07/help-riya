@@ -8,6 +8,7 @@
   },
   "scripts": {
     "test": "docker compose up --detach --wait && vitest run",
+    "test:load": "docker compose up --detach --wait && node tests/load.ts",
     "check:vercel-build": "docker compose up --detach --wait && VERCEL_BUILD=1 vitest run tests/vercel-build.test.ts",
     "typecheck": "tsc && pnpm --filter dashboard run typecheck",
     "lint": "eslint .",
