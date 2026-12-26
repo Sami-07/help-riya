@@ -80,7 +80,7 @@ const FULL_LOAD = {
 };
 const REFRESH = { Accept: "*/*", "Sec-Fetch-Dest": "empty" };
 const CLICK = { ...REFRESH, "Next-Url": "/" };
-/** What the sign-in form asks for when the browser still has a login. */
+/** What the sign-in form asks for right after signing in, or when the browser still has a login. */
 const SENT_ON = {
   ...REFRESH,
   "Next-Url": "/sign-in",
@@ -103,6 +103,10 @@ async function ask(
     // Clerk hands a request on to its own address, together with what it knows of the login.
     isLetThrough: response.headers.get("x-middleware-rewrite") === url,
     goesTo: location === null ? null : new URL(location),
+    // Next.js adds the time of day at which it ends, beside Max-Age.
+    setsCookie:
+      response.headers.get("set-cookie")?.replace(/ Expires=[^;]+;/, "") ??
+      null,
   };
 }
 
@@ -118,12 +122,18 @@ const PAGES = [
 ];
 
 // Next.js loads the whole page when the answer to a click or a refresh is an error, and only that can renew a token.
-const LEADS_TO_A_FULL_LOAD = { status: 401, isLetThrough: false, goesTo: null };
+const LEADS_TO_A_FULL_LOAD = {
+  status: 401,
+  isLetThrough: false,
+  goesTo: null,
+  setsCookie: "full_load=asked; Path=/; Max-Age=30; HttpOnly; SameSite=lax",
+};
 
 test.each([
   ["a click", "an expired token", CLICK, EXPIRED],
   ["the 5-second refresh", "an expired token", REFRESH, EXPIRED],
   ["a click", "half of its cookies", CLICK, BETWEEN_COOKIES],
+  ["the first page", "half of its cookies", SENT_ON, BETWEEN_COOKIES],
   ["the 5-second refresh", "half of its cookies", REFRESH, BETWEEN_COOKIES],
 ])(
   "%s of a login with %s ends on the same page",
@@ -138,27 +148,34 @@ test.each([
   },
 );
 
-const toSignIn = async (headers: Record<string, string>, cookie: string) => {
-  const { status, goesTo } = await ask("/events", headers, cookie);
-  return { status, goesTo: goesTo?.pathname };
-};
-const SIGN_IN = { status: 307, goesTo: "/sign-in" };
+/** Follows a browser that sends its login on from the sign-in page each time it gets there, for at most 5 rounds. */
+async function follow(login: string) {
+  const seen: string[] = [];
+  let kept = "";
+  const load = async (path: string, headers: Record<string, string>) => {
+    const answer = await ask(path, headers, `${login}; ${kept}`);
+    kept = answer.setsCookie?.split(";")[0] ?? kept;
+    return answer;
+  };
+  for (let round = 0; round < 5; round += 1) {
+    const { status, goesTo } = await load("/events", SENT_ON);
+    seen.push(`${String(status)} ${goesTo?.pathname ?? ""}`.trim());
+    if (status !== 401) break;
+    const fullLoad = await load("/events", FULL_LOAD);
+    seen.push(`full load ${fullLoad.goesTo?.pathname ?? ""}`);
+    await load("/sign-in", FULL_LOAD);
+  }
+  return seen;
+}
 
-test.each([
-  ["a visitor", SIGNED_OUT],
-  ["a forged login", FORGED],
-])("a click of %s goes to sign-in at once", async (_, cookieOf) => {
-  expect(await toSignIn(CLICK, cookieOf())).toEqual(SIGN_IN);
-});
+const ONE_FULL_LOAD = ["401", "full load /sign-in", "307 /sign-in"];
+// Clerk counts in this cookie how often it tried to renew the token, and gives up after 3.
+const GAVE_UP = "; __clerk_redirect_count=3";
 
-// The sign-in form sends a login that the browser still has back to the dashboard. A full load there would lead to sign-in again, without end.
-test("a login that cannot be checked while Clerk is down stays on the sign-in page", async () => {
+test("a login that cannot be checked while Clerk is down gets one full load, not one after another", async () => {
   isClerkDown = true;
   try {
-    const cookie = UNKNOWN_KEY();
-    expect(await toSignIn(CLICK, cookie)).toEqual(SIGN_IN);
-    expect(await toSignIn(FULL_LOAD, cookie)).toEqual(SIGN_IN);
-    expect(await toSignIn(SENT_ON, cookie)).toEqual(SIGN_IN);
+    expect(await follow(UNKNOWN_KEY())).toEqual(ONE_FULL_LOAD);
   } finally {
     isClerkDown = false;
   }
@@ -168,13 +185,29 @@ test("a login that cannot be checked while Clerk is down stays on the sign-in pa
 test.each([
   ["signed with an unknown key", UNKNOWN_KEY],
   ["that is still expired after it was renewed", EXPIRED],
-])("a login %s stays on the sign-in page", async (_, cookieOf) => {
-  const cookie = cookieOf();
-  // Clerk counts in this cookie how often it tried to renew the token, and gives up after 3.
-  expect(
-    await toSignIn(FULL_LOAD, `${cookie}; __clerk_redirect_count=3`),
-  ).toEqual(SIGN_IN);
-  expect(await toSignIn(SENT_ON, cookie)).toEqual(SIGN_IN);
+])(
+  "a login %s gets one full load, not one after another",
+  async (_, cookieOf) => {
+    expect(await follow(cookieOf() + GAVE_UP)).toEqual(ONE_FULL_LOAD);
+  },
+);
+
+test("a click still leads to a full load after its link was only fetched ahead", async () => {
+  const cookie = `${EXPIRED()}; full_load=asked`;
+  expect(await ask("/events", CLICK, cookie)).toEqual(LEADS_TO_A_FULL_LOAD);
+});
+
+test("the sign-in page notes that a full load led there, for 30 seconds", async () => {
+  const load = (cookie: string) => ask("/sign-in", FULL_LOAD, cookie);
+  expect(await load(`${SIGNED_OUT()}; full_load=asked`)).toMatchObject({
+    isLetThrough: true,
+    setsCookie: "full_load=tried; Path=/; Max-Age=30; HttpOnly; SameSite=lax",
+  });
+  // Whoever opens the sign-in page first and signs in there still gets a full load if it is needed.
+  expect(await load(SIGNED_OUT())).toMatchObject({
+    isLetThrough: true,
+    setsCookie: null,
+  });
 });
 
 test.each(PAGES)("%s sends a visitor to sign-in", async (page) => {
@@ -190,7 +223,10 @@ test.each(PAGES)("%s opens only with a valid token", async (page) => {
   for (const headers of [FULL_LOAD, CLICK, REFRESH]) {
     expect((await ask(page, headers, SIGNED_IN())).isLetThrough).toBe(true);
     for (const cookie of [EXPIRED(), SIGNED_OUT(), FORGED()])
-      expect((await ask(page, headers, cookie)).isLetThrough).toBe(false);
+      for (const note of ["", "; full_load=asked", "; full_load=tried"])
+        expect((await ask(page, headers, cookie + note)).isLetThrough).toBe(
+          false,
+        );
   }
 });
 
