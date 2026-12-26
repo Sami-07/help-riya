@@ -1,5 +1,4 @@
 import { fromPrisma, type PgBoss } from "pg-boss";
-import { inShortSave } from "./controls.ts";
 import {
   groupsThatWaited,
   inTime,
@@ -10,6 +9,7 @@ import {
 import { Prisma, type PrismaClient } from "./generated/client.ts";
 import { DELIVERY_QUEUE, type DeliveryJob } from "./queue.ts";
 import { rules } from "./rules.ts";
+import { inShortSave } from "./short-save.ts";
 
 /** The ticked events, or without their IDs every event that matches, but not the ones left out. */
 export type Selection = {

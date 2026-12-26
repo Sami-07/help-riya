@@ -11,20 +11,39 @@ const page = vi.hoisted(
   (): {
     result: unknown;
     send: (before: unknown, form: FormData) => Promise<unknown>;
-  } => ({ result: undefined, send: () => Promise.resolve() }),
+    nameField: EventTarget & { value: string };
+    toldOfChange: () => void;
+    stopListening: () => void;
+  } => ({
+    result: undefined,
+    send: () => Promise.resolve(),
+    nameField: Object.assign(new EventTarget(), { value: "" }),
+    toldOfChange: () => {},
+    stopListening: () => {},
+  }),
 );
 
-// Only a browser keeps what an action answered. Here the next writing of the page gets it from this.
+// Only a browser has fields and keeps what an action answered. Here the next writing of the page gets both from this.
 vi.mock("react", async (importActual) => ({
   ...(await importActual<object>()),
   useActionState: (send: typeof page.send) => {
     page.send = send;
     return [page.result, () => {}, false];
   },
+  useRef: () => ({ current: page.nameField }),
+  useSyncExternalStore: (
+    subscribe: (change: () => void) => () => void,
+    read: () => unknown,
+  ) => {
+    page.stopListening();
+    page.stopListening = subscribe(page.toldOfChange);
+    return read();
+  },
 }));
 
 beforeEach(() => {
   page.result = undefined;
+  page.nameField.value = "Orders app";
 });
 
 const written = (action: Action) =>
@@ -42,7 +61,9 @@ const written = (action: Action) =>
 async function answered(answer: Awaited<ReturnType<Action>>) {
   const action = () => Promise.resolve(answer);
   written(action);
-  page.result = await page.send(page.result, new FormData());
+  const form = new FormData();
+  form.set("name", page.nameField.value);
+  page.result = await page.send(page.result, form);
   return written(action);
 }
 
@@ -60,6 +81,27 @@ test("a taken name is told once, right under the name field, and nothing says th
   expect(rest).not.toContain('aria-invalid="true"');
   expect(html).not.toContain("Saved");
   expect(await answered(undefined)).toContain("Saved");
+});
+
+test("a taken name is not told any more once another name is in the field, however it came there", async () => {
+  expect(await answered({ nameProblem: TAKEN })).toContain(TAKEN);
+  const action = () => Promise.resolve(undefined);
+  page.toldOfChange = vi.fn();
+  written(action);
+
+  // A key that is pressed.
+  page.nameField.value = "Orders app 2";
+  page.nameField.dispatchEvent(new Event("input"));
+  expect(page.toldOfChange).toHaveBeenCalledOnce();
+  expect(written(action)).not.toContain(TAKEN);
+  expect(written(action)).not.toContain('aria-invalid="true"');
+
+  // Another kind of sender, or a new name to start with, writes the page again by itself.
+  page.nameField.value = "Shopify";
+  expect(written(action)).not.toContain(TAKEN);
+
+  page.nameField.value = "Orders app";
+  expect(await answered({ nameProblem: TAKEN })).toContain(TAKEN);
 });
 
 test("any other problem is told above the button, and not at the name", async () => {

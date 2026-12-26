@@ -11,12 +11,12 @@ import {
 } from "react";
 import { WorkingButton } from "./working-button";
 
-/** What is wrong with a form. The name field itself shows what is wrong with the name. */
 type Problem = string | { nameProblem: string } | undefined;
+type Result = { problem: Problem; sentName: FormDataEntryValue | null };
 
-export const NameProblem = createContext<string | undefined>(undefined);
-
-type Result = { problem: Problem };
+export const NameProblem = createContext<
+  { text: string; sentName: Result["sentName"] } | undefined
+>(undefined);
 
 /** An action that stays on the page shows "Saved" for a moment when it finds no problem. */
 export function ActionForm({
@@ -32,13 +32,15 @@ export function ActionForm({
 }) {
   const [result, submit, isWorking] = useActionState(
     async (_: Result | undefined, form: FormData): Promise<Result> => {
+      const sentName = form.get("name");
       try {
-        return { problem: await action(form) };
+        return { problem: await action(form), sentName };
       } catch (error) {
         unstable_rethrow(error);
         return {
           problem:
             "No answer came back, so this may not be saved. Reload the page to see before you try again.",
+          sentName,
         };
       }
     },
@@ -68,7 +70,11 @@ export function ActionForm({
       }}
     >
       <NameProblem
-        value={typeof problem === "object" ? problem.nameProblem : undefined}
+        value={
+          result && typeof problem === "object"
+            ? { text: problem.nameProblem, sentName: result.sentName }
+            : undefined
+        }
       >
         {children}
       </NameProblem>

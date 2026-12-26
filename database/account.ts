@@ -3,6 +3,7 @@ import { assertUrl } from "./app-url.ts";
 import { firstFreeName, numberedName } from "./free-name.ts";
 import type { Prisma, PrismaClient, SenderKind } from "./generated/client.ts";
 import { tellNameTaken } from "./name-taken.ts";
+import { inShortSave } from "./short-save.ts";
 
 const LETTERS_AND_DIGITS =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -255,15 +256,13 @@ export async function renameSender(
   senderId: string,
   name: string,
 ) {
-  await prisma
-    .$transaction(async (tx) => {
-      await lockAccount(tx, accountId);
-      await tx.sender.update({
-        where: { id: senderId, accountId },
-        data: { name },
-      });
-    })
-    .catch(tellNameTaken("sender", name));
+  await inShortSave(prisma, async (tx) => {
+    await lockAccount(tx, accountId);
+    await tx.sender.update({
+      where: { id: senderId, accountId },
+      data: { name },
+    });
+  }).catch(tellNameTaken("sender", name));
 }
 
 /**

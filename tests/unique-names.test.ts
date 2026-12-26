@@ -6,13 +6,15 @@ import {
   addTestApp,
   createAccount,
   findSendersAndApps,
+  renameSender,
   setUpTest,
 } from "database/account";
 import { createPrisma } from "database/client";
 import { updateApp } from "database/controls";
 import pg from "pg";
 import { expect, test, vi } from "vitest";
-import { pool, prisma, until } from "./event-path.ts";
+import { databaseUrl, pool, prisma, until } from "./event-path.ts";
+import { openGate } from "./gate.ts";
 import { createOwnDatabase } from "./own-database.ts";
 
 const login = vi.hoisted(() => ({ accountId: "" }));
@@ -260,35 +262,78 @@ test('"Set up a test" pressed twice at once passes over the names that are taken
   ]);
 });
 
-test('"Set up a test" works while an app is being given one of its names', async () => {
-  const accountId = await signIn();
-  const { id } = await addApp(prisma, {
-    accountId,
-    name: "Orders app",
-    url: URL_OF_APP,
-  });
+/** Presses "Set up a test" while this rename has begun and waits to write to the table. */
+async function setUpDuring(
+  table: "App" | "Sender",
+  accountId: string,
+  rename: () => Promise<void>,
+) {
   const waiting = async () => {
     const { rows } = await pool.query<{ count: number }>(
       "select count(*)::int from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'",
     );
     return rows[0]?.count;
   };
-  // Both have read what they need and wait to write.
   const slow = await pool.connect();
-  await slow.query('begin; lock table "App" in share mode');
-  const rename = updateApp(prisma, accountId, id, { name: "Test app 1" });
+  await slow.query(`begin; lock table "${table}" in share mode`);
+  const renamed = rename();
   await until(async () => (await waiting()) === 1);
   const setUp = setUpTest(prisma, accountId, HOSTED);
   await until(async () => (await waiting()) === 2);
   await slow.query("commit");
   slow.release();
-  await Promise.all([rename, setUp]);
+  await Promise.all([renamed, setUp]);
+  return namesOf(accountId);
+}
 
-  expect((await namesOf(accountId)).apps).toEqual([
-    "Test app 1",
-    "Test app 2",
-    "Test app 3",
-  ]);
+test('"Set up a test" works while an app is being given one of its names', async () => {
+  const accountId = await signIn();
+  const { id } = await addTestApp(prisma, { accountId, name: "Shop" }, HOSTED);
+  const { apps } = await setUpDuring("App", accountId, () =>
+    updateApp(prisma, accountId, id, { name: "Test app 1" }),
+  );
+  expect(apps).toEqual(["Test app 1", "Test app 2", "Test app 3"]);
+});
+
+test('"Set up a test" works while a sender is being given one of its names', async () => {
+  const accountId = await signIn();
+  const other = { accountId, kind: "other", name: "Shop" } as const;
+  const { id } = await addSender(prisma, other);
+  const { senders } = await setUpDuring("Sender", accountId, () =>
+    renameSender(prisma, accountId, id, "Stripe"),
+  );
+  expect(senders).toEqual(["Stripe", "Stripe 2", "Shopify", "GitHub"]);
+});
+
+test("a rename of a sender that hangs in the middle holds up the account for a second at most", async () => {
+  const accountId = await signIn();
+  const sender = { accountId, kind: "other", name: "Shop" } as const;
+  const { id } = await addSender(prisma, sender);
+  const app = await addTestApp(prisma, { accountId, name: "Shop" }, HOSTED);
+  const gate = await openGate(databaseUrl);
+  const hanging = new pg.Pool({ connectionString: gate.url });
+  hanging.on("error", () => {});
+  try {
+    gate.silenceNextThatSends('UPDATE "public"."Sender"');
+    const rename = renameSender(createPrisma(hanging), accountId, id, "Stripe");
+    const ended = expect(rename).rejects.toThrow();
+    await until(async () => {
+      const { rows } = await pool.query(
+        "select from pg_stat_activity where datname = current_database() and state = 'idle in transaction'",
+      );
+      return rows.length > 0;
+    });
+    // It waits for the account, and Postgres stops it after 3 seconds.
+    await updateApp(prisma, accountId, app.id, { name: "Orders app" });
+    await ended;
+  } finally {
+    await gate.close();
+    await hanging.end();
+  }
+  expect(await namesOf(accountId)).toEqual({
+    senders: ["Shop"],
+    apps: ["Orders app"],
+  });
 });
 
 test("the migration renames the later ones of a name in one account, and from then on the database refuses a second one", async () => {

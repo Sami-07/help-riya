@@ -1,4 +1,3 @@
-/** The first of the names, counted from 1, that none of the taken ones is. */
 export function firstFreeName(
   taken: string[],
   nameOf: (number: number) => string,
