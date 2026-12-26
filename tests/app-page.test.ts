@@ -277,7 +277,7 @@ test("a failing app that its owner pauses is not checked, and Resume sends again
   });
   expect(tellResume(await owner.page())).toBe("Send all");
   expect(tellButtons(await owner.page())).toBe(
-    "Try now sends one waiting event to see if the app works again. Send all sends every waiting event now. Pause stops the checks until you resume.",
+    "Try now sends one waiting event to see if the app works again. Send all sends every waiting event now. Pause stops everything we send to this app until you resume.",
   );
   await owner.pause();
   for (const body of ["2", "3", "4"]) await owner.post(body);
@@ -1746,9 +1746,8 @@ test("the page tells how many events are saved for an app that we stopped trying
     "Orders app has failed for 0 minutes and we have stopped trying. 5 events are saved. Press Send all when the app is fixed.",
   );
   expect(tellResume(await owner.page())).toBe("Send all");
-  // The checks have stopped already, so Pause has none to stop.
   expect(tellButtons(await owner.page())).toBe(
-    "Try now sends one waiting event from each failing sender to see if the app works again. Send all sends every waiting event now.",
+    "Try now sends one waiting event from each failing sender to see if the app works again. Send all sends every waiting event now. Pause stops everything we send to this app until you resume.",
   );
   const goOn = await untickHalfWay(owner);
   const page = await owner.page();
