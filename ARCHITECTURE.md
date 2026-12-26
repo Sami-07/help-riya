@@ -46,7 +46,7 @@ On a deploy the worker finishes its open requests before it stops (graceful shut
 
 Yes, delivery is at least once. A repeat happens after a worker crash, when the app answers too late, when the owner re-sends an event, or when the sender sends it twice.
 
-So the app's handler has to be idempotent. Its developer should save each event's ID in the same transaction as the work, and skip an ID that is already there. The ID to use is the sender's own: `id` in the body for Stripe, `X-Shopify-Webhook-Id` for Shopify, `X-GitHub-Delivery` for GitHub. For other senders, use our `Catchup-Event-Id` header, which is the same on every try.
+So the app's handler has to be idempotent. Its developer should save each event's ID in the same transaction as the work, and skip an ID that is already there. The ID to use is the sender's own: `id` in the body for Stripe, `X-Shopify-Webhook-Id` for Shopify, `X-GitHub-Delivery` for GitHub. For other senders, use our `Catchup-Event-Id` header. It is the same on every try, so it catches a repeat from Catchup.
 
 ## How do you stop one slow app from delaying the others?
 
