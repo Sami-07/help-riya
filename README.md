@@ -10,7 +10,7 @@ It is live at [trycatchup.cloud](https://trycatchup.cloud). [ARCHITECTURE.md](AR
 
 You don't need a server. Catchup hosts test apps that play the part of yours.
 
-1. Sign up, open **Test** and press **Set up a test**. This adds three senders and two test apps.
+1. Sign up with your own email, or use one of the ready-made logins if you were given one. Open **Test** and press **Set up a test**. This adds three senders and two test apps.
 2. Choose 1, 10 or 100 sample events and press **Send**.
 3. Switch one test app to **Failing** and send 10 more. The other app still gets its events.
 4. Switch it back to **Working**. Within about a minute, everything that was waiting is delivered.

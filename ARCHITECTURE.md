@@ -21,9 +21,11 @@ sequenceDiagram
   W->>P: Save the result and finish the job
 ```
 
-The job queue is [pg-boss](https://github.com/timgit/pg-boss), which keeps its jobs in Postgres. So an event and its jobs are saved in the same transaction, and a crash can't leave an accepted event without its jobs.
+The job queue is [pg-boss](https://github.com/timgit/pg-boss), which keeps its jobs in Postgres. So an event and its jobs are saved in the same transaction (a transactional outbox), and a crash can't leave an accepted event without its jobs. Postgres `LISTEN/NOTIFY` wakes the worker.
 
-A 2xx reply within 10 seconds means delivered. Anything else is retried with backoff, after 10 seconds, 1 minute, 5 minutes and 30 minutes. After 5 failed tries the delivery is stuck until the owner re-sends it.
+A 2xx reply within 10 seconds means delivered. Anything else is retried with backoff, after 10 seconds, 1 minute, 5 minutes and 30 minutes. After 5 failed tries the delivery is stuck (the dead-letter state) until the owner re-sends it.
+
+When an app answers 429 or 503 with a `Retry-After` header, the next try waits as long as the app asked, if that is longer than the usual wait and up to 30 minutes. After a 429 the pages say "Rate limited".
 
 If 3 tries in a row fail from one sender to one app, a circuit breaker pauses that route and holds its events. The worker keeps checking with one held event at a time, once a minute at first, for up to 3 days. When one gets through, all the others go out, oldest first.
 
@@ -47,7 +49,7 @@ If the receiver crashes before the commit, the transaction rolls back and the se
 
 If the worker crashes after sending, the try is already saved as started. pg-boss gives the job out again after 20 seconds, and the event is sent again. The lost try uses up one of the 5, so an event that crashes the worker can't loop forever.
 
-On a deploy the worker finishes its open requests before it stops. I redeployed it twice on the live site while 100 events were going to two slow apps, and each app got every event exactly once.
+On a deploy the worker finishes its open requests before it stops (graceful shutdown). I redeployed it twice on the live site while 100 events were going to two slow apps, and each app got every event exactly once.
 
 ## Can an app receive the same event twice?
 
@@ -57,13 +59,13 @@ So the app's handler has to be idempotent. Its developer should save each event'
 
 ## How do you stop one slow app from delaying the others?
 
-The worker opens at most 3 requests to one app and 33 in total. An app with 100 events waiting still takes only 3 places, and the queue skips past it to the next app. An app that keeps failing is paused, which frees its places. No transaction is open while the worker waits for a reply.
+The worker opens at most 3 requests to one app (a bulkhead) and 33 in total. An app with 100 events waiting still takes only 3 places, and the queue skips past it to the next app. An app that keeps failing is paused, which frees its places. No transaction is open while the worker waits for a reply.
 
 The limit of this is 11 slow apps at the same moment. They fill all 33 places, and a healthy app has to wait.
 
 ## What breaks first at 100 times the traffic?
 
-I planned for 100 events in 10 seconds, so 100 times that is about 1,000 a second. What follows is arithmetic. [gap: load test showing the rate at which events start to queue up]
+I planned for 100 events in 10 seconds, so 100 times that is about 1,000 a second. There was no load test, so the numbers below are arithmetic.
 
 1. **The worker falls behind.** If apps answer in 200 ms, 33 open requests deliver at most 165 events a second. Accepted events are safe but arrive late. I would raise the limits and run several workers. The limit per app is counted in the worker's memory today, so that count has to move into Postgres first.
 2. **Database connections run out.** The receiver, dashboard and test app share 15. A save that can't finish in 4.5 seconds is answered with a 503, and the sender has to send again. I would move to a larger database.
