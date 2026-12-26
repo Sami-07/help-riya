@@ -8,6 +8,7 @@ import SignInPage from "@/app/sign-in/[[...sign-in]]/page";
 import SignUpPage from "@/app/sign-up/[[...sign-up]]/page";
 import {
   pathAfter,
+  sendOn,
   START,
   type FormState,
   type SignIn,
@@ -311,11 +312,39 @@ test.each([
     ] as const) {
       const html = await open(Page, at && [...at], search);
       expect(html).toContain("You are signed in");
-      expect(html).toContain(`href="${path}"`);
+      expect(html).toMatch(
+        new RegExp(
+          `<a href="${path.replace("?", "\\?")}"[^>]*>Open Catchup</a>`,
+        ),
+      );
       expect(html).not.toContain("<form");
+      expect(html).not.toContain("Loading");
     }
   },
 );
+
+test("whoever comes straight back to a sign-in page is not sent on again and again", () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: 100_000 });
+  const saved = new Map<string, string>();
+  vi.stubGlobal("window", {
+    location: page,
+    sessionStorage: {
+      getItem: (key: string) => saved.get(key) ?? null,
+      setItem: (key: string, value: string) => saved.set(key, value),
+    },
+  });
+  const replace = vi.fn<(path: string) => void>();
+  sendOn("/events", replace);
+  expect(replace.mock.calls).toEqual([["/events"]]);
+  // The server could not see the login and sent them back, with or without a full page load.
+  vi.setSystemTime(103_000);
+  sendOn("/events", replace);
+  expect(replace).toHaveBeenCalledOnce();
+  vi.setSystemTime(160_000);
+  sendOn("/", replace);
+  expect(replace).toHaveBeenLastCalledWith("/");
+  expect(page.href).toBe(`${SITE}/sign-in`);
+});
 
 test("nothing can be sent before Clerk is loaded, and it is said when it cannot be", async () => {
   hooks.useAuth.mockReturnValue({ isLoaded: false, isSignedIn: undefined });

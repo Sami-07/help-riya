@@ -96,7 +96,7 @@ export function AuthForm({
         size="lg"
         className="w-full"
         isWorking={!isLoaded || working === "form"}
-        workingText={isLoaded ? workingText : "Loading"}
+        workingText={working === "form" ? workingText : "Loading"}
         disabled={working !== null}
       >
         {button}

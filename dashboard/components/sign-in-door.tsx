@@ -3,8 +3,10 @@
 import { useAuth, useClerk } from "@clerk/nextjs";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
+import { buttonVariants } from "@/components/ui/button";
 import {
   pathAfter,
+  sendOn,
   START,
   type Enter,
   type FormState,
@@ -37,9 +39,11 @@ export function SignInDoor({
   const [state, setState] = useState(START);
   const path = () => pathAfter(clerk, after, redirectUrl);
 
-  // While the form itself signs in, it also opens the next page.
-  if (isSignedIn && state.working !== "form")
-    return <AlreadySignedIn path={path()} />;
+  if (isSignedIn)
+    return (
+      // A form that signed them in has also opened the next page.
+      <AlreadySignedIn path={path()} isOnTheWay={state.working === "form"} />
+    );
   if (clerk.status === "error")
     return (
       <SignInCard
@@ -63,27 +67,33 @@ export function SignInDoor({
   });
 }
 
-function AlreadySignedIn({ path }: { path: string }) {
+/** Usable from the start, because the server may send them back here. */
+function AlreadySignedIn({
+  path,
+  isOnTheWay,
+}: {
+  path: string;
+  isOnTheWay: boolean;
+}) {
+  const router = useRouter();
   useEffect(() => {
-    // A full page load: it also renews a login whose token has expired, which a move inside the app does not.
-    window.location.replace(path);
-  }, [path]);
+    if (isOnTheWay) return;
+    sendOn(path, (to) => {
+      router.replace(to);
+    });
+  }, [path, isOnTheWay, router]);
   return (
     <SignInCard
       title="You are signed in"
-      description={
-        <>
-          Taking you to Catchup. If nothing happens,{" "}
-          {/* Not a Link, for the same reason. */}
-          <a
-            href={path}
-            className="text-foreground underline underline-offset-4"
-          >
-            open it here
-          </a>
-          .
-        </>
-      }
-    />
+      description="If Catchup does not open by itself, use this button."
+    >
+      {/* Not a Link: a full page load also renews a login that the server cannot see. */}
+      <a
+        href={path}
+        className={buttonVariants({ size: "lg", className: "w-full" })}
+      >
+        Open Catchup
+      </a>
+    </SignInCard>
   );
 }

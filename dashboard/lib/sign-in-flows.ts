@@ -108,6 +108,18 @@ export function pathAfter(
   return url.origin === origin ? url.pathname + url.search + url.hash : "/";
 }
 
+const SENT_ON_AT = "catchup-sent-on-at";
+const SENT_BACK_WITHIN_MS = 10_000;
+
+/** Opens the page for someone already signed in, once. A server that cannot see the login sends them straight back, and doing it again would go round forever. */
+export function sendOn(path: string, replace: (path: string) => void) {
+  const { sessionStorage } = window;
+  const last = Number(sessionStorage.getItem(SENT_ON_AT));
+  if (Date.now() - last < SENT_BACK_WITHIN_MS) return;
+  sessionStorage.setItem(SENT_ON_AT, String(Date.now()));
+  replace(path);
+}
+
 async function must(answer: Answer) {
   const { error } = await answer;
   if (error) throw error;
