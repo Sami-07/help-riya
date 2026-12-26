@@ -1,4 +1,6 @@
+import { cn } from "cn";
 import { findStatusLine } from "database/home";
+import { Plus } from "lucide-react";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { AccountBlock, AccountMenu } from "@/components/account-menu";
@@ -9,6 +11,13 @@ import { MenuMore } from "@/components/menu-more";
 import { SaveTimeZone } from "@/components/save-time-zone";
 import { SearchBox } from "@/components/search-box";
 import { StatusLine } from "@/components/status-line";
+import { buttonVariants } from "@/components/ui/button";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { getAccount, getSendersAndApps, prisma } from "@/lib/account";
 import { keepLastGood } from "@/lib/keep-last-good";
 import { lastEvent } from "@/lib/last-event";
@@ -41,7 +50,9 @@ export default keepLastGood(async function DashboardLayout({
           <MenuLink href="/test">Test</MenuLink>
           <MenuLink href="/messages">Messages</MenuLink>
           <MenuMore>
-            <MenuHeading>Apps</MenuHeading>
+            <MenuHeading add="Add app" href="/apps/new">
+              Apps
+            </MenuHeading>
             {apps.map((app) => (
               <MenuLink
                 key={app.id}
@@ -51,10 +62,14 @@ export default keepLastGood(async function DashboardLayout({
                 {app.name}
               </MenuLink>
             ))}
-            <MenuLink href="/apps/new" className="text-muted-foreground">
-              Add app
-            </MenuLink>
-            <MenuHeading>Senders</MenuHeading>
+            {apps.length === 0 && (
+              <MenuLink href="/apps/new" className="text-muted-foreground">
+                Add app
+              </MenuLink>
+            )}
+            <MenuHeading add="Add sender" href="/senders/new">
+              Senders
+            </MenuHeading>
             {senders.map((sender) => (
               <MenuLink key={sender.id} href={`/senders/${sender.id}`}>
                 <span className="block truncate">{sender.name}</span>
@@ -63,9 +78,11 @@ export default keepLastGood(async function DashboardLayout({
                 </span>
               </MenuLink>
             ))}
-            <MenuLink href="/senders/new" className="text-muted-foreground">
-              Add sender
-            </MenuLink>
+            {senders.length === 0 && (
+              <MenuLink href="/senders/new" className="text-muted-foreground">
+                Add sender
+              </MenuLink>
+            )}
           </MenuMore>
         </nav>
         <AccountBlock email={email} />
@@ -83,10 +100,39 @@ export default keepLastGood(async function DashboardLayout({
   );
 });
 
-function MenuHeading({ children }: { children: string }) {
+function MenuHeading({
+  children,
+  add,
+  href,
+}: {
+  children: string;
+  add: string;
+  href: string;
+}) {
   return (
-    <h2 className="mt-4 px-2 text-xs tracking-wide text-muted-foreground uppercase">
-      {children}
-    </h2>
+    <div className="mt-1 flex items-center justify-between pl-2 md:mt-3">
+      <h2 className="text-xs tracking-wide text-muted-foreground uppercase">
+        {children}
+      </h2>
+      <TooltipProvider>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <MenuLink
+                href={href}
+                aria-label={add}
+                className={cn(
+                  buttonVariants({ variant: "ghost", size: "icon-xs" }),
+                  "p-0 text-muted-foreground focus-visible:text-foreground max-md:size-10",
+                )}
+              >
+                <Plus aria-hidden className="size-4" />
+              </MenuLink>
+            }
+          />
+          <TooltipContent>{add}</TooltipContent>
+        </Tooltip>
+      </TooltipProvider>
+    </div>
   );
 }
