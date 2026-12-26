@@ -23,19 +23,24 @@ vi.mock("next/navigation", async (importActual) => ({
   useSearchParams: () => new URLSearchParams(),
 }));
 
-test("the page arrives with the account's avatar beside the logo, and nothing below the menu", async () => {
+test("the page arrives with the account's avatar, email and Sign out button below the menu, and only the logo above it", async () => {
   const page = await DashboardLayout({ children: "The page" });
   const html = await new Response(
     await renderToReadableStream(createElement("div", null, page)),
   ).text();
   const menu = /<aside.*<\/aside>/s.exec(html)?.[0] ?? "";
   const [top = "", rest = ""] = menu.split(/(?=<nav)/);
-  const [, below] = rest.split("</nav>");
+  const [, below = ""] = rest.split("</nav>");
 
   expect(top).toContain('aria-label="Catchup"');
-  const avatar =
-    /<button[^>]*aria-label="Account".*<\/button>/s.exec(top)?.[0] ?? "";
-  expect(avatar).toContain('aria-haspopup="menu"');
-  expect(avatar.replace(/<[^>]+>/g, "")).toBe("R");
-  expect(below).toBe("</aside>");
+  expect(top).not.toContain("<button");
+  expect(top).not.toContain('data-slot="avatar"');
+  expect(below).toContain('data-slot="avatar"');
+  expect(below).not.toContain("aria-haspopup");
+  expect(below.match(/<button/g)).toHaveLength(1);
+  expect(below.match(/(?<=>)[^<]+/g)).toEqual([
+    "R",
+    "riya@shop.in",
+    "Sign out",
+  ]);
 });

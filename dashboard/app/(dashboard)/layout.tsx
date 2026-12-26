@@ -1,7 +1,7 @@
 import { findStatusLine } from "database/home";
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { AccountMenu } from "@/components/account-menu";
+import { AccountBlock } from "@/components/account-block";
 import { KeepReading } from "@/components/keep-reading";
 import { Logo } from "@/components/logo";
 import { MenuLink } from "@/components/menu-link";
@@ -28,14 +28,11 @@ export default keepLastGood(async function DashboardLayout({
   return (
     <div className="min-h-screen md:grid md:grid-cols-[13rem_minmax(0,1fr)]">
       <SaveTimeZone />
-      <aside className="flex flex-col gap-2 border-b bg-muted/40 p-3 md:sticky md:top-0 md:h-screen md:overflow-y-auto md:border-r md:border-b-0">
-        <div className="flex items-center justify-between">
-          <Link href="/" className="px-2">
-            <Logo />
-          </Link>
-          <AccountMenu email={email} />
-        </div>
-        <nav className="flex flex-wrap gap-1 text-sm md:flex-col md:flex-nowrap">
+      <aside className="flex flex-col gap-2 border-b bg-muted/40 p-3 md:sticky md:top-0 md:h-screen md:border-r md:border-b-0">
+        <Link href="/" className="self-start px-2">
+          <Logo />
+        </Link>
+        <nav className="flex flex-wrap gap-1 text-sm md:-mx-3 md:-my-1 md:flex-1 md:flex-col md:flex-nowrap md:overflow-y-auto md:px-3 md:py-1">
           <MenuLink href="/">Home</MenuLink>
           <MenuLink href="/events">Events</MenuLink>
           <MenuLink href="/test">Test</MenuLink>
@@ -68,6 +65,7 @@ export default keepLastGood(async function DashboardLayout({
             </MenuLink>
           </MenuMore>
         </nav>
+        <AccountBlock email={email} />
       </aside>
       <div className="min-w-0">
         <KeepReading>
