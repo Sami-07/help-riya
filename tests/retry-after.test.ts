@@ -530,7 +530,7 @@ test("a new URL ends the wait that the old one asked for", async () => {
   await runWorker({
     ...QUICK_PAUSE,
     failuresInARowBeforePause: 1,
-    secondsBetweenChecks: 2,
+    secondsBetweenChecks: 3,
   });
   await owner.post();
   await owner.paused();
@@ -538,9 +538,12 @@ test("a new URL ends the wait that the old one asked for", async () => {
   expect((await owner.facts())[0]).toContain("The app asked us to wait.");
   await owner.moveTo(moved.url);
   expect((await owner.facts())[0]).not.toContain("asked");
+  // Back to the first one, which gets the next check at the usual time.
+  app.answer = () => ({ status: 200 });
+  await owner.moveTo(app.url);
   await owner.finished();
-  expect(moved.requests).toHaveLength(1);
-  expect(app.requests).toHaveLength(1);
+  expect(app.requests).toHaveLength(2);
+  expect(moved.requests).toHaveLength(0);
 }, 30_000);
 
 test("a wait that the old URL asked for after the change does not count", async () => {
@@ -555,6 +558,7 @@ test("a wait that the old URL asked for after the change does not count", async 
   end();
   await until(async () => (await owner.routeTo(moved.url)).state === "paused");
   expect((await owner.facts())[0]).toContain("We try again every minute.");
+  await owner.moveTo(app.url);
 });
 
 test("Try now and Resume send at once while the app has asked us to wait", async () => {
