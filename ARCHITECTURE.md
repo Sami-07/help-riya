@@ -71,4 +71,4 @@ I planned for 100 events in 10 seconds, so 100 times that is about 1,000 a secon
 2. **Database connections run out.** The receiver, dashboard and test app share 15. A save that can't finish in 4.5 seconds is answered with a 503, and the sender has to send again. I would move to a larger database.
 3. **Storage fills up.** Events are never deleted, and the current plan holds 500 MB. I would move old events to cheaper storage.
 
-I would not start with Kafka. Every delivery needs its own state, retry time and history, and those rows would still live in Postgres.
+I would not start with Kafka. Every delivery needs its own state, retry time and history, and those rows would still live in Postgres. Kafka becomes worth adding when a load test shows that Postgres itself is the limit, or when events must still be accepted while Postgres is down.
