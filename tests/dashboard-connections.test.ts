@@ -29,8 +29,9 @@ vi.mock("../dashboard/node_modules/next/cache.js", () => ({
 vi.stubEnv("DATABASE_URL", databaseUrl);
 vi.stubEnv("RECEIVER_URL", "https://receiver.example");
 // Not plain imports: the dashboard reads the settings above when it is loaded.
-const { prisma } = await vi.importActual<{
+const { prisma, getSendersAndApps } = await vi.importActual<{
   prisma: ReturnType<typeof createPrisma>;
+  getSendersAndApps: () => ReturnType<typeof findSendersAndApps>;
 }>("../dashboard/lib/account.ts");
 const { addApp } = await vi.importActual<{
   addApp: (form: FormData) => Promise<unknown>;
@@ -130,27 +131,38 @@ test("five new apps at once are all saved when the account is busy for 3 seconds
   expect((await namesOfApps(accountId)).toSorted()).toEqual(names);
 }, 20_000);
 
-test("the page of one owner is read although the slow pages of another take every connection for 7 seconds", async () => {
-  const slow = await sendTo([]);
+test("a page is read although saves of another owner hold both connections that saves have", async () => {
+  const busy = await sendTo([]);
   const other = await sendTo([]);
-  await other.post();
-  const letGoFirst = await holdEvents();
-  // Eight queries: four wait for the first lock, and the next four for the second one.
-  const slowPages = Promise.allSettled(
-    Array.from({ length: 4 }, () => findEvents(prisma, slow.accountId, {}, 50)),
+  await signIn(busy.accountId);
+  const letGo = await hold(
+    'select from "Account" where id = $1::uuid for update',
+    [busy.accountId],
   );
-  await until(async () => (await waitingInPostgres()) >= 4);
-  const page = findEvents(prisma, other.accountId, {}, 50);
-  const read = Promise.allSettled([page]);
-  const second = holdEvents();
-  await sleep(3_500);
-  await letGoFirst();
-  const letGoSecond = await second;
-  await sleep(3_500);
-  await letGoSecond();
-  for (const answer of await slowPages)
-    expect(answer).toMatchObject({ status: "fulfilled" });
-  expect(await read).toMatchObject([
-    { status: "fulfilled", value: { count: 1 } },
-  ]);
+  const saves = Promise.allSettled(["App 1", "App 2"].map(pressAddApp));
+  try {
+    await until(async () => (await waitingInPostgres()) >= 2);
+    await signIn(other.accountId);
+    expect(await getSendersAndApps()).toMatchObject({
+      senders: [{ name: "Stripe" }],
+    });
+  } finally {
+    await letGo();
+    await saves;
+  }
 }, 20_000);
+
+// As many as an app with five senders asks at once, four for each. The last of them waits for four rounds.
+test("the last of 20 queries of 3 seconds each is answered, with 4 connections", async () => {
+  const { accountId, post } = await sendTo([]);
+  await post();
+  const before = Promise.allSettled(
+    Array.from({ length: 16 }, () => prisma.$executeRaw`select pg_sleep(3)`),
+  );
+  const [page] = await Promise.allSettled([
+    findEvents(prisma, accountId, {}, 50),
+  ]);
+  for (const answer of await before)
+    expect(answer).toMatchObject({ status: "fulfilled" });
+  expect(page).toMatchObject({ status: "fulfilled", value: { count: 1 } });
+}, 25_000);
