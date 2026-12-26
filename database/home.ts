@@ -392,7 +392,7 @@ async function findStates(
                 waiting: saved,
                 title: `${app.name} has failed for ${howLong(Date.now() - outage.startedAt.getTime())}`,
                 facts: [
-                  `We have stopped trying${stopped.length < on.length ? ` ${tellSenders(stopped)}` : ""}. ${saved === 1 ? "1 event is" : `${saved === 0 ? "No events" : count(saved, "event")} are`} saved. Press Resume when the app is fixed.`,
+                  `We have stopped trying${stopped.length < on.length ? ` ${tellSenders(stopped)}` : ""}. ${saved === 1 ? "1 event is" : `${saved === 0 ? "No events" : count(saved, "event")} are`} saved. Press Send all when the app is fixed.`,
                   tellLastReply(stopped),
                 ].filter(Boolean),
                 // Once for each app: the failing row has it when there is one.

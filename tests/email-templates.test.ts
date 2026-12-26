@@ -206,12 +206,12 @@ Open Orders app in Catchup`,
     heading: "Orders app has failed for 3 days and we have stopped trying",
     labels: ["That is", "Last reply from the app:"],
     rows: ["12 from Stripe", "8 from Shopify", "6 from GitHub"],
-    text: `Orders app has failed for 3 days and we have stopped trying. 26 events are saved. Press Resume when the app is fixed.
+    text: `Orders app has failed for 3 days and we have stopped trying. 26 events are saved. Press Send all when the app is fixed.
 
 That is 12 from Stripe, 8 from Shopify, 6 from GitHub.
 Last reply from the app: 500 Internal Server Error, Something broke.
 
-New events are still saved. When you press Resume, we will send everything that is saved.
+New events are still saved. When you press Send all, we will send everything that is saved.
 
 Open Orders app in Catchup`,
   },

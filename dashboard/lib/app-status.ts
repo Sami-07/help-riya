@@ -40,9 +40,17 @@ export const tellStoppedTrying = (app: App) =>
     : null;
 
 export const tellResume = ({ state, held }: App) =>
-  state === "paused_by_owner" && held > 0
-    ? `Resume and send ${held.toLocaleString("en-IN")}`
-    : "Resume";
+  state === "failing"
+    ? "Send all"
+    : held > 0
+      ? `Resume and send ${held.toLocaleString("en-IN")}`
+      : "Resume";
+
+/** What the buttons of a failing app do. */
+export function tellButtons({ routes }: App) {
+  const failing = routes.filter(({ state }) => state === "paused");
+  return `Try now sends one waiting event${failing.length > 1 ? " from each failing sender" : ""} to see if the app works again. Send all sends every waiting event now. Pause stops everything we send to this app until you resume.`;
+}
 
 /** How many of its stuck events can be re-sent. The app gets nothing from a sender that is off. */
 export const countStuckToResend = ({ routes }: App) =>
@@ -63,4 +71,4 @@ export function tryAgain(seconds: number | null) {
 }
 
 export const areSaved = (events: number) =>
-  `${count(events, "event")} ${events === 1 ? "is" : "are"} saved. Press Resume when the app is fixed.`;
+  `${count(events, "event")} ${events === 1 ? "is" : "are"} saved. Press Send all when the app is fixed.`;

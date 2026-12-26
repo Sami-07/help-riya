@@ -238,9 +238,9 @@ function NeedsYouRow({
           <ActionButton
             size="default"
             action={resumeApp.bind(null, app.id)}
-            workingText="Resuming"
+            workingText={row.kind === "paused" ? "Resuming" : "Sending"}
           >
-            Resume{row.kind === "paused" && andSend}
+            {row.kind === "paused" ? `Resume${andSend}` : "Send all"}
           </ActionButton>
           {row.kind === "stopped" && <SeeOutage id={row.outageId} />}
         </>

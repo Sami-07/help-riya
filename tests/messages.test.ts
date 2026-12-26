@@ -543,7 +543,7 @@ describe("looked for at the times that count", () => {
       expect((await owner.lastMessage()).body)
         .toContain(`We are still trying Stripe every 5 minutes. When the app answers, we will send everything that is waiting from Stripe. You do not need to re-send anything.
 
-We have stopped trying Shopify. Its events are saved. Press Resume when the app is fixed.
+We have stopped trying Shopify. Its events are saved. Press Send all when the app is fixed.
 
 We will email you when it is working again.`);
     }, 30_000);
@@ -606,12 +606,12 @@ We will email you when it is working again.`);
       expect(await owner.lastMessage()).toMatchObject({
         subject:
           "[Action needed] Orders app has failed for 3 days and we have stopped trying",
-        body: `Orders app has failed for 3 days and we have stopped trying. 2 events are saved. Press Resume when the app is fixed.
+        body: `Orders app has failed for 3 days and we have stopped trying. 2 events are saved. Press Send all when the app is fixed.
 
 That is 2 from Stripe.
 Last reply from the app: 503 Service Unavailable, <html>Busy</html>.
 
-New events are still saved. When you press Resume, we will send everything that is saved.
+New events are still saved. When you press Send all, we will send everything that is saved.
 
 Open Orders app in Catchup`,
       });
