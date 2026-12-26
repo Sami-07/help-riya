@@ -294,21 +294,26 @@ Open Orders app in Catchup`,
   },
 );
 
-test.each([100, 12_345])(
-  "the count %i stays on one line in the email",
-  async (count) => {
+test.each([
+  [7, 24],
+  [14, 24],
+  [100, 27],
+  [12_345, 45],
+  [1_234_567, 63],
+])(
+  "with a longest count of %i every count has %i pixels and stays on one line",
+  async (count, width) => {
     const { html } = await send(
       "failing",
-      failingWords({ ...failing, waiting: waiting(count, 7, 0) }),
+      failingWords({ ...failing, waiting: waiting(count, 5, 0) }),
     );
     const cells = [...html.matchAll(/<td[^>]*>(\d+)<\/td>/g)];
-    expect(cells.map(([, text]) => text)).toEqual([String(count), "7"]);
+    expect(cells.map(([, text]) => text)).toEqual([String(count), "5"]);
     for (const [cell] of cells) {
+      expect(cell).toContain(` width="${String(width)}"`);
+      expect(cell).not.toMatch(/[;"]width:/);
       expect(cell).toContain("white-space:nowrap");
       expect(cell).not.toContain("word-break:break-word");
-      // The smallest width there is, which the column outgrows to fit its widest number.
-      expect(cell).toContain(' width="1"');
-      expect(cell).not.toMatch(/[;"]width:/);
     }
   },
 );
