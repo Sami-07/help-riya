@@ -1,4 +1,4 @@
-import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { serve } from "receiver/serve";
 import { afterAll, expect, test, vi } from "vitest";
 import { NextRequest } from "../dashboard/node_modules/next/server.js";
@@ -30,10 +30,11 @@ const clerk = await serve(() =>
 );
 afterAll(() => clerk.close());
 
+const PUBLISHABLE_KEY = `pk_test_${btoa(`${CLERK}$`)}`;
 vi.stubEnv("CLERK_API_URL", clerk.url);
 vi.stubEnv("CLERK_SECRET_KEY", "sk_test_played");
 vi.stubEnv("NEXT_PUBLIC_CLERK_TELEMETRY_DISABLED", "1");
-vi.stubEnv("NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY", `pk_test_${btoa(`${CLERK}$`)}`);
+vi.stubEnv("NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY", PUBLISHABLE_KEY);
 
 // Not a plain import: Clerk reads the settings above when it is loaded.
 const { default: proxy } = await vi.importActual<{
@@ -73,6 +74,16 @@ const SIGNED_OUT = () => "__clerk_db_jwt=dvb_played; __client_uat=0";
 const FORGED = () => login(5, newKeys());
 /** Its key is not among those the proxy has loaded, so the proxy asks Clerk for it. */
 const UNKNOWN_KEY = () => login(5, keys, "ins_other");
+/** Clerk also writes each cookie under a name that ends in a short code of its public key. */
+const EXPIRED_UNDER_LONG_NAMES = () => {
+  const code = createHash("sha1")
+    .update(PUBLISHABLE_KEY)
+    .digest("base64url")
+    .slice(0, 8);
+  return EXPIRED().replace(/(__\w+)=/g, `$1_${code}=`);
+};
+const EXPIRED_WITHOUT_ITS_TIME = () =>
+  EXPIRED().replace(/__client_uat=\d+/, "__client_uat=0");
 
 const FULL_LOAD = {
   Accept: "text/html,*/*;q=0.8",
@@ -87,6 +98,9 @@ const SENT_ON = {
   Referer: `${SITE}/sign-in?redirect_url=${encodeURIComponent(`${SITE}/events`)}`,
 };
 
+/** What the sign-in form sends to its own page each time someone signs in. */
+const FORM_POST = { ...SENT_ON, "Next-Action": "played" };
+
 async function ask(
   path: string,
   headers: Record<string, string>,
@@ -94,7 +108,10 @@ async function ask(
 ) {
   const url = SITE + path;
   const response = await proxy(
-    new NextRequest(url, { headers: { ...headers, Cookie: cookie } }),
+    new NextRequest(url, {
+      method: "Next-Action" in headers ? "POST" : "GET",
+      headers: { ...headers, Cookie: cookie },
+    }),
     {},
   );
   const location = response.headers.get("location");
@@ -105,8 +122,10 @@ async function ask(
     goesTo: location === null ? null : new URL(location),
     // Next.js adds the time of day at which it ends, beside Max-Age.
     setsCookie:
-      response.headers.get("set-cookie")?.replace(/ Expires=[^;]+;/, "") ??
-      null,
+      response.headers
+        .getSetCookie()
+        .find((cookie) => cookie.startsWith("full_load="))
+        ?.replace(/ Expires=[^;]+;/, "") ?? null,
   };
 }
 
@@ -126,7 +145,7 @@ const LEADS_TO_A_FULL_LOAD = {
   status: 401,
   isLetThrough: false,
   goesTo: null,
-  setsCookie: "full_load=asked; Path=/; Max-Age=30; HttpOnly; SameSite=lax",
+  setsCookie: "full_load=asked; Path=/; Max-Age=300; HttpOnly; SameSite=lax",
 };
 
 test.each([
@@ -148,22 +167,41 @@ test.each([
   },
 );
 
+/** A browser that keeps the note until it runs out. Each answer takes this many seconds of played time. */
+function openBrowser(secondsPerAnswer = 0) {
+  let clock = 0;
+  let note = { cookie: "", endsAt: 0 };
+  return async (
+    path: string,
+    headers: Record<string, string>,
+    login: string,
+  ) => {
+    const kept = clock < note.endsAt ? note.cookie : "";
+    const answer = await ask(path, headers, `${login}; ${kept}`);
+    clock += secondsPerAnswer;
+    if (answer.setsCookie !== null) {
+      const [cookie = ""] = answer.setsCookie.split(";");
+      const maxAge = /Max-Age=(\d+)/.exec(answer.setsCookie)?.[1] ?? 0;
+      note = { cookie, endsAt: clock + Number(maxAge) };
+    }
+    return answer;
+  };
+}
+
+// Clerk's 5 tries at an address that cannot be reached: 10.7 seconds each, and up to 3.75 seconds of waits.
+const SLOWEST_ANSWER = 58;
+
 /** Follows a browser that sends its login on from the sign-in page each time it gets there, for at most 5 rounds. */
 async function follow(login: string) {
   const seen: string[] = [];
-  let kept = "";
-  const load = async (path: string, headers: Record<string, string>) => {
-    const answer = await ask(path, headers, `${login}; ${kept}`);
-    kept = answer.setsCookie?.split(";")[0] ?? kept;
-    return answer;
-  };
+  const load = openBrowser(SLOWEST_ANSWER);
   for (let round = 0; round < 5; round += 1) {
-    const { status, goesTo } = await load("/events", SENT_ON);
+    const { status, goesTo } = await load("/events", SENT_ON, login);
     seen.push(`${String(status)} ${goesTo?.pathname ?? ""}`.trim());
     if (status !== 401) break;
-    const fullLoad = await load("/events", FULL_LOAD);
+    const fullLoad = await load("/events", FULL_LOAD, login);
     seen.push(`full load ${fullLoad.goesTo?.pathname ?? ""}`);
-    await load("/sign-in", FULL_LOAD);
+    await load("/sign-in", FULL_LOAD, login);
   }
   return seen;
 }
@@ -185,6 +223,8 @@ test("a login that cannot be checked while Clerk is down gets one full load, not
 test.each([
   ["signed with an unknown key", UNKNOWN_KEY],
   ["that is still expired after it was renewed", EXPIRED],
+  ["that is still expired, under Clerk's long names", EXPIRED_UNDER_LONG_NAMES],
+  ["that has a token but no time of signing in", EXPIRED_WITHOUT_ITS_TIME],
 ])(
   "a login %s gets one full load, not one after another",
   async (_, cookieOf) => {
@@ -199,15 +239,65 @@ test("a click still leads to a full load after its link was only fetched ahead",
 
 test("the sign-in page notes that a full load led there, for 30 seconds", async () => {
   const load = (cookie: string) => ask("/sign-in", FULL_LOAD, cookie);
-  expect(await load(`${SIGNED_OUT()}; full_load=asked`)).toMatchObject({
+  expect(await load(`${SIGNED_IN()}; full_load=asked`)).toMatchObject({
     isLetThrough: true,
     setsCookie: "full_load=tried; Path=/; Max-Age=30; HttpOnly; SameSite=lax",
   });
-  // Whoever opens the sign-in page first and signs in there still gets a full load if it is needed.
-  expect(await load(SIGNED_OUT())).toMatchObject({
-    isLetThrough: true,
-    setsCookie: null,
-  });
+  // Whoever signs in there still gets a full load if it is needed.
+  for (const cookie of [
+    SIGNED_IN(),
+    SIGNED_OUT(),
+    `${SIGNED_OUT()}; full_load=asked`,
+  ])
+    expect(await load(cookie)).toMatchObject({
+      isLetThrough: true,
+      setsCookie: null,
+    });
+});
+
+test.each(["/sign-in", "/sign-up"])(
+  "what the form posts to %s is not taken for a full load",
+  async (page) => {
+    for (const login of [SIGNED_IN(), EXPIRED(), SIGNED_OUT()])
+      expect(
+        await ask(page, FORM_POST, `${login}; full_load=asked`),
+      ).toMatchObject({ isLetThrough: true, setsCookie: null });
+  },
+);
+
+test("signing in again soon after a repaired login still leads to a full load", async () => {
+  const load = openBrowser();
+  expect((await load("/events", REFRESH, EXPIRED())).status).toBe(401);
+  expect((await load("/events", FULL_LOAD, SIGNED_IN())).isLetThrough).toBe(
+    true,
+  );
+  await load("/sign-in", CLICK, SIGNED_OUT());
+  await load("/sign-in", FORM_POST, SIGNED_IN());
+  expect(await load("/", SENT_ON, BETWEEN_COOKIES())).toEqual(
+    LEADS_TO_A_FULL_LOAD,
+  );
+});
+
+test("signing in again soon after the login ended still leads to a full load", async () => {
+  const load = openBrowser();
+  expect((await load("/events", REFRESH, EXPIRED())).status).toBe(401);
+  const { goesTo } = await load("/events", FULL_LOAD, SIGNED_OUT());
+  expect(goesTo?.pathname).toBe("/sign-in");
+  await load("/sign-in", FULL_LOAD, SIGNED_OUT());
+  await load("/sign-in", FORM_POST, SIGNED_IN());
+  expect(await load("/events", SENT_ON, BETWEEN_COOKIES())).toEqual(
+    LEADS_TO_A_FULL_LOAD,
+  );
+});
+
+test("opening the sign-in page with a repaired login still leads to a full load", async () => {
+  const load = openBrowser();
+  expect((await load("/events", REFRESH, EXPIRED())).status).toBe(401);
+  await load("/events", FULL_LOAD, SIGNED_IN());
+  await load("/sign-in", FULL_LOAD, SIGNED_IN());
+  expect(await load("/", SENT_ON, BETWEEN_COOKIES())).toEqual(
+    LEADS_TO_A_FULL_LOAD,
+  );
 });
 
 test.each(PAGES)("%s sends a visitor to sign-in", async (page) => {
