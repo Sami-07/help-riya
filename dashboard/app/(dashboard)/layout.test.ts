@@ -76,7 +76,6 @@ test("the page arrives with the account below the menu on a wide screen, and as 
   expect(icon).toContain('aria-haspopup="menu"');
 });
 
-/** The heading's "+" and the links below it, in one section of the menu. */
 function sectionOf(html: string, heading: string) {
   const menu = /<nav.*<\/nav>/s.exec(html)?.[0] ?? "";
   const section =
