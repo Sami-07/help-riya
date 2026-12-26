@@ -1,4 +1,4 @@
-import { saveTimeZone } from "database/account";
+import { findSendersAndApps, saveTimeZone } from "database/account";
 import { findApp } from "database/app";
 import { resumeApp, tryAppNow, updateApp } from "database/controls";
 import { findHome, findStatusLine } from "database/home";
@@ -6,7 +6,7 @@ import { findHomeTable } from "database/home-table";
 import { openQueue } from "database/open-queue";
 import { findOutagePanel } from "database/outage-panel";
 import { rules } from "database/rules";
-import { afterAll, expect, test, vi } from "vitest";
+import { afterAll, afterEach, expect, test, vi } from "vitest";
 import { tellState } from "../dashboard/lib/app-status.ts";
 import {
   apps,
@@ -20,6 +20,18 @@ import {
 import { at, lookForMessagesAt } from "./look-for-messages.ts";
 import type { PlayedApp } from "./play-apps.ts";
 
+const login = vi.hoisted(() => ({ accountId: "" }));
+
+// Clerk signs in only with its own servers. Everything after the sign-in is real.
+vi.mock("../dashboard/lib/account.ts", async () => {
+  const { prisma } = await import("./event-path.ts");
+  return {
+    prisma,
+    getAccount: () => ({ id: login.accountId, timeZone: "Asia/Kolkata" }),
+    getSendersAndApps: () => findSendersAndApps(prisma, login.accountId),
+  };
+});
+
 // Not plain imports: the types of the dashboard are checked with its own settings, not with those of the tests.
 const { HomeTable } = await vi.importActual<{
   HomeTable: (props: {
@@ -28,6 +40,18 @@ const { HomeTable } = await vi.importActual<{
     timeZone: string;
   }) => unknown;
 }>("../dashboard/components/home-table.tsx");
+const { HomeRows } = await vi.importActual<{
+  HomeRows: (props: {
+    home: Awaited<ReturnType<typeof findHome>>;
+    timeZone: string;
+  }) => unknown;
+}>("../dashboard/components/home-rows.tsx");
+const { default: AppPage } = await vi.importActual<{
+  default: (props: {
+    params: Promise<{ id: string }>;
+    searchParams: Promise<Record<string, string>>;
+  }) => Promise<unknown>;
+}>("../dashboard/app/(dashboard)/apps/[id]/page.tsx");
 const { renderToStaticMarkup } = await vi.importActual<{
   renderToStaticMarkup: (element: unknown) => string;
 }>("../dashboard/node_modules/react-dom/server.js");
@@ -35,6 +59,11 @@ const { renderToStaticMarkup } = await vi.importActual<{
 // As the dashboard has it.
 const queue = openQueue(pool, "pgboss");
 afterAll(() => queue.stop());
+
+const { secondsBetweenReminders } = rules;
+afterEach(() => {
+  rules.secondsBetweenReminders = secondsBetweenReminders;
+});
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
@@ -62,10 +91,31 @@ function answerWith(app: PlayedApp, ...answers: Answer[]) {
 const inIndia = (time: Date | number | null | undefined) =>
   new Date(Number(time) + 5.5 * 60 * MINUTE).toISOString().slice(11, 16);
 
+const textOf = (element: unknown) =>
+  renderToStaticMarkup(element)
+    .replace(/<[^>]+>/g, " ")
+    .replaceAll("&#x27;", "'")
+    .replace(/\s+/g, " ");
+
+/** A reply that stays out until `end` is called. */
+function openEnd() {
+  let end = () => {};
+  const after = new Promise<void>((resolve) => {
+    end = resolve;
+  });
+  return {
+    after,
+    end: () => {
+      end();
+    },
+  };
+}
+
 /** An account in India with one app, which is messaged after a minute, and what its owner can read and press. */
 async function openAccount(app: PlayedApp) {
   const account = await sendTo([app.url]);
   const { accountId } = account;
+  login.accountId = accountId;
   await saveTimeZone(prisma, accountId, ZONE);
   const { id: appId } = await prisma.app.findFirstOrThrow({
     where: { accountId },
@@ -84,9 +134,9 @@ async function openAccount(app: PlayedApp) {
     facts: async () => (await home()).happeningNow[0]?.facts ?? [],
     line: async () => (await findStatusLine(prisma, accountId)).text,
     outage,
-    /** Until when the app asked us to wait with its last reply to the first event. */
-    askedUntil: async (seconds = 600) => {
-      const [event] = await account.events();
+    /** Until when the app asked us to wait with its last reply to this event. */
+    askedUntil: async (seconds = 600, index = 0) => {
+      const event = (await account.events())[index];
       const last = event?.deliveries[0]?.tries.at(-1)?.finishedAt;
       return Number(last) + seconds * 1000;
     },
@@ -99,6 +149,17 @@ async function openAccount(app: PlayedApp) {
       const found = await findApp(prisma, accountId, appId);
       return found && tellState(found, ZONE);
     },
+    /** All the words of the app's page. */
+    wholePage: async () =>
+      textOf(
+        await AppPage({
+          params: Promise.resolve({ id: appId }),
+          searchParams: Promise.resolve({}),
+        }),
+      ),
+    /** The words of the rows on Home. */
+    rows: async () => textOf(HomeRows({ home: await home(), timeZone: ZONE })),
+    moveTo: (url: string) => updateApp(prisma, accountId, appId, { url }),
     /** The words of the table on Home. */
     table: async () => {
       const table = await findHomeTable(prisma, accountId);
@@ -137,13 +198,19 @@ async function openAccount(app: PlayedApp) {
   };
 }
 
-/** When the next check of the only paused route goes out. */
-async function nextCheckAt() {
-  const { rows } = await pool.query<{ at: Date }>(
-    `select start_after as at from pgboss.job where data ? 'routeId' and state = 'created'`,
+/** Brings the next check of the only paused route up now, and waits until the worker is done with it. */
+async function wakeCheck() {
+  const { rows } = await pool.query<{ id: string }>(
+    `update pgboss.job set start_after = now() - interval '1 second' where data ? 'routeId' and state = 'created' returning id`,
   );
   expect(rows).toHaveLength(1);
-  return Number(rows[0]?.at);
+  await until(async () => {
+    const { rows: done } = await pool.query(
+      `select from pgboss.job where id = $1 and state = 'completed'`,
+      [rows[0]?.id],
+    );
+    return done.length === 1;
+  });
 }
 
 test("the next try waits as long as the app asks, never shorter than usual and never longer than the longest usual wait", async () => {
@@ -221,6 +288,10 @@ test("the next try waits as long as the app asks, never shorter than usual and n
     ),
   );
 
+  const { rows: early } = await pool.query(
+    `select from pgboss.job join "Delivery" on "jobId" = job.id where start_after < "nextTryAt"`,
+  );
+  expect(early).toHaveLength(0);
   const waited = (await deliveries()).map(
     ({ nextTryAt, tries: [first] }, index) => {
       const { status, asks, waits = 0, until } = cases[index] ?? {};
@@ -239,7 +310,7 @@ test("the next try waits as long as the app asks, never shorter than usual and n
   );
 }, 30_000);
 
-test("the app gets nothing before the time it asked for, neither a next try nor a check", async () => {
+test("the next try and the next check go out no earlier than the app asked", async () => {
   const [tried, checked] = [apps.add(), apps.add()];
   answerWith(tried, refuse(429, "4"), { status: 200 });
   answerWith(checked, refuse(429), refuse(429), refuse(429, "4"), {
@@ -266,7 +337,7 @@ test.each([
   { asks: "5", waits: 60, isAsked: false },
   { asks: undefined, waits: 60, isAsked: false },
 ])(
-  "the next check of a paused route goes out $waits seconds later when the app asks for $asks",
+  "the next check of a paused route waits $waits seconds when the app asks for $asks",
   async ({ asks, waits, isAsked }) => {
     const app = apps.add();
     answerWith(app, refuse(429), refuse(429), refuse(429, asks));
@@ -274,42 +345,216 @@ test.each([
     await runWorker(QUICK_PAUSE);
     await owner.post();
     await owner.paused();
-    const pausedAt = Number((await owner.outage()).pausedAt);
-    const checkAt = await nextCheckAt();
-    const lateBy = checkAt - pausedAt - waits * 1000;
-    expect(Math.abs(lateBy)).toBeLessThan(SAVE_MS);
-
     const usual = "We try again every minute.";
     const [fact = ""] = await owner.facts();
-    if (!isAsked) {
+    if (isAsked) {
+      expect(fact).toContain(
+        `The app asked us to wait. We try again at ${inIndia(await owner.askedUntil(waits))}.`,
+      );
+      expect(fact).not.toContain(usual);
+      // The wait is over, and the next check is on its way.
+      const over = (await owner.askedUntil(waits)) + 1;
+      const [later] = await at(over, owner.facts);
+      expect(later).toMatch(/ We try again every (minute|5 minutes)\. /);
+      expect(later).not.toContain("asked");
+    } else {
       expect(fact).toContain(usual);
       expect(fact).not.toContain("asked");
-      return;
     }
-    expect(fact).toContain(
-      `The app asked us to wait. We try again at ${inIndia(await owner.askedUntil(waits))}.`,
-    );
-    expect(fact).not.toContain(usual);
-    // The wait is over, and the next check is on its way.
-    const [later] = await at(pausedAt + waits * 1000 + SAVE_MS, owner.facts);
-    expect(later).toMatch(/ We try again every (minute|5 minutes)\. /);
-    expect(later).not.toContain("asked");
+    await wakeCheck();
+    expect(app.requests).toHaveLength(isAsked ? 3 : 4);
   },
 );
 
-test("the first check also waits for what the app asked of an earlier one of the failures", async () => {
+test.each([
+  { title: "", isBack: false },
+  { title: ", also when it took an event since", isBack: true },
+])(
+  "no check sends an event before the time the app asked for with an earlier failure$title",
+  async ({ isBack }) => {
+    const app = apps.add();
+    app.answer = ({ body }) => {
+      if (body.toString() === "asked") return refuse(429, "600");
+      return body.toString() === "good" ? { status: 200 } : refuse(500);
+    };
+    const owner = await openAccount(app);
+    await runWorker(QUICK_PAUSE);
+    await owner.post("asked");
+    await until(async () => (await owner.askedUntil()) > Date.now());
+    if (isBack) {
+      await owner.post("good");
+      await until(
+        async () =>
+          (await owner.events())[1]?.deliveries[0]?.state === "delivered",
+      );
+    }
+    for (const body of ["1", "2", "3"].slice(isBack ? 0 : 1))
+      await owner.post(body);
+    await owner.paused();
+    const { length } = app.requests;
+    await wakeCheck();
+    expect(app.requests).toHaveLength(length);
+    expect((await owner.facts())[0]).toContain(
+      `The app asked us to wait. We try again at ${inIndia(await owner.askedUntil())}.`,
+    );
+  },
+);
+
+test("every next try to the app waits as long as it asked, and a new event is tried at once", async () => {
   const app = apps.add();
-  app.answer = ({ body }) =>
-    body.toString() === "asked" ? refuse(429, "600") : refuse(500);
+  const seen = new Set<string>();
+  app.answer = ({ body }) => {
+    const text = body.toString();
+    if (seen.has(text)) return { status: 200 };
+    seen.add(text);
+    return text === "asked" ? refuse(429, "6") : refuse(500);
+  };
   const owner = await openAccount(app);
-  await runWorker(QUICK_PAUSE);
-  await owner.post("asked");
+  await runWorker({
+    secondsBetweenTries: [2, 2, 2, 1800],
+    failuresInARowBeforePause: 10,
+  });
+  await owner.post("before");
   await until(() => app.requests.length === 1);
-  await owner.post("other");
+  await owner.post("asked");
+  await until(async () => (await owner.askedUntil(6, 1)) > Date.now());
+  const askedUntil = await owner.askedUntil(6, 1);
+  await owner.post("new");
+  await owner.finished();
+  const sent = app.requests.map(({ body, at }) => ({
+    body: body.toString(),
+    at,
+  }));
+  expect(sent).toHaveLength(6);
+  expect(sent.slice(0, 3).map(({ body }) => body)).toEqual([
+    "before",
+    "asked",
+    "new",
+  ]);
+  expect(sent[2]?.at).toBeLessThan(askedUntil - 2_000);
+  for (const { at } of sent.slice(3))
+    expect(at).toBeGreaterThanOrEqual(askedUntil - CLOCK_SLACK_MS);
+}, 30_000);
+
+test.each([
+  {
+    title: "a 429 that asks us to wait",
+    first: refuse(500),
+    late: refuse(429, "600"),
+    is: "rate limited",
+    pace: /The app asked us to wait\. We try again at \d\d:\d\d\./,
+    lastReply: "429 Too Many Requests",
+  },
+  {
+    title: "a 500",
+    first: refuse(429),
+    late: refuse(500),
+    is: "failing",
+    pace: /We try again every minute\./,
+    lastReply: "500 Internal Server Error",
+  },
+])(
+  "$title that comes in after the pause counts for the next check and the words",
+  async ({ first, late, is, pace, lastReply }) => {
+    const app = apps.add();
+    const { after, end } = openEnd();
+    app.answer = ({ body }) =>
+      body.toString() === "late" ? { ...late, after } : first;
+    const owner = await openAccount(app);
+    await runWorker({ ...QUICK_PAUSE, openTriesPerApp: 5 });
+    await owner.post("late");
+    await until(() => app.open === 1);
+    await owner.post("other");
+    await owner.paused();
+    end();
+    await until(
+      async () =>
+        (await owner.events())[0]?.deliveries[0]?.tries[0]?.outcome ===
+        "failure",
+    );
+    const word = is === "failing" ? "Failing" : "Rate limited";
+    expect((await owner.home()).sentence).toBe(`Orders app is ${is}.`);
+    expect(await owner.line()).toContain(`Orders app is ${is}.`);
+    expect(await owner.table()).toContain(`${word} since`);
+    expect((await owner.facts())[0]).toMatch(pace);
+    expect((await owner.facts())[1]).toContain(`Last reply: ${lastReply}.`);
+    expect(await owner.panel()).toMatchObject({
+      summary: expect.stringMatching(pace) as string,
+      lastReply,
+    });
+    const page = await owner.wholePage();
+    expect(page).toContain(`${word} since`);
+    expect(page).toContain(`Last reply from the app: ${lastReply}`);
+    expect(page).toContain(`${word} Stripe → Orders app`);
+    const { subject, body } = await owner.lookAt(Date.now() + 2 * MINUTE);
+    expect(subject).toContain(`Orders app is ${is}.`);
+    expect(body).toContain(`Last reply from the app: ${lastReply}`);
+
+    const { length } = app.requests;
+    await wakeCheck();
+    expect(app.requests).toHaveLength(is === "failing" ? length + 1 : length);
+  },
+  30_000,
+);
+
+test("after a Resume the words follow what the app answers since", async () => {
+  const app = apps.add();
+  app.answer = () => refuse(429);
+  const owner = await openAccount(app);
+  await runWorker({
+    secondsBetweenTries: [1800, 1800, 1800, 1800],
+    failuresInARowBeforePause: 2,
+    openTriesPerApp: 5,
+  });
+  for (const body of ["1", "2"]) await owner.post(body);
   await owner.paused();
-  expect(
-    Math.abs((await nextCheckAt()) - (await owner.askedUntil())),
-  ).toBeLessThanOrEqual(CLOCK_SLACK_MS);
+  const { after, end } = openEnd();
+  app.answer = ({ body }) =>
+    body.toString() === "1" ? refuse(500) : { status: 200, after };
+  await owner.resume();
+  await until(async () => {
+    const [event] = await owner.events();
+    return event?.deliveries[0]?.tries.at(-1)?.replyCode === 500;
+  });
+  const again = "Orders app was failing, and we are trying it again.";
+  expect((await owner.home()).under).toBe(again);
+  expect((await owner.panel())?.summary).toBe(again);
+  expect(await owner.page()).toMatch(/^Failing since /);
+  end();
+});
+
+test("a new URL ends the wait that the old one asked for", async () => {
+  const [app, moved] = [apps.add(), apps.add()];
+  app.answer = () => refuse(429, "600");
+  const owner = await openAccount(app);
+  await runWorker({
+    ...QUICK_PAUSE,
+    failuresInARowBeforePause: 1,
+    secondsBetweenChecks: 2,
+  });
+  await owner.post();
+  await owner.paused();
+  await owner.moveTo(app.url);
+  expect((await owner.facts())[0]).toContain("The app asked us to wait.");
+  await owner.moveTo(moved.url);
+  expect((await owner.facts())[0]).not.toContain("asked");
+  await owner.finished();
+  expect(moved.requests).toHaveLength(1);
+  expect(app.requests).toHaveLength(1);
+}, 30_000);
+
+test("a wait that the old URL asked for after the change does not count", async () => {
+  const [app, moved] = [apps.add(), apps.add()];
+  const { after, end } = openEnd();
+  app.answer = () => ({ ...refuse(429, "600"), after });
+  const owner = await openAccount(app);
+  await runWorker({ ...QUICK_PAUSE, failuresInARowBeforePause: 1 });
+  await owner.post();
+  await until(() => app.open === 1);
+  await owner.moveTo(moved.url);
+  end();
+  await until(async () => (await owner.routeTo(moved.url)).state === "paused");
+  expect((await owner.facts())[0]).toContain("We try again every minute.");
 });
 
 test("Try now and Resume send at once while the app has asked us to wait", async () => {
@@ -319,25 +564,22 @@ test("Try now and Resume send at once while the app has asked us to wait", async
   await runWorker({ ...QUICK_PAUSE, failuresInARowBeforePause: 1 });
   await owner.post();
   await owner.paused();
-  expect((await owner.facts())[0]).toContain("The app asked us to wait.");
+  const asked = `The app asked us to wait. We try again at ${inIndia(await owner.askedUntil())}.`;
+  expect((await owner.facts())[0]).toContain(asked);
 
-  // No reply yet, so nothing says that it waits.
-  app.answer = () => ({ ...refuse(429), afterMs: 1_500 });
+  // It goes out, and the next check of our own still waits.
+  app.answer = () => refuse(429);
   await tryNowOf(owner.accountId);
-  await until(() => app.open === 1);
-  expect((await owner.facts())[0]).toContain("We try again every minute.");
   await until(async () => (await owner.facts()).length === 3);
-  expect((await owner.facts())[0]).toContain("We try again every minute.");
+  expect(app.requests).toHaveLength(2);
+  expect((await owner.facts())[0]).toContain(asked);
+  await wakeCheck();
+  expect(app.requests).toHaveLength(2);
 
-  app.answer = () => refuse(429, "600");
-  await tryNowOf(owner.accountId);
-  await until(async () =>
-    Boolean((await owner.facts())[0]?.includes("The app asked us to wait.")),
-  );
   app.answer = () => ({ status: 200 });
   await owner.resume();
   await owner.finished();
-  expect(app.requests).toHaveLength(4);
+  expect(app.requests).toHaveLength(3);
 }, 30_000);
 
 /** Presses Try now on the only app of the account. */
@@ -346,22 +588,92 @@ async function tryNowOf(accountId: string) {
   await tryAppNow(prisma, queue, accountId, id);
 }
 
-test("with two senders the page tells how often it tries the one that does not have to wait", async () => {
+test("with two senders the pages and the email tell when each of them is tried", async () => {
   const app = apps.add();
-  app.answer = ({ body }) =>
-    body.toString() === "asked" ? refuse(429, "600") : refuse(500);
+  app.answer = ({ body }) => {
+    return body.toString() === "stripe" ? refuse(429, "600") : refuse(500);
+  };
   const owner = await openAccount(app);
   const postFromShopify = await owner.addPoster("shopify");
   await runWorker({ ...QUICK_PAUSE, failuresInARowBeforePause: 1 });
-  await owner.post("asked");
+  await owner.post("stripe");
   await owner.paused();
-  expect((await owner.home()).sentence).toBe("Orders app is rate limited.");
+  const stripeAt = inIndia(await owner.askedUntil());
   await postFromShopify("other");
   await owner.paused(2);
-  const { sentence } = await owner.home();
-  expect(sentence).toBe("Orders app is failing.");
-  expect((await owner.facts())[0]).toContain("We try again every minute.");
-});
+  const oneWaits = `The app asked us to wait. We try Stripe again at ${stripeAt} and Shopify every minute.`;
+  expect((await owner.home()).sentence).toBe("Orders app is failing.");
+  expect((await owner.facts())[0]).toContain(oneWaits);
+  expect((await owner.panel())?.summary).toContain(oneWaits);
+  const { body } = await owner.lookAt(Date.now() + 2 * MINUTE);
+  expect(body).toContain(`${oneWaits} When the app answers, `);
+  const mixed = await owner.wholePage();
+  expect(mixed).toContain(
+    `Rate limited Stripe → Orders app The app asked us to wait. We try again at ${stripeAt}.`,
+  );
+  expect(mixed).toContain(
+    "Failing Shopify → Orders app We try again every minute.",
+  );
+  expect(mixed).toContain("one waiting event from each failing sender to see");
+
+  await owner.resume();
+  app.answer = ({ body }) =>
+    refuse(429, body.toString() === "stripe" ? "600" : "1200");
+  await owner.paused(2);
+  const [first, second] = [
+    inIndia(await owner.askedUntil(600)),
+    inIndia(await owner.askedUntil(1200, 1)),
+  ];
+  const bothWait = `The app asked us to wait. We try Stripe again at ${first} and Shopify at ${second}.`;
+  expect((await owner.facts())[0]).toContain(bothWait);
+  expect((await owner.panel())?.summary).toContain(bothWait);
+  expect(await owner.wholePage()).toContain(
+    "one waiting event from each rate limited sender to see",
+  );
+}, 30_000);
+
+test("the status line names the sender that we stopped trying at a rate limited app", async () => {
+  const app = apps.add();
+  app.answer = () => refuse(429);
+  const owner = await openAccount(app);
+  const postFromShopify = await owner.addPoster("shopify");
+  await runWorker({
+    ...QUICK_PAUSE,
+    failuresInARowBeforePause: 1,
+    secondsBetweenChecks: 1,
+    checkingStopsAfterSeconds: 5,
+  });
+  await owner.post();
+  await until(async () =>
+    (await owner.routesTo(app.url)).some((route) => route.checkingStoppedAt),
+  );
+  await postFromShopify();
+  await until(
+    async () =>
+      (await owner.line()) ===
+      "Orders app is rate limited and we stopped trying Stripe",
+  );
+}, 30_000);
+
+test("several apps are called rate limited only when all of them are", async () => {
+  const [app, other] = [apps.add(), apps.add()];
+  app.answer = () => refuse(429);
+  other.answer = () => refuse(500);
+  const { accountId, post, routeTo } = await sendTo([app.url, other.url]);
+  await runWorker({ ...QUICK_PAUSE, secondsBetweenChecks: 1 });
+  await post();
+  for (const { url } of [app, other])
+    await until(async () => (await routeTo(url)).state === "paused");
+  const line = async () => (await findStatusLine(prisma, accountId)).text;
+  const sentence = async () =>
+    (await findHome(prisma, accountId, ZONE)).sentence;
+  // A 429 is a failure too.
+  expect(await sentence()).toBe("2 apps are failing.");
+  expect(await line()).toBe("2 apps are failing. Nothing needs you yet");
+  other.answer = () => refuse(429);
+  await until(async () => (await sentence()) === "2 apps are rate limited.");
+  expect(await line()).toBe("2 apps are rate limited. Nothing needs you yet");
+}, 30_000);
 
 test("an app is called rate limited while its latest failed reply is a 429, on every page and in the emails", async () => {
   const app = apps.add();
@@ -386,6 +698,13 @@ test("an app is called rate limited while its latest failed reply is a 429, on e
   expect(await owner.line()).toBe(
     "Orders app is rate limited. Nothing needs you yet",
   );
+  expect(await owner.rows()).toContain("Rate limited Orders app");
+  const page = await owner.wholePage();
+  expect(page).toContain(`Rate limited since ${since}. ${asked}`);
+  expect(page).toContain(
+    `If it is still rate limited at ${dueAt}, we will email you.`,
+  );
+  expect(page).toContain(`Rate limited Stripe → Orders app ${asked}`);
   expect(await owner.table()).toContain(`Rate limited since ${since}`);
   expect(await owner.table()).toContain("1 waited, still rate limited");
   expect(await owner.table()).not.toContain("ailing");
@@ -412,13 +731,18 @@ We will email you when it is working again.
 
 Open Orders app in Catchup`,
   );
+  rules.secondsBetweenReminders = 20;
+  const soon = await owner.lookAt(first + 2 * MINUTE);
+  expect(soon.subject).toBe("[Action needed] Orders app is still rate limited");
+  expect(soon.body).toContain(`${asked} When the app answers, `);
+  rules.secondsBetweenReminders = secondsBetweenReminders;
 
   // It fails in another way, and the words follow.
   answerWith(app, refuse(500));
   await owner.tryNow();
   expect((await owner.home()).sentence).toBe("Orders app is failing.");
   const [failing, , pressed] = await owner.facts();
-  expect(failing).toContain(`Failing since ${since}. We try again every`);
+  expect(failing).toContain(`Failing since ${since}. ${asked}`);
   expect(pressed).toMatch(/Still failing\.$/);
   expect(await owner.line()).toBe(
     "Orders app is failing. Nothing needs you yet",
@@ -426,11 +750,9 @@ Open Orders app in Catchup`,
   expect(await owner.table()).toContain(`Failing since ${since}`);
   expect(await owner.table()).toContain("1 waited, still failing");
   expect(await owner.table()).not.toContain("ate limited");
-  expect(await owner.page()).toBe(
-    `Failing since ${since}. We try again every minute.`,
-  );
+  expect(await owner.page()).toBe(`Failing since ${since}. ${asked}`);
   expect((await owner.panel())?.summary).toBe(
-    `Failing since ${since}. We try again every minute.`,
+    `Failing since ${since}. ${asked}`,
   );
   expect((await owner.lookAt(first + DAY)).subject).toBe(
     "[Action needed] Orders app is still failing",
@@ -461,10 +783,12 @@ Open Orders app in Catchup`,
 
 test("a rate limited app that we stopped trying is told as before", async () => {
   const app = apps.add();
-  app.answer = () => refuse(429);
+  // Longer than we go on trying.
+  app.answer = () => refuse(429, "600");
   const owner = await openAccount(app);
   await runWorker({
     ...QUICK_PAUSE,
+    failuresInARowBeforePause: 1,
     secondsBetweenChecks: 1,
     checkingStopsAfterSeconds: 2,
   });
