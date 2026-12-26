@@ -5,7 +5,7 @@ Catchup sits between the services that send webhooks (Stripe, Shopify, GitHub) a
 ## The system
 
 ```mermaid
-flowchart LR
+flowchart TB
   S["Senders<br/>Stripe, Shopify, GitHub"]
   U["Owner's browser"]
 
