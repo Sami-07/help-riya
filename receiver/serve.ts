@@ -16,8 +16,9 @@ export async function serve(
           Object.fromEntries(response.headers),
         );
         outgoing.end(await response.text());
-        // A body that nobody read would block the next request on this connection.
-        if (!request.bodyUsed) await request.arrayBuffer();
+        // What nobody read of a body would block the next request on this connection.
+        if (!request.body?.locked)
+          await request.body?.pipeTo(new WritableStream());
       })
       .catch((error: unknown) =>
         outgoing.destroy(error instanceof Error ? error : undefined),

@@ -74,9 +74,10 @@ export function createReceiver(connectionString: string) {
     receivedAt: Date,
   ) {
     const { headers } = request;
-    const body = new Uint8Array(await request.arrayBuffer());
+    const body = await readBody(request.body);
+    if (!body) return tooLarge();
     const sender = await findSender(token);
-    if (sender?.kind !== kind) return false;
+    if (sender?.kind !== kind) return notFound();
     const fields = readEvent(sender.kind, headers, body);
     const repository = sender.kind === "github" ? readRepository(fields) : null;
     const contentType = headers.get("Content-Type");
@@ -149,7 +150,7 @@ export function createReceiver(connectionString: string) {
       },
       { maxWait: ANSWER_WITHIN_MS, timeout: ANSWER_WITHIN_MS },
     );
-    return true;
+    return new Response("Received");
   }
 
   return {
@@ -170,13 +171,17 @@ export function createReceiver(connectionString: string) {
       }
       const [, kind, token, ...rest] = new URL(request.url).pathname.split("/");
       if (!kind || !token || rest.length > 0) return notFound();
+      if (
+        Number(request.headers.get("Content-Length")) > rules.largestEventBytes
+      )
+        return tooLarge();
 
       const answered = new AbortController();
       const saving = save(kind, token, request, receivedAt);
       // After a 503 the save may still have to be undone, and Vercel may stop the function once it has answered.
       waitUntil(saving.catch(() => undefined));
       try {
-        const saved = await Promise.race([
+        return await Promise.race([
           saving,
           sleep(ANSWER_WITHIN_MS, undefined, { signal: answered.signal }).then(
             () => {
@@ -184,7 +189,6 @@ export function createReceiver(connectionString: string) {
             },
           ),
         ]);
-        return saved ? new Response("Received") : notFound();
       } catch (error) {
         console.error("An event was not saved:", error);
         return new Response("The event could not be saved. Send it again.", {
@@ -200,6 +204,27 @@ export function createReceiver(connectionString: string) {
       await Promise.all([pool.end(), queuePool.end()]);
     },
   };
+}
+
+/** The bytes of the body, or null as soon as more than the limit has arrived. */
+async function readBody(body: ReadableStream<Uint8Array> | null) {
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  // Cancelling the rest would close the connection before the sender has its answer.
+  for await (const chunk of body?.values({ preventCancel: true }) ?? []) {
+    bytes += chunk.byteLength;
+    if (bytes > rules.largestEventBytes) return null;
+    chunks.push(chunk);
+  }
+  return new Uint8Array(Buffer.concat(chunks));
+}
+
+function tooLarge() {
+  const limit = String(rules.largestEventBytes / 1_000_000);
+  return new Response(
+    `This event is larger than ${limit} MB and was not saved.`,
+    { status: 413 },
+  );
 }
 
 function notFound() {
