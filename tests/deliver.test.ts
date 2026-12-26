@@ -140,6 +140,7 @@ test("the app gets the sender's headers and ours, and none of the connection's o
     "Content-Type": "application/json; charset=utf-8",
     "User-Agent": "Stripe/1.0 (+https://stripe.com/docs/webhooks)",
     "X-Custom": "a, b",
+    "X-Invocation-Id": "abc",
   });
   // The receiver, its server or fetch do not let these through, so they are put on the saved event.
   const { event } = await onlyDelivery();
@@ -187,6 +188,7 @@ test("the app gets the sender's headers and ours, and none of the connection's o
   );
   for (const [name, value] of added)
     expect(received).not.toContain(`${name}: ${value}`);
+  expect(headers).not.toHaveProperty("x-invocation-id");
 });
 
 test("an event that keeps failing gets 5 tries at the set gaps and is Stuck, the others get through and the route is never paused", async () => {
