@@ -33,8 +33,18 @@ export default keepLastGood(async function TestPage() {
       name,
       apps: reached.filter(({ senderId }) => senderId === id),
     }));
-  const testApps = apps.flatMap(({ id, name, testAppSwitch }) =>
-    testAppSwitch ? [{ id, name, position: testAppSwitch }] : [],
+  const testApps = apps.flatMap(
+    ({ id, name, testAppSwitch, testAppWaitSeconds }) =>
+      testAppSwitch
+        ? [
+            {
+              id,
+              name,
+              position: testAppSwitch,
+              waitSeconds: testAppWaitSeconds,
+            },
+          ]
+        : [],
   );
   return (
     <div className="space-y-8">
@@ -76,14 +86,18 @@ export default keepLastGood(async function TestPage() {
             </p>
           )}
           <div className="grid gap-6 lg:grid-cols-2 lg:gap-4">
-            {testApps.map(({ id, name, position }) => (
+            {testApps.map(({ id, name, position, waitSeconds }) => (
               <section key={id} aria-label={name} className="min-w-0 space-y-2">
                 <h3 className="truncate text-sm font-medium">
                   <Link href={`/apps/${id}`} className="hover:underline">
                     {name}
                   </Link>
                 </h3>
-                <TestAppSwitch appId={id} position={position} />
+                <TestAppSwitch
+                  appId={id}
+                  position={position}
+                  waitSeconds={waitSeconds}
+                />
               </section>
             ))}
           </div>

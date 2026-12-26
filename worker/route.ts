@@ -37,7 +37,7 @@ export async function queueDelivery(
   boss: PgBoss,
   delivery: { id: string; number: number; appId: string },
   triesLeft: number,
-  afterSeconds: number,
+  at: Date,
 ) {
   const jobId = randomUUID();
   await tx.delivery.update({
@@ -45,7 +45,7 @@ export async function queueDelivery(
     data: {
       jobId,
       triesLeft,
-      nextTryAt: new Date(Date.now() + afterSeconds * 1000),
+      nextTryAt: at,
     },
   });
   await boss.send(
@@ -56,7 +56,7 @@ export async function queueDelivery(
       group: { id: delivery.appId },
       // pg-boss takes the highest priority first, so the oldest delivery goes out first.
       priority: -delivery.number,
-      startAfter: afterSeconds,
+      startAfter: at,
       db: fromPrisma(tx),
     },
   );
@@ -107,6 +107,7 @@ export async function pause(
   route: Route,
   failuresInARow: number,
   firstFailedAt: Date,
+  askedToWaitUntil: Date | null,
 ) {
   // The next step of a catch-up that this pause ends.
   if (route.jobId)
@@ -134,7 +135,7 @@ export async function pause(
       startedAt: pausedAt,
     },
   });
-  await queueCheck(tx, boss, paused, pausedAt);
+  await queueCheck(tx, boss, paused, pausedAt, askedToWaitUntil);
   return paused;
 }
 
@@ -284,12 +285,27 @@ export async function queueCheck(
   boss: PgBoss,
   route: Route,
   lastAt: Date,
+  askedToWaitUntil: Date | null,
 ) {
-  await queueRouteJob(
-    tx,
-    boss,
-    route,
-    {},
-    secondsBetweenChecks(route) - (Date.now() - lastAt.getTime()) / 1000,
+  const usualAt = await saveWait(tx, route, lastAt, askedToWaitUntil);
+  const afterSeconds = (usualAt.getTime() - Date.now()) / 1000;
+  await queueRouteJob(tx, boss, route, {}, afterSeconds);
+}
+
+/** Only a wait that is longer than usual is saved, because the pages tell it as the time of the next check. */
+export async function saveWait(
+  tx: Transaction,
+  route: Route,
+  lastAt: Date,
+  askedToWaitUntil: Date | null,
+) {
+  const usualAt = new Date(
+    lastAt.getTime() + secondsBetweenChecks(route) * 1000,
   );
+  const isLonger = Number(askedToWaitUntil) > usualAt.getTime();
+  await tx.route.update({
+    where: { id: route.id },
+    data: { askedToWaitUntil: isLonger ? askedToWaitUntil : null },
+  });
+  return usualAt;
 }

@@ -5,14 +5,14 @@ import {
   outageMessageId,
 } from "./message.ts";
 import { rules } from "./rules.ts";
-import { atClock, clock, count, time } from "./words.ts";
+import { atClock, clock, count, failingWord, time } from "./words.ts";
 
 type App = Prisma.AppGetPayload<{ include: { account: true } }>;
 
 /** When the "failing" message of an open outage goes out, or that it is out. Empty when none is on its way. */
 export async function findNextMessage(
   prisma: PrismaClient,
-  outage: Outage,
+  outage: Outage & { isRateLimited: boolean },
   app: App,
   timeZone: string | null,
 ) {
@@ -43,14 +43,18 @@ export async function findNextMessage(
     app.account.hasRealInbox && (!startsAgainAt || startsAgainAt <= dueAt);
   const goesOut = isEmailed ? "email you" : "post a message here";
   return dueAt.getTime() > Date.now()
-    ? `If it is still failing at ${time(dueAt, timeZone)}, we will ${goesOut}.`
+    ? `If it is still ${failingWord(outage.isRateLimited)} at ${time(dueAt, timeZone)}, we will ${goesOut}.`
     : `We will ${goesOut} in a moment.`;
 }
 
 /** Whether the owner was emailed about an outage, or why not. Empty while there is nothing to say yet. */
 export async function tellMessage(
   prisma: PrismaClient,
-  outage: Outage & { recoveredAt: Date | null; overAt: Date | null },
+  outage: Outage & {
+    recoveredAt: Date | null;
+    overAt: Date | null;
+    isRateLimited: boolean;
+  },
   timeZone: string | null,
 ) {
   const [messages, app] = await Promise.all([

@@ -1,5 +1,6 @@
 import { STATUS_CODES } from "node:http";
 import { rules } from "database/rules";
+import { failingWord, isRateLimit } from "database/words";
 
 const REPLY_CHARACTERS_SHOWN = 100;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -23,6 +24,8 @@ type Failure = Facts & {
 };
 type Checked = Failure & {
   secondsBetweenChecks: number;
+  /** Stands in for how often we try, while the app has asked us to wait. */
+  asked: string | null;
   stillTried: string[];
   /** The senders that we have stopped trying while we still try the others. */
   stopped: string[];
@@ -44,12 +47,17 @@ export function failingWords(
   const { app, since, now, waiting, onlyFrom, tookSome, joinedLater } = facts;
   const from = onlyFrom.length > 0 ? ` from ${list(onlyFrom)}` : "";
   const time = `since ${clock(since, facts)}, for ${howLong(since, now)} now.`;
+  const isRateLimited = isRateLimit(facts.lastReply);
+  const failing = failingWord(isRateLimited);
+  const failed = `has failed ${tookSome ? "deliveries" : "every delivery"}${from}`;
   return {
-    subject: `[Action needed] ${app} is failing. ${areWaiting(waiting)}`,
+    subject: `[Action needed] ${app} is ${failing}. ${areWaiting(waiting)}`,
     paragraphs: [
       from && joinedLater
-        ? `${app} has been failing ${time} Right now it fails deliveries${from}.`
-        : `${app} has failed ${tookSome ? "deliveries" : "every delivery"}${from} ${time}`,
+        ? `${app} has been ${failing} ${time} Right now it fails deliveries${from}.`
+        : isRateLimited
+          ? `${app} has been ${failing} ${time} It ${failed}.`
+          : `${app} ${failed} ${time}`,
       lines(
         `${areWaiting(waiting)}${waiting.length > 0 ? `: ${bySender(waiting)}` : ""}.`,
         lastReplyIs(facts.lastReply),
@@ -62,10 +70,11 @@ export function failingWords(
 
 export function stillFailingWords(facts: Checked) {
   const { app, since, waiting } = facts;
+  const isStill = `${app} is still ${failingWord(isRateLimit(facts.lastReply))}`;
   return {
-    subject: `[Action needed] ${app} is still failing`,
+    subject: `[Action needed] ${isStill}`,
     paragraphs: [
-      `${app} is still failing, since ${clock(since, facts)}. ${areWaiting(waiting)}.`,
+      `${isStill}, since ${clock(since, facts)}. ${areWaiting(waiting)}.`,
       lines(thatIs(waiting), lastReplyIs(facts.lastReply)),
       ...weGoOn(facts),
     ],
@@ -167,24 +176,23 @@ export function pausedByOwnerWords(
   };
 }
 
-function weGoOn({
-  secondsBetweenChecks,
-  stillTried,
-  stopped,
-  hasRealInbox,
-}: Checked) {
+function weGoOn(facts: Checked) {
+  const { secondsBetweenChecks, asked, stillTried, stopped } = facts;
   const [tried, from] =
     stopped.length > 0
       ? [` ${list(stillTried)}`, ` from ${list(stillTried)}`]
       : ["", ""];
+  const pace =
+    asked ??
+    `We are still trying${tried} every ${every(secondsBetweenChecks)}.`;
   return [
-    `We are still trying${tried} every ${every(secondsBetweenChecks)}. When the app answers, we will send everything that is waiting${from}. You do not need to re-send anything.`,
+    `${pace} When the app answers, we will send everything that is waiting${from}. You do not need to re-send anything.`,
     ...(stopped.length > 0
       ? [
           `We have stopped trying ${list(stopped)}. ${stopped.length === 1 ? "Its" : "Their"} events are saved. Press Send all when the app is fixed.`,
         ]
       : []),
-    `We will ${hasRealInbox ? "email you" : "post a message here"} when it is working again.`,
+    `We will ${facts.hasRealInbox ? "email you" : "post a message here"} when it is working again.`,
   ];
 }
 
@@ -268,7 +276,7 @@ const every = (seconds: number) => inUnits(seconds).replace(/^1 /, "");
 const clock = (at: Date, facts: Facts) =>
   [dayOf(at, facts), timeOf(at, facts)].filter((text) => text !== "").join(" ");
 
-function timeOf(at: Date, { timeZone }: Facts) {
+export function timeOf(at: Date, { timeZone }: Facts) {
   const time = at.toLocaleTimeString("en-GB", {
     timeZone: timeZone ?? "UTC",
     hour: "2-digit",

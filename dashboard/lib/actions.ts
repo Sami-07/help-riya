@@ -47,7 +47,13 @@ const appChange = z.object({
   // A test app has no field for its address.
   url: url.optional(),
 });
-const switchPosition = z.enum(["working", "slow", "too_slow", "failing"]);
+const switchPosition = z.enum([
+  "working",
+  "slow",
+  "too_slow",
+  "failing",
+  "rate_limited",
+]);
 const timeZone = z.string().refine((text) => {
   try {
     return Boolean(new Intl.DateTimeFormat("en", { timeZone: text }));
@@ -198,6 +204,17 @@ export async function setTestAppSwitch(appId: string, position: TestAppSwitch) {
     accountId,
     appId,
     switchPosition.parse(position),
+  );
+  revalidatePath("/", "layout");
+}
+
+export async function setTestAppWait(appId: string, seconds: number) {
+  const { id: accountId } = await getAccount();
+  await testApp.setTestAppWait(
+    prisma,
+    accountId,
+    appId,
+    z.number().parse(seconds),
   );
   revalidatePath("/", "layout");
 }

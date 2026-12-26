@@ -13,7 +13,7 @@ import {
 } from "database/message";
 import { findCodeLine } from "database/merge";
 import { findOutage } from "database/outage";
-import { secondsBetweenChecks } from "database/route";
+import { secondsBetweenChecks, tellWaits } from "database/route";
 import { rules } from "database/rules";
 import { findRecovery } from "./recovery.ts";
 import { askResend } from "./resend.ts";
@@ -23,6 +23,7 @@ import {
   stillFailingWords,
   stoppedTryingWords,
   stuckEventsWords,
+  timeOf,
   workingAgainWords,
   type Facts,
 } from "./words.ts";
@@ -256,7 +257,7 @@ async function findStillFailing(
       waiting: (open?.events ?? [])
         .filter(({ delivery }) => delivery.state === "waiting")
         .map(({ sender }) => sender.name),
-      lastReply: open?.lastReply ?? null,
+      lastReply: open?.lastFailure ?? null,
     };
   };
   if (checked.length === 0) {
@@ -272,6 +273,11 @@ async function findStillFailing(
 
   const pace = {
     secondsBetweenChecks: Math.min(...checked.map(secondsBetweenChecks)),
+    asked: tellWaits(
+      checked,
+      (at) => timeOf(at, factsOf(app, now)),
+      stopped.length > 0,
+    ),
     stillTried: checked.map(({ sender }) => sender.name),
     stopped: stopped.map(({ sender }) => sender.name),
   };

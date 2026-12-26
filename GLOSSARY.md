@@ -23,7 +23,7 @@ One of the account owner's own servers that receives events from Catchup, at its
 _Avoid_: Destination, endpoint, program
 
 **Test app**:
-An **App** that Catchup hosts, playing the part of the owner's server so that someone without a server can try the product. Its switch decides how it answers: Working, Slow, Too slow or Failing.
+An **App** that Catchup hosts, playing the part of the owner's server so that someone without a server can try the product. Its switch decides how it answers: Working, Slow, Too slow, Failing or Rate limited. On Rate limited it refuses events and asks us to wait, for as long as the owner picked, and is then back on Working by itself.
 _Avoid_: Mock, stand-in server, demo app
 
 **Route**:
@@ -91,6 +91,10 @@ _Avoid_: Disabled, deleted, paused
 **Failing**:
 An **App** that has at least one **Route** **Paused** by Catchup.
 _Avoid_: Down, dead, unhealthy
+
+**Rate limited**:
+What a **Failing** **App** is called while its latest failed reply is a 429 Too Many Requests. Only the word differs: it is **Paused**, checked and counted like any other **Failing** **App**.
+_Avoid_: Throttled, blocked
 
 **Outage**:
 One stretch of time in which an **App** was **Failing**, from the moment its first **Route** started failing until none is **Paused** by Catchup and everything that waited has been dealt with. Two **Routes** of one **App** failing at overlapping times are one **Outage**.

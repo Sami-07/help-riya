@@ -1,37 +1,38 @@
 "use client";
 
 import { unstable_rethrow } from "next/navigation";
-import { useOptimistic, useState, useTransition } from "react";
+import { useOptimistic, useState, useTransition, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { changeWait } from "@/lib/actions";
-import { count } from "@/lib/time";
 
-/** How long the app may fail before the owner gets a message. A press is saved at once. */
+/** A press is saved at once. */
 export function WaitPicker({
-  appId,
-  minutes,
+  legend,
+  value,
   choices,
+  unit,
+  action,
 }: {
-  appId: string;
-  minutes: number;
-  choices: number[];
+  legend: ReactNode;
+  value: number;
+  /** `name` is for a screen reader, when the label alone does not say it. */
+  choices: { value: number; label: string; name?: string }[];
+  unit?: string;
+  action: (value: number) => Promise<void>;
 }) {
-  const [shown, setShown] = useOptimistic(minutes);
+  const [shown, setShown] = useOptimistic(value);
   const [isWorking, startChange] = useTransition();
   const [hasFailed, setHasFailed] = useState(false);
   return (
     <fieldset>
-      <legend className="mb-1.5">
-        Message me after the app has been failing for
-      </legend>
+      <legend className="mb-1.5">{legend}</legend>
       <div className="inline-flex gap-0.5 rounded-lg border p-0.5">
-        {choices.map((choice) => (
+        {choices.map(({ value: choice, label, name }) => (
           <Button
             key={choice}
             size="sm"
             variant={choice === shown ? "default" : "ghost"}
-            aria-label={count(choice, "minute")}
+            aria-label={name}
             aria-pressed={choice === shown}
             className="tabular-nums"
             onClick={() => {
@@ -40,7 +41,7 @@ export function WaitPicker({
               startChange(async () => {
                 setShown(choice);
                 try {
-                  await changeWait(appId, choice);
+                  await action(choice);
                 } catch (error) {
                   unstable_rethrow(error);
                   setHasFailed(true);
@@ -48,13 +49,15 @@ export function WaitPicker({
               });
             }}
           >
-            {choice}
+            {label}
           </Button>
         ))}
-        <span className="flex items-center gap-1.5 self-center px-2 text-muted-foreground">
-          minutes
-          {isWorking && <Spinner className="size-3.5" />}
-        </span>
+        {(unit ?? isWorking) && (
+          <span className="flex items-center gap-1.5 self-center px-2 text-muted-foreground">
+            {unit}
+            {isWorking && <Spinner className="size-3.5" />}
+          </span>
+        )}
       </div>
       {hasFailed && (
         <p role="alert" className="mt-1.5 text-trouble">

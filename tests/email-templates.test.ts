@@ -130,12 +130,18 @@ const BROKEN = {
   reason: null,
   replyText: "Something broke.",
 };
+const RATE_LIMITED = {
+  replyCode: 429,
+  reason: null,
+  replyText: "Slow down.",
+};
 const failing = {
   ...facts,
   since: at("12:15"),
   waiting: waiting(6, 5, 3),
   lastReply: TOO_SLOW,
   secondsBetweenChecks: 300,
+  asked: null,
   stillTried: ["Stripe", "Shopify", "GitHub"],
   stopped: [],
   onlyFrom: [],
@@ -189,6 +195,58 @@ That is 9 from Stripe, 7 from Shopify, 4 from GitHub.
 Last reply from the app: 500 Internal Server Error, Something broke.
 
 We are still trying every 5 minutes. When the app answers, we will send everything that is waiting. You do not need to re-send anything.
+
+We will email you when it is working again.
+
+Open Orders app in Catchup`,
+  },
+  {
+    kind: "failing",
+    words: failingWords({
+      ...failing,
+      waiting: waiting(6, 0, 0),
+      lastReply: RATE_LIMITED,
+      asked: "The app asked us to wait. We try again at 13:05.",
+      onlyFrom: ["Stripe"],
+    }),
+    label: "Action needed",
+    heading: "Orders app is rate limited. 6 events are waiting",
+    labels: ["Last reply from the app:"],
+    rows: ["6 from Stripe"],
+    text: `Orders app has been rate limited since 12:15, for 30 minutes now. It has failed every delivery from Stripe.
+
+6 events are waiting: 6 from Stripe.
+Last reply from the app: 429 Too Many Requests, Slow down.
+
+The app asked us to wait. We try again at 13:05. When the app answers, we will send everything that is waiting. You do not need to re-send anything.
+
+We will email you when it is working again.
+
+Open Orders app in Catchup`,
+  },
+  {
+    kind: "still_failing",
+    words: stillFailingWords({
+      ...failing,
+      since: new Date("2026-12-24T12:15:00+05:30"),
+      waiting: waiting(9, 7, 0),
+      lastReply: RATE_LIMITED,
+      asked: "The app asked us to wait. We try Stripe again at 13:05.",
+      stillTried: ["Stripe"],
+      stopped: ["Shopify"],
+    }),
+    label: "Action needed",
+    heading: "Orders app is still rate limited",
+    labels: ["That is", "Last reply from the app:"],
+    rows: ["9 from Stripe", "7 from Shopify"],
+    text: `Orders app is still rate limited, since Thursday 12:15. 16 events are waiting.
+
+That is 9 from Stripe, 7 from Shopify.
+Last reply from the app: 429 Too Many Requests, Slow down.
+
+The app asked us to wait. We try Stripe again at 13:05. When the app answers, we will send everything that is waiting from Stripe. You do not need to re-send anything.
+
+We have stopped trying Shopify. Its events are saved. Press Send all when the app is fixed.
 
 We will email you when it is working again.
 

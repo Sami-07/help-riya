@@ -6,6 +6,7 @@ import { findEventPanel } from "database/event-panel";
 import { findBesideInOutage, findOutages } from "database/outage";
 import { findOutagePanel } from "database/outage-panel";
 import { listReceipts } from "database/test-app";
+import { count, failingWord } from "database/words";
 import { cn } from "cn";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -27,7 +28,13 @@ import { WhatCameIn } from "@/components/what-came-in";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { WaitPicker } from "@/components/wait-picker";
 import { getAccount, getSendersAndApps, prisma } from "@/lib/account";
-import { changeApp, pauseApp, resumeApp, tryAppNow } from "@/lib/actions";
+import {
+  changeApp,
+  changeWait,
+  pauseApp,
+  resumeApp,
+  tryAppNow,
+} from "@/lib/actions";
 import {
   areSaved,
   countStuckToResend,
@@ -198,7 +205,11 @@ export default keepLastGood(async function AppPage({
           <>
             <section className="space-y-2">
               <h2 className="text-sm font-semibold">Switch</h2>
-              <TestAppSwitch appId={app.id} position={app.testAppSwitch} />
+              <TestAppSwitch
+                appId={app.id}
+                position={app.testAppSwitch}
+                waitSeconds={app.testAppWaitSeconds}
+              />
             </section>
             {receipts && <WhatCameIn appId={app.id} {...receipts} />}
           </>
@@ -209,9 +220,15 @@ export default keepLastGood(async function AppPage({
           <div>
             <h2 className="mb-3 font-semibold">Settings</h2>
             <WaitPicker
-              appId={app.id}
-              minutes={app.minutesBeforeFailingMessage}
-              choices={MINUTES_BEFORE_FAILING_MESSAGE}
+              legend="Message me after the app has been failing for"
+              value={app.minutesBeforeFailingMessage}
+              choices={MINUTES_BEFORE_FAILING_MESSAGE.map((minutes) => ({
+                value: minutes,
+                label: String(minutes),
+                name: count(minutes, "minute"),
+              }))}
+              unit="minutes"
+              action={changeWait.bind(null, app.id)}
             />
             {app.testAppSwitch && (
               <p className="mt-1.5 text-muted-foreground">
@@ -361,7 +378,9 @@ function Status({
   const stoppedTrying = tellStoppedTrying(app);
   const stuck = countStuckToResend(app);
   const aboutMessage =
-    state === "failing" && !hasStopped && describeMessage(message, timeZone);
+    state === "failing" &&
+    !hasStopped &&
+    describeMessage(message, app.isRateLimited, timeZone);
   return (
     <section className="rounded-lg border p-3 text-sm">
       <h2 className="flex flex-wrap gap-x-3 font-medium">
@@ -453,19 +472,26 @@ function describeRoute(
   if (route.checkingStoppedAt)
     return { status: "Stopped trying", text: areSaved(route.waiting) };
   if (route.state === "paused")
-    return { status: "Failing", text: tryAgain(route.secondsBetweenChecks) };
+    return {
+      status: route.isRateLimited ? "Rate limited" : "Failing",
+      text: tryAgain(route, timeZone),
+    };
   return { status: route.isSendingAgain ? "Sending again" : "Working" };
 }
 
 /** When the owner of a failing app hears or heard about it. */
-function describeMessage(message: FailingMessage, timeZone: string | null) {
+function describeMessage(
+  message: FailingMessage,
+  isRateLimited: boolean,
+  timeZone: string | null,
+) {
   if (!message) return null;
   const { dueAt, sentAt, isEmailed } = message;
   if (sentAt)
     return `We ${isEmailed ? "emailed you" : "posted a message here"} ${happenedAt(sentAt, timeZone)}.`;
   // It goes out at the next look, a few seconds from now.
   if (dueAt <= new Date()) return null;
-  return `If it is still failing at ${when(dueAt, timeZone)}, we will ${isEmailed ? "email you" : "post a message here"}.`;
+  return `If it is still ${failingWord(isRateLimited)} at ${when(dueAt, timeZone)}, we will ${isEmailed ? "email you" : "post a message here"}.`;
 }
 
 const inFull = (number: number) => number.toLocaleString("en-IN");

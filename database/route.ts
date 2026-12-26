@@ -4,6 +4,7 @@ import type { Prisma, Route } from "./generated/client.ts";
 import { endOutageIfOver } from "./outage.ts";
 import { DELIVERY_QUEUE, type DeliveryJob, type RouteJob } from "./queue.ts";
 import { rules } from "./rules.ts";
+import { every, time } from "./words.ts";
 
 type Transaction = Prisma.TransactionClient;
 
@@ -27,7 +28,7 @@ export async function queueRouteJob(
   boss: PgBoss,
   route: Route,
   step: Omit<RouteJob, "routeId">,
-  afterSeconds: number,
+  startAfter: Date | number,
 ) {
   const jobId = randomUUID();
   await tx.route.update({ where: { id: route.id }, data: { jobId } });
@@ -38,7 +39,7 @@ export async function queueRouteJob(
       id: jobId,
       group: { id: route.appId },
       priority: AHEAD_OF_DELIVERIES,
-      startAfter: afterSeconds,
+      startAfter,
       db: fromPrisma(tx),
     },
   );
@@ -57,6 +58,7 @@ export async function endPause(tx: Transaction, routeId: string) {
       lastCheckedNumber: null,
       checkingStoppedAt: null,
       checkingSince: null,
+      askedToWaitUntil: null,
     },
   });
   const endedAt = new Date();
@@ -91,13 +93,15 @@ export async function catchUp(
   route: Route,
   after: number,
 ) {
-  // One that was never tried and still has its job keeps that job. One that is on its way is left as it is.
+  // One that was never tried keeps its job, unless that waits for a time the app asked for. One that is on its way is
+  // left as it is.
+  const now = new Date();
   const held = await tx.$queryRaw<
     { id: string; number: number; jobId: string; oldJobId: string | null }[]
   >`
     with held as (
       select id, "jobId" as "oldJobId",
-        case when "triesLeft" = ${rules.triesPerDelivery} then "jobId" end as "keptJobId"
+        case when "triesLeft" = ${rules.triesPerDelivery} and "nextTryAt" <= ${now} then "jobId" end as "keptJobId"
       from "Delivery" delivery
       where "routeId" = ${route.id}::uuid and state = 'waiting' and number > ${after} and number <= ${route.heldUpTo ?? 0}
         and not exists (select from "Try" where "deliveryId" = delivery.id and outcome is null)
@@ -106,7 +110,7 @@ export async function catchUp(
     )
     update "Delivery" delivery
     set "jobId" = coalesce("keptJobId", gen_random_uuid()), "triesLeft" = ${rules.triesPerDelivery},
-      "nextTryAt" = ${new Date()},
+      "nextTryAt" = ${now},
       -- One that was re-sent after the pause ended was not held, however old it is.
       "outageId" = case when "resentAt"[cardinality("resentAt")] > ${route.pauseEndedAt} then "outageId"
         else coalesce(${route.outageId}::uuid, "outageId") end
@@ -196,6 +200,51 @@ export function secondsBetweenChecks(route: Route) {
     ? rules.secondsBetweenChecks
     : rules.secondsBetweenLaterChecks;
 }
+
+export const waitsUntil = ({ askedToWaitUntil }: Route) =>
+  Number(askedToWaitUntil) > Date.now() ? askedToWaitUntil : null;
+
+/** "The app asked us to wait. We try Stripe again at 09:31 and Shopify every minute.", or null when none of them waits. */
+export function tellWaits(
+  routes: (Route & { sender: { name: string } })[],
+  tellTime: (at: Date) => string,
+  isNamed = false,
+) {
+  const waiting = routes
+    .filter(waitsUntil)
+    .toSorted(
+      (one, other) =>
+        Number(one.askedToWaitUntil) - Number(other.askedToWaitUntil),
+    );
+  if (waiting.length === 0) return null;
+  const named = new Map<string, string[]>();
+  for (const route of new Set([...waiting, ...routes])) {
+    const until = waitsUntil(route);
+    const pace = until
+      ? `at ${tellTime(until)}`
+      : `every ${every(secondsBetweenChecks(route))}`;
+    named.set(pace, [...(named.get(pace) ?? []), route.sender.name]);
+  }
+  const list = new Intl.ListFormat("en-GB");
+  const tries = [...named].map(([pace, senders], index) =>
+    [
+      (isNamed || named.size > 1) && list.format(senders),
+      index === 0 && "again",
+      pace,
+    ]
+      .filter(Boolean)
+      .join(" "),
+  );
+  return `The app asked us to wait. We try ${list.format(tries)}.`;
+}
+
+/** Of senders that are not tried equally often it tells the shortest time, unless one of them waits for the app. */
+export const tellPace = (
+  routes: Parameters<typeof tellWaits>[0],
+  timeZone: string | null,
+) =>
+  tellWaits(routes, (at) => time(at, timeZone)) ??
+  `We try again every ${every(Math.min(...routes.map(secondsBetweenChecks)))}.`;
 
 /** The try of the last check of a paused route, while its reply is not here. */
 export async function findOpenCheck(

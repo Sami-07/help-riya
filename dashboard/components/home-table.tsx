@@ -2,6 +2,7 @@ import type { findHome } from "database/home";
 import type { findHomeTable } from "database/home-table";
 import {
   clock,
+  failingWord,
   fromTo,
   howLong,
   replyInWords,
@@ -162,7 +163,7 @@ function placeOf(at: Date, { from, to }: Pick<Day, "from" | "to">) {
 }
 
 /** The same word as in the rows above the table. */
-function statusOf({ id, state }: App, home: Home): Status {
+function statusOf({ id, state, isRateLimited }: App, home: Home): Status {
   if (state === "paused_by_owner") return "Paused by you";
   const [resumed] = home.happeningNow.flatMap((row) =>
     row.app.id === id && row.kind !== "failing" ? [row.status] : [],
@@ -173,7 +174,9 @@ function statusOf({ id, state }: App, home: Home): Status {
   if (state === "failing")
     return kinds.includes("stopped") && !kinds.includes("failing")
       ? "Stopped trying"
-      : "Failing";
+      : isRateLimited
+        ? "Rate limited"
+        : "Failing";
   return resumed ?? "Working";
 }
 
@@ -196,7 +199,7 @@ function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
         </span>
         <span className="text-muted-foreground">
           {status}
-          {status === "Stopped trying" && ", failing"}
+          {status === "Stopped trying" && `, ${failingWord(app.isRateLimited)}`}
           {hasSince && app.since && ` since ${clock(app.since, day.timeZone)}`}
           {status === "Working" &&
             !app.since &&
@@ -218,7 +221,11 @@ function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
         <ul className="grid grid-cols-2 gap-1.5 px-3 pt-2 text-xs @min-[60rem]:flex @min-[60rem]:flex-wrap">
           {app.failures.map((failure) => (
             <li key={failure.outageId}>
-              <FailureLabel failure={failure} day={day} />
+              <FailureLabel
+                failure={failure}
+                isRateLimited={app.isRateLimited}
+                day={day}
+              />
             </li>
           ))}
         </ul>
@@ -245,7 +252,15 @@ function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
 }
 
 /** The words of an amber mark, for all rows of its app. */
-function FailureLabel({ failure, day }: { failure: Failure; day: Day }) {
+function FailureLabel({
+  failure,
+  isRateLimited,
+  day,
+}: {
+  failure: Failure;
+  isRateLimited: boolean;
+  day: Day;
+}) {
   const { outageId, endedAt, waited, delivered, waiting, stuck, stillStuck } =
     failure;
   return (
@@ -260,7 +275,7 @@ function FailureLabel({ failure, day }: { failure: Failure; day: Day }) {
       </span>{" "}
       <span className="text-muted-foreground">
         {count(waited)} waited
-        {!endedAt && ", still failing"}
+        {!endedAt && `, still ${failingWord(isRateLimited)}`}
         {endedAt &&
           waiting === 0 &&
           stuck === 0 &&

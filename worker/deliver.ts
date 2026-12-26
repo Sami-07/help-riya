@@ -12,7 +12,9 @@ import {
   lockRoute,
   queueRouteJob,
   resume,
+  secondsBetweenChecks,
   secondsChecked,
+  waitsUntil,
   wasPausedWhenTurnedOff,
 } from "database/route";
 import { rules } from "database/rules";
@@ -24,6 +26,7 @@ import {
   pause,
   queueCheck,
   queueDelivery,
+  saveWait,
 } from "./route.ts";
 import { send } from "./send.ts";
 
@@ -102,12 +105,16 @@ function start(
     async (tx) =>
       "routeId" in data
         ? startRouteStep(tx, boss, jobId, data)
-        : startNormal(tx, jobId),
+        : startNormal(tx, boss, jobId),
     TRANSACTION,
   );
 }
 
-async function startNormal(tx: Prisma.TransactionClient, jobId: string) {
+async function startNormal(
+  tx: Prisma.TransactionClient,
+  boss: PgBoss,
+  jobId: string,
+) {
   // Only the job that the delivery expects may change it.
   const where = { state: "waiting" as const, jobId };
   const found = await tx.delivery.findFirst({
@@ -133,7 +140,13 @@ async function startNormal(tx: Prisma.TransactionClient, jobId: string) {
     ? rules.triesPerDelivery
     : delivery.triesLeft + (notSent ? 1 : 0);
   const isOff = isOffFor(route, open?.startedAt);
-  const goesOut = !isOff && !isPaused && triesLeft > 0;
+  // A first try goes out at once: it is how we learn that the app is back.
+  const askedToWaitUntil =
+    triesLeft < rules.triesPerDelivery
+      ? await retryWaitsUntil(tx, route, deliveryId, triesLeft, notSent?.id)
+      : null;
+  const goesOut =
+    !isOff && !isPaused && triesLeft > 0 && askedToWaitUntil === null;
   if (open && !(notSent && goesOut))
     await closeOpenTry(tx, open.id, goesOut ? " Sent again." : "");
   // Its own job came up before a catch-up or the clearing reached it. It was held until then, so it waited in the outage.
@@ -165,6 +178,10 @@ async function startNormal(tx: Prisma.TransactionClient, jobId: string) {
     await endOutageIfOver(tx, delivery.outageId);
     return null;
   }
+  if (askedToWaitUntil) {
+    await queueDelivery(tx, boss, delivery, triesLeft, askedToWaitUntil);
+    return null;
+  }
 
   await tx.delivery.update({
     where: { id: deliveryId },
@@ -183,11 +200,36 @@ async function startNormal(tx: Prisma.TransactionClient, jobId: string) {
   );
 }
 
+/** Other events can move the time of the route on and on, so a next try is put off only so long after it was due. */
+async function retryWaitsUntil(
+  tx: Prisma.TransactionClient,
+  route: Route,
+  deliveryId: string,
+  triesLeft: number,
+  notSentId?: string,
+) {
+  const askedToWaitUntil = waitsUntil(route);
+  if (!askedToWaitUntil) return null;
+  const last = await tx.try.findFirstOrThrow({
+    where: { deliveryId, id: { not: notSentId } },
+    orderBy: { startedAt: "desc" },
+    select: { startedAt: true, finishedAt: true },
+  });
+  const { secondsBetweenTries } = rules;
+  const usualWait =
+    secondsBetweenTries[secondsBetweenTries.length - triesLeft] ?? 0;
+  const latest =
+    Number(last.finishedAt ?? last.startedAt) +
+    (usualWait + Math.max(...secondsBetweenTries)) * 1000;
+  if (latest <= Date.now()) return null;
+  return new Date(Math.min(latest, askedToWaitUntil.getTime()));
+}
+
 async function startRouteStep(
   tx: Prisma.TransactionClient,
   boss: PgBoss,
   jobId: string,
-  { routeId, catchUpAfter = 0 }: RouteJob,
+  { routeId, catchUpAfter = 0, isTryNow = false }: RouteJob,
 ) {
   const route = await lockRoute(tx, routeId);
   // Only the job that the route expects may change it.
@@ -197,7 +239,7 @@ async function startRouteStep(
       where: { routeId, state: "waiting", jobId },
       select: { id: true },
     });
-    return lost && startNormal(tx, jobId);
+    return lost && startNormal(tx, boss, jobId);
   }
   if (!route.isOn) {
     // The dashboard stopped before it had turned the route off completely.
@@ -205,7 +247,7 @@ async function startRouteStep(
       await queueRouteJob(tx, boss, route, {}, 0);
     return null;
   }
-  if (route.state === "paused") return startCheck(tx, boss, route);
+  if (route.state === "paused") return startCheck(tx, boss, route, isTryNow);
   await catchUp(tx, boss, route, catchUpAfter);
   return null;
 }
@@ -225,7 +267,9 @@ async function startCheck(
   tx: Prisma.TransactionClient,
   boss: PgBoss,
   route: Route,
+  isTryNow: boolean,
 ) {
+  const askedToWaitUntil = isTryNow ? null : waitsUntil(route);
   const open =
     route.lastCheckedNumber === null
       ? null
@@ -239,7 +283,7 @@ async function startCheck(
         });
   const stops = secondsChecked(route) >= rules.checkingStopsAfterSeconds;
   if (open) {
-    if (unsent.has(open.id) && !stops)
+    if (unsent.has(open.id) && !stops && !askedToWaitUntil)
       return openTry(tx, "check", route, open.delivery, open.id);
     await closeOpenTry(tx, open.id, "");
   }
@@ -253,6 +297,13 @@ async function startCheck(
       where: { routeId: route.id, endedAt: null },
       data: { checkingStoppedAt: { push: checkingStoppedAt } },
     });
+    return null;
+  }
+  if (askedToWaitUntil) {
+    // It comes up at the usual times until then, so that the end of all checking and a new URL count at once.
+    const usualAt = Date.now() + secondsBetweenChecks(route) * 1000;
+    const nextAt = new Date(Math.min(usualAt, askedToWaitUntil.getTime()));
+    await queueRouteJob(tx, boss, route, {}, nextAt);
     return null;
   }
 
@@ -269,7 +320,7 @@ async function startCheck(
       ...oldest,
     })) ?? (await tx.delivery.findFirst({ where: held, ...oldest }));
   if (!delivery) {
-    await queueCheck(tx, boss, route, new Date());
+    await queueCheck(tx, boss, route, new Date(), route.askedToWaitUntil);
     return null;
   }
 
@@ -336,7 +387,7 @@ function finish(
   boss: PgBoss,
   job: Job<DeliveryJob | RouteJob>,
   { tryId, kind, pauseNumber, startedAt, delivery }: Started,
-  result: Awaited<ReturnType<typeof send>>,
+  { askedToWaitUntil: asked, ...result }: Awaited<ReturnType<typeof send>>,
 ) {
   return prisma.$transaction(async (tx) => {
     const route = await lockRoute(tx, delivery.routeId);
@@ -372,14 +423,38 @@ function finish(
       await markNotSent(tx, delivery.id, route);
       return;
     }
+    // A URL that the owner has replaced meanwhile says nothing about the new one.
+    const isAsked =
+      asked !== null &&
+      (await tx.app.count({
+        where: { id: route.appId, url: delivery.app.url },
+      })) > 0;
+    const askedToWaitUntil =
+      isAsked && asked.getTime() > Number(route.askedToWaitUntil)
+        ? asked
+        : route.askedToWaitUntil;
     if (kind === "check" && !isLate && route.state === "paused") {
-      await queueCheck(tx, boss, route, result.startedAt);
+      await queueCheck(tx, boss, route, result.startedAt, askedToWaitUntil);
       return;
     }
     // A check that is not late belongs to a pause that the owner has ended.
     if (isLate || kind === "check") {
-      if (route.state === "paused") await hold(tx, delivery.id, route);
-      else await queueDelivery(tx, boss, delivery, rules.triesPerDelivery, 0);
+      if (route.state === "paused") {
+        await hold(tx, delivery.id, route);
+        if (isAsked) await saveLateWait(tx, route, askedToWaitUntil);
+        return;
+      }
+      await tx.route.update({
+        where: { id: route.id },
+        data: { askedToWaitUntil },
+      });
+      await queueDelivery(
+        tx,
+        boss,
+        delivery,
+        rules.triesPerDelivery,
+        new Date(Math.max(Date.now(), Number(askedToWaitUntil))),
+      );
       return;
     }
 
@@ -392,6 +467,7 @@ function finish(
         route,
         failuresInARow,
         firstFailedAt,
+        askedToWaitUntil,
       );
       await hold(tx, delivery.id, paused);
       await tx.try.update({
@@ -402,7 +478,7 @@ function finish(
     }
     await tx.route.update({
       where: { id: route.id },
-      data: { failuresInARow, firstFailedAt },
+      data: { failuresInARow, firstFailedAt, askedToWaitUntil },
     });
 
     const { triesLeft } = delivery;
@@ -414,6 +490,31 @@ function finish(
         data: { state: "stuck", finishedAt, jobId: null },
       });
       await endOutageIfOver(tx, outageId);
-    } else await queueDelivery(tx, boss, delivery, triesLeft, wait);
+    } else {
+      const usualAt = Date.now() + wait * 1000;
+      const nextAt = new Date(Math.max(usualAt, Number(askedToWaitUntil)));
+      await queueDelivery(tx, boss, delivery, triesLeft, nextAt);
+    }
   }, TRANSACTION);
+}
+
+/** The check that is queued already waits when it comes up. */
+async function saveLateWait(
+  tx: Prisma.TransactionClient,
+  route: Route,
+  askedToWaitUntil: Date | null,
+) {
+  const lastCheck =
+    route.lastCheckedNumber === null
+      ? null
+      : await tx.try.findFirst({
+          where: {
+            delivery: { number: route.lastCheckedNumber },
+            kind: "check",
+          },
+          orderBy: { startedAt: "desc" },
+          select: { startedAt: true },
+        });
+  const lastAt = lastCheck?.startedAt ?? route.pausedAt ?? new Date();
+  await saveWait(tx, route, lastAt, askedToWaitUntil);
 }

@@ -24,6 +24,7 @@ enum TestAppSwitch {
   slow
   too_slow
   failing
+  rate_limited
 }
 
 enum RestartButton {
@@ -120,6 +121,10 @@ model App {
   url                         String
   testAppToken                String?          @unique
   testAppSwitch               TestAppSwitch?
+  /// How long it refuses events on Rate limited. Empty until the owner picks a wait.
+  testAppWaitSeconds          Int?
+  /// When that wait is over. Empty until it refuses the first event after the switch was turned.
+  testAppRefusesUntil         DateTime?        @db.Timestamptz(3)
   minutesBeforeFailingMessage Int              @default(30)
   pausedByOwnerAt             DateTime?        @db.Timestamptz(3)
   routes                      Route[]
@@ -199,6 +204,8 @@ model Route {
   outage            Outage?      @relation(fields: [outageId], references: [id])
   /// Set when the owner started the checking again after it had stopped. Empty: it goes on since the pause.
   checkingSince     DateTime?    @db.Timestamptz(3)
+  /// No check and no next try goes out before this, because the app asked us to wait.
+  askedToWaitUntil  DateTime?    @db.Timestamptz(3)
   /// The number of the newest delivery that was held when the last pause ended.
   heldUpTo          Int?
   /// When the last pause ended. Turning the route off empties both.

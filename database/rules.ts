@@ -32,6 +32,8 @@ export const rules = {
   resendQuestionClearedAfterSeconds: 24 * 60 * 60,
   testAppSlowSeconds: 5,
   testAppTooSlowSeconds: 15,
+  // We never wait less than our usual minute, so a shorter one would show nothing.
+  testAppWaitsSeconds: [90, 180, 600],
   // An open page reads them all again every 5 seconds.
   testAppLinesAtMost: 1_000,
   eventsListedAtMost: 1_000,

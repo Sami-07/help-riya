@@ -2,12 +2,15 @@
 
 import type { TestAppSwitch as Position } from "database/client";
 import { rules } from "database/rules";
+import { testAppWait } from "database/test-app";
 import { unstable_rethrow } from "next/navigation";
 import { useOptimistic, useState, useTransition } from "react";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Spinner } from "@/components/ui/spinner";
-import { setTestAppSwitch } from "@/lib/actions";
+import { setTestAppSwitch, setTestAppWait } from "@/lib/actions";
+import { count } from "@/lib/time";
+import { WaitPicker } from "./wait-picker";
 
 const positions: { position: Position; label: string; what: string }[] = [
   {
@@ -30,14 +33,21 @@ const positions: { position: Position; label: string; what: string }[] = [
     label: "Failing",
     what: "Answers with an error straight away. We try again later.",
   },
+  {
+    position: "rate_limited",
+    label: "Rate limited",
+    what: "Refuses events for a while and tells us how long to wait. We try again after that.",
+  },
 ];
 
 export function TestAppSwitch({
   appId,
   position,
+  waitSeconds,
 }: {
   appId: string;
   position: Position;
+  waitSeconds: number | null;
 }) {
   const [shown, setShown] = useOptimistic(position);
   const [isWorking, startChange] = useTransition();
@@ -80,6 +90,22 @@ export function TestAppSwitch({
           </Label>
         ))}
       </RadioGroup>
+      {shown === "rate_limited" && (
+        <div className="text-sm">
+          <WaitPicker
+            legend="The test app refuses events for this long, then accepts them again by itself."
+            value={testAppWait(waitSeconds)}
+            choices={rules.testAppWaitsSeconds.map((seconds) => ({
+              value: seconds,
+              label:
+                seconds < 120
+                  ? count(seconds, "second")
+                  : count(seconds / 60, "minute"),
+            }))}
+            action={setTestAppWait.bind(null, appId)}
+          />
+        </div>
+      )}
       {hasFailed && (
         <p role="alert" className="text-sm text-trouble">
           No answer came back, so the switch may not have changed. Try again.

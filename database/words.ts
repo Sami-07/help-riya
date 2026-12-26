@@ -22,6 +22,12 @@ export const replyInWords = ({
     ? (reason ?? "")
     : [replyCode, STATUS_CODES[replyCode]].join(" ").trim();
 
+export const isRateLimit = (reply?: { replyCode: number | null } | null) =>
+  reply?.replyCode === 429;
+
+export const failingWord = (isRateLimited: boolean) =>
+  isRateLimited ? "rate limited" : "failing";
+
 /** "09:12", "yesterday 09:12" or "21 Dec 09:12" on the owner's clock. */
 export const clock = (at: Date, timeZone: string | null) =>
   [day(at, timeZone), time(at, timeZone)].filter(Boolean).join(" ");

@@ -78,6 +78,10 @@ const STATUSES: Record<MessageKind, Status> = {
   paused_by_owner: "Paused by you",
 };
 
+/** Only the subject says so. It is as the worker writes it. */
+const IS_RATE_LIMITED =
+  / is (still rate limited|rate limited\. .+ (is|are) waiting)$/;
+
 function Message({
   message,
   timeZone,
@@ -97,7 +101,9 @@ function Message({
   const toStuck = parts.flat().find(({ href }) => href)?.href;
   return (
     <li className="grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-4 gap-y-2 px-4 py-3.5 sm:grid-cols-[7.5rem_minmax(0,1fr)_auto]">
-      <StatusWord status={STATUSES[kind]} />
+      <StatusWord
+        status={IS_RATE_LIMITED.test(subject) ? "Rate limited" : STATUSES[kind]}
+      />
       <div className="text-right text-xs text-muted-foreground sm:order-last">
         <time dateTime={createdAt.toISOString()} className="font-mono">
           {when(createdAt, timeZone)}

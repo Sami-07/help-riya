@@ -124,7 +124,7 @@ export function tryAppNow(
           where: { id: route.id },
           data: { checkingStoppedAt: null, checkingSince: at },
         });
-      await queueRouteJob(tx, boss, route, {}, 0);
+      await queueRouteJob(tx, boss, route, { isTryNow: true }, 0);
     }
     if (isTried)
       await tx.ownerRestart.create({ data: { appId, button: "try_now", at } });
@@ -153,6 +153,12 @@ export async function updateApp(
     throw new Error("The wait can be 1, 5, 15, 30 or 60 minutes");
   const { count } = await inShortSave(prisma, async (tx) => {
     await lockAccount(tx, accountId);
+    // The old URL asked for that wait.
+    if (url !== undefined)
+      await tx.route.updateMany({
+        where: { app: { id: appId, accountId, url: { not: url } } },
+        data: { askedToWaitUntil: null },
+      });
     return tx.app.updateMany({
       where: {
         id: appId,
