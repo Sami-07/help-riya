@@ -6,7 +6,7 @@ import { findEventPanel } from "database/event-panel";
 import { findBesideInOutage, findOutages } from "database/outage";
 import { findOutagePanel } from "database/outage-panel";
 import { listReceipts } from "database/test-app";
-import { failingWord } from "database/words";
+import { count, failingWord } from "database/words";
 import { cn } from "cn";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -28,7 +28,13 @@ import { WhatCameIn } from "@/components/what-came-in";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { WaitPicker } from "@/components/wait-picker";
 import { getAccount, getSendersAndApps, prisma } from "@/lib/account";
-import { changeApp, pauseApp, resumeApp, tryAppNow } from "@/lib/actions";
+import {
+  changeApp,
+  changeWait,
+  pauseApp,
+  resumeApp,
+  tryAppNow,
+} from "@/lib/actions";
 import {
   areSaved,
   countStuckToResend,
@@ -196,7 +202,11 @@ export default keepLastGood(async function AppPage({
           <>
             <section className="space-y-2">
               <h2 className="text-sm font-semibold">Switch</h2>
-              <TestAppSwitch appId={app.id} position={app.testAppSwitch} />
+              <TestAppSwitch
+                appId={app.id}
+                position={app.testAppSwitch}
+                waitSeconds={app.testAppWaitSeconds}
+              />
             </section>
             {receipts && <WhatCameIn appId={app.id} {...receipts} />}
           </>
@@ -207,9 +217,15 @@ export default keepLastGood(async function AppPage({
           <div>
             <h2 className="mb-3 font-semibold">Settings</h2>
             <WaitPicker
-              appId={app.id}
-              minutes={app.minutesBeforeFailingMessage}
-              choices={MINUTES_BEFORE_FAILING_MESSAGE}
+              legend="Message me after the app has been failing for"
+              value={app.minutesBeforeFailingMessage}
+              choices={MINUTES_BEFORE_FAILING_MESSAGE.map((minutes) => ({
+                value: minutes,
+                label: String(minutes),
+                name: count(minutes, "minute"),
+              }))}
+              unit="minutes"
+              action={changeWait.bind(null, app.id)}
             />
             {app.testAppSwitch && (
               <p className="mt-1.5 text-muted-foreground">

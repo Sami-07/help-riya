@@ -2,6 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { attachDatabasePool } from "@vercel/functions";
 import { createPrisma, openPool, schemasOf } from "database/client";
 import { rules } from "database/rules";
+import { DEFAULT_TEST_APP_WAIT_SECONDS } from "database/test-app";
 
 const REACH_POSTGRES_WITHIN_MS = 3_000;
 
@@ -26,7 +27,11 @@ export function createTestApp(connectionString: string) {
         rest.length === 0
           ? await prisma.app.findUnique({
               where: { testAppToken: token },
-              select: { id: true, testAppSwitch: true },
+              select: {
+                id: true,
+                testAppSwitch: true,
+                testAppWaitSeconds: true,
+              },
             })
           : null;
       if (!app)
@@ -47,6 +52,15 @@ export function createTestApp(connectionString: string) {
         case "failing":
           return new Response("This test app is switched to Failing.", {
             status: 500,
+          });
+        case "rate_limited":
+          return new Response("This test app is switched to Rate limited.", {
+            status: 429,
+            headers: {
+              "Retry-After": String(
+                app.testAppWaitSeconds ?? DEFAULT_TEST_APP_WAIT_SECONDS,
+              ),
+            },
           });
         case "slow":
           await sleep(rules.testAppSlowSeconds * 1000);

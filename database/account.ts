@@ -73,6 +73,7 @@ export async function findSendersAndApps(
         kind: true,
         url: true,
         testAppSwitch: true,
+        testAppWaitSeconds: true,
         minutesBeforeFailingMessage: true,
       },
     }),

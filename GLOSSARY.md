@@ -23,7 +23,7 @@ One of the account owner's own servers that receives events from Catchup, at its
 _Avoid_: Destination, endpoint, program
 
 **Test app**:
-An **App** that Catchup hosts, playing the part of the owner's server so that someone without a server can try the product. Its switch decides how it answers: Working, Slow, Too slow or Failing.
+An **App** that Catchup hosts, playing the part of the owner's server so that someone without a server can try the product. Its switch decides how it answers: Working, Slow, Too slow, Failing or Rate limited. On Rate limited it also asks us to wait, for as long as the owner picked.
 _Avoid_: Mock, stand-in server, demo app
 
 **Route**:

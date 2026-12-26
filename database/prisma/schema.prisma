@@ -24,6 +24,7 @@ enum TestAppSwitch {
   slow
   too_slow
   failing
+  rate_limited
 }
 
 enum RestartButton {
@@ -120,6 +121,8 @@ model App {
   url                         String
   testAppToken                String?          @unique
   testAppSwitch               TestAppSwitch?
+  /// The Retry-After it answers with on Rate limited. Empty until the owner picks one.
+  testAppWaitSeconds          Int?
   minutesBeforeFailingMessage Int              @default(30)
   pausedByOwnerAt             DateTime?        @db.Timestamptz(3)
   routes                      Route[]
