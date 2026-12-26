@@ -17,7 +17,7 @@ function withNote(response: NextResponse, note: keyof typeof NOTE_SECONDS) {
   return response;
 }
 
-/** Clerk's own rule for a browser that is not plainly signed out, under its short and long cookie names. */
+/** Accepts every cookie name that Clerk reads a login from and more, which can only make the stop more careful. */
 function hasLogin({ cookies }: NextRequest) {
   return cookies
     .getAll()
