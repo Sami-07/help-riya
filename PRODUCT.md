@@ -16,7 +16,7 @@ Hookdeck, Svix Ingest and Convoy save events and retry them. I tested Hookdeck o
 
 Catchup watches the app instead. After 3 failures in a row from one sender, it holds that sender's events for the app and checks the app regularly, for up to 3 days. When one event gets through, it sends the rest by itself.
 
-By default, Riya gets an email only if an app is still failing after 30 minutes, and another when it works again. If one event keeps failing while others get through, Catchup stops after 5 tries and tells her.
+By default, Riya hears about an outage only if the app is still failing after 30 minutes. She gets one email then, and another when it works again. If one event keeps failing while others get through, Catchup stops after 5 tries and tells her.
 
 ## What I added
 
