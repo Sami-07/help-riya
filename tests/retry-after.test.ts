@@ -1,6 +1,7 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { findSendersAndApps, saveTimeZone } from "database/account";
 import { findApp } from "database/app";
-import { resumeApp, tryAppNow, updateApp } from "database/controls";
+import { pauseApp, resumeApp, tryAppNow, updateApp } from "database/controls";
 import { findHome, findStatusLine } from "database/home";
 import { findHomeTable } from "database/home-table";
 import { openQueue } from "database/open-queue";
@@ -198,6 +199,7 @@ async function openAccount(app: PlayedApp) {
         );
       });
     },
+    pause: () => pauseApp(...press),
     resume: () => resumeApp(...press),
     lookAt: async (time: number) => {
       await lookForMessagesAt(time);
@@ -595,6 +597,78 @@ test("Try now and Resume send at once while the app has asked us to wait", async
   await owner.finished();
   expect(app.requests).toHaveLength(3);
 }, 30_000);
+
+test.each([
+  { button: "Resume", isPausedByUs: false },
+  { button: "Send all", isPausedByUs: true },
+])(
+  "$button sends an event at once whose late reply asked us to wait",
+  async ({ isPausedByUs }) => {
+    const app = apps.add();
+    const { after, end } = openEnd();
+    app.answer = ({ body }) =>
+      body.toString() === "late"
+        ? { ...refuse(429, "600"), after }
+        : refuse(500);
+    const owner = await openAccount(app);
+    await runWorker({ ...QUICK_PAUSE, failuresInARowBeforePause: 1 });
+    await owner.post("late");
+    await until(() => app.open === 1);
+    await owner.pause();
+    if (isPausedByUs) await owner.resume();
+    end();
+    await until(async () => {
+      const [event] = await owner.events();
+      return event?.deliveries[0]?.nextTryAt != null;
+    });
+    await owner.post("new");
+    if (isPausedByUs) await owner.paused();
+
+    app.answer = () => ({ status: 200 });
+    await owner.resume();
+    await owner.finished();
+    const sent = app.requests.map(({ body }) => body.toString());
+    expect(sent.filter((body) => body === "late")).toHaveLength(2);
+    expect(sent.filter((body) => body === "new")).toHaveLength(
+      isPausedByUs ? 2 : 1,
+    );
+  },
+  30_000,
+);
+
+test("an event that failed gets its next tries although the app goes on asking us to wait with other events", async () => {
+  const app = apps.add();
+  const seen = new Set<string>();
+  app.answer = ({ body }) => {
+    const text = body.toString();
+    if (text !== "first" && seen.has(text)) return { status: 200 };
+    seen.add(text);
+    return refuse(429, "2");
+  };
+  const owner = await openAccount(app);
+  await runWorker({
+    secondsBetweenTries: [1, 1, 1, 2],
+    failuresInARowBeforePause: 1_000,
+  });
+  await owner.post("first");
+  const first = async () => (await owner.events())[0]?.deliveries[0];
+  // Each of the others asks again before the wait of the one before it is over.
+  for (let other = 1; other <= 60; other += 1) {
+    if ((await first())?.state === "stuck") break;
+    await owner.post(String(other));
+    await sleep(500);
+  }
+  expect(await first()).toMatchObject({ state: "stuck" });
+  const sentAt = app.requests
+    .filter(({ body }) => body.toString() === "first")
+    .map(({ at }) => at);
+  expect(sentAt).toHaveLength(5);
+  for (const [index, at] of sentAt.slice(1).entries())
+    expect(at - Number(sentAt[index])).toBeGreaterThanOrEqual(
+      2_000 - CLOCK_SLACK_MS,
+    );
+  await owner.finished();
+}, 75_000);
 
 /** Presses Try now on the only app of the account. */
 async function tryNowOf(accountId: string) {
