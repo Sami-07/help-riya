@@ -6,6 +6,7 @@ import { Spinner } from "@/components/ui/spinner";
 export function WorkingButton({
   isWorking,
   workingText,
+  disabled,
   children,
   ...props
 }: ComponentProps<typeof Button> & {
@@ -13,7 +14,7 @@ export function WorkingButton({
   workingText: string;
 }) {
   return (
-    <Button {...props} disabled={isWorking}>
+    <Button {...props} disabled={isWorking || disabled}>
       {isWorking && <Spinner aria-hidden />}
       {isWorking ? workingText : children}
     </Button>
