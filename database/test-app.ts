@@ -1,9 +1,19 @@
-import type { PrismaClient, TestAppSwitch } from "./generated/client.ts";
+import type { App, PrismaClient, TestAppSwitch } from "./generated/client.ts";
 import { rules } from "./rules.ts";
 
-export const DEFAULT_TEST_APP_WAIT_SECONDS = 90;
-// We never wait less than our usual minute, so a shorter one would show nothing.
-export const TEST_APP_WAITS_SECONDS = [DEFAULT_TEST_APP_WAIT_SECONDS, 180, 600];
+/** Where the switch is now. It is back on Working by itself once the wait of Rate limited is over. */
+export const switchNow = (
+  app: Pick<App, "testAppSwitch" | "testAppRefusesUntil">,
+) =>
+  app.testAppSwitch === "rate_limited" &&
+  app.testAppRefusesUntil !== null &&
+  app.testAppRefusesUntil.getTime() <= Date.now()
+    ? "working"
+    : app.testAppSwitch;
+
+/** How long it refuses events on Rate limited: the shortest wait until the owner picks one. */
+export const testAppWait = (seconds: number | null) =>
+  seconds ?? Math.min(...rules.testAppWaitsSeconds);
 
 /** What came in at a test app of the account: how many events, and the ones that came in last, up to the limit. It acted on each once. */
 export async function listReceipts(
@@ -39,21 +49,53 @@ export function setTestAppSwitch(
 ) {
   return prisma.app.update({
     where: { id: appId, accountId, kind: "test_app" },
-    data: { testAppSwitch: position },
+    data: { testAppSwitch: position, testAppRefusesUntil: null },
   });
 }
 
-/** How long the test app asks us to wait from its next answer on, while its switch is on Rate limited. */
+/** Turns the switch to Rate limited with this wait, which starts at the next event that the test app refuses. */
 export async function setTestAppWait(
   prisma: PrismaClient,
   accountId: string,
   appId: string,
   seconds: number,
 ) {
-  if (!TEST_APP_WAITS_SECONDS.includes(seconds))
-    throw new Error("The wait can be 90, 180 or 600 seconds");
+  if (!rules.testAppWaitsSeconds.includes(seconds))
+    throw new Error(
+      `The wait of a test app can't be ${String(seconds)} seconds`,
+    );
   await prisma.app.update({
     where: { id: appId, accountId, kind: "test_app" },
-    data: { testAppWaitSeconds: seconds },
+    data: {
+      testAppSwitch: "rate_limited",
+      testAppWaitSeconds: seconds,
+      testAppRefusesUntil: null,
+    },
   });
+}
+
+/** Until when the test app refuses events. The first one that it refuses starts the wait. */
+export async function findEndOfWait(
+  prisma: PrismaClient,
+  app: Pick<App, "id" | "testAppWaitSeconds" | "testAppRefusesUntil">,
+) {
+  if (app.testAppRefusesUntil) return app.testAppRefusesUntil;
+  const until = new Date(
+    Date.now() + testAppWait(app.testAppWaitSeconds) * 1000,
+  );
+  const { count } = await prisma.app.updateMany({
+    where: {
+      id: app.id,
+      testAppSwitch: "rate_limited",
+      testAppRefusesUntil: null,
+    },
+    data: { testAppRefusesUntil: until },
+  });
+  if (count === 1) return until;
+  // Another event that came in at the same time was first.
+  const { testAppRefusesUntil } = await prisma.app.findUniqueOrThrow({
+    where: { id: app.id },
+    select: { testAppRefusesUntil: true },
+  });
+  return testAppRefusesUntil ?? until;
 }

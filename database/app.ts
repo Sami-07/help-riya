@@ -7,6 +7,7 @@ import {
 import { findLastOutage } from "./outage.ts";
 import { findOpenCheck, secondsBetweenChecks, waitsUntil } from "./route.ts";
 import { rules } from "./rules.ts";
+import { switchNow } from "./test-app.ts";
 import { isRateLimit } from "./words.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -109,6 +110,7 @@ export async function findApp(
   const addedAt = parseInt(appId.replace("-", "").slice(0, 12), 16);
   return {
     ...own,
+    testAppSwitch: switchNow(app),
     routes,
     state,
     isRateLimited: lastOutage?.isRateLimited ?? false,

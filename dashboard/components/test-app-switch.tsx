@@ -2,10 +2,7 @@
 
 import type { TestAppSwitch as Position } from "database/client";
 import { rules } from "database/rules";
-import {
-  DEFAULT_TEST_APP_WAIT_SECONDS,
-  TEST_APP_WAITS_SECONDS,
-} from "database/test-app";
+import { testAppWait } from "database/test-app";
 import { unstable_rethrow } from "next/navigation";
 import { useOptimistic, useState, useTransition } from "react";
 import { Label } from "@/components/ui/label";
@@ -39,7 +36,7 @@ const positions: { position: Position; label: string; what: string }[] = [
   {
     position: "rate_limited",
     label: "Rate limited",
-    what: "Answers straight away that it gets too many requests. We try again when it asks us to.",
+    what: "Refuses events for a while and tells us how long to wait. We try again after that.",
   },
 ];
 
@@ -96,9 +93,9 @@ export function TestAppSwitch({
       {shown === "rate_limited" && (
         <div className="text-sm">
           <WaitPicker
-            legend="The test app tells us to wait this long before we try again."
-            value={waitSeconds ?? DEFAULT_TEST_APP_WAIT_SECONDS}
-            choices={TEST_APP_WAITS_SECONDS.map((seconds) => ({
+            legend="The test app refuses events for this long, then accepts them again by itself."
+            value={testAppWait(waitSeconds)}
+            choices={rules.testAppWaitsSeconds.map((seconds) => ({
               value: seconds,
               label:
                 seconds < 120

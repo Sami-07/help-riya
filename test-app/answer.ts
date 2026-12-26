@@ -2,7 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { attachDatabasePool } from "@vercel/functions";
 import { createPrisma, openPool, schemasOf } from "database/client";
 import { rules } from "database/rules";
-import { DEFAULT_TEST_APP_WAIT_SECONDS } from "database/test-app";
+import { findEndOfWait, switchNow } from "database/test-app";
 
 const REACH_POSTGRES_WITHIN_MS = 3_000;
 
@@ -31,6 +31,7 @@ export function createTestApp(connectionString: string) {
                 id: true,
                 testAppSwitch: true,
                 testAppWaitSeconds: true,
+                testAppRefusesUntil: true,
               },
             })
           : null;
@@ -48,20 +49,21 @@ export function createTestApp(connectionString: string) {
         update: { timesReceived: { increment: 1 }, lastAt: now },
       });
 
-      switch (app.testAppSwitch) {
+      switch (switchNow(app)) {
         case "failing":
           return new Response("This test app is switched to Failing.", {
             status: 500,
           });
-        case "rate_limited":
+        case "rate_limited": {
+          const end = await findEndOfWait(prisma, app);
+          const secondsLeft = Math.ceil((end.getTime() - Date.now()) / 1000);
           return new Response("This test app is switched to Rate limited.", {
             status: 429,
             headers: {
-              "Retry-After": String(
-                app.testAppWaitSeconds ?? DEFAULT_TEST_APP_WAIT_SECONDS,
-              ),
+              "Retry-After": String(Math.max(1, secondsLeft)),
             },
           });
+        }
         case "slow":
           await sleep(rules.testAppSlowSeconds * 1000);
           break;

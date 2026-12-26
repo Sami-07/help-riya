@@ -4,6 +4,7 @@ import { firstFreeName, numberedName } from "./free-name.ts";
 import type { Prisma, PrismaClient, SenderKind } from "./generated/client.ts";
 import { tellNameTaken } from "./name-taken.ts";
 import { inShortSave } from "./short-save.ts";
+import { switchNow } from "./test-app.ts";
 
 const LETTERS_AND_DIGITS =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -74,6 +75,7 @@ export async function findSendersAndApps(
         url: true,
         testAppSwitch: true,
         testAppWaitSeconds: true,
+        testAppRefusesUntil: true,
         minutesBeforeFailingMessage: true,
       },
     }),
@@ -90,7 +92,7 @@ export async function findSendersAndApps(
         return { ...sender, lastEventAt: lastEvent?.receivedAt ?? null };
       }),
     ),
-    apps,
+    apps: apps.map((app) => ({ ...app, testAppSwitch: switchNow(app) })),
   };
 }
 

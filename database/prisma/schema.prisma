@@ -121,8 +121,10 @@ model App {
   url                         String
   testAppToken                String?          @unique
   testAppSwitch               TestAppSwitch?
-  /// The Retry-After it answers with on Rate limited. Empty until the owner picks one.
+  /// How long it refuses events on Rate limited. Empty until the owner picks a wait.
   testAppWaitSeconds          Int?
+  /// When that wait is over. Empty until it refuses the first event after the switch was turned.
+  testAppRefusesUntil         DateTime?        @db.Timestamptz(3)
   minutesBeforeFailingMessage Int              @default(30)
   pausedByOwnerAt             DateTime?        @db.Timestamptz(3)
   routes                      Route[]
