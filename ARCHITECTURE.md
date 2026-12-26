@@ -2,6 +2,46 @@
 
 Catchup sits between the services that send webhooks (Stripe, Shopify, GitHub) and the apps that need them, such as Riya's server. It is two programs. The **receiver**, a small Vercel function, takes each webhook and saves it in Postgres before it answers "received". The **worker**, one Node process on Railway, delivers the saved event to each app. Events are still saved while the worker is down.
 
+## The system
+
+```mermaid
+flowchart LR
+  S["Senders<br/>Stripe, Shopify, GitHub"]
+  U["Owner's browser"]
+  C["Clerk<br/>sign-in"]
+  E["Resend<br/>email"]
+  A["Your apps<br/>such as Riya's server"]
+
+  subgraph V["Vercel, one region"]
+    R["Receiver<br/>serverless function"]
+    D["Dashboard<br/>Next.js 16, React 19, Tailwind"]
+    T["Test app<br/>plays your server"]
+  end
+
+  subgraph DB["Supabase"]
+    PB["Connection pooler<br/>transaction mode"]
+    P[("Postgres<br/>events, tries and the<br/>pg-boss job queue")]
+  end
+
+  subgraph RW["Railway"]
+    W["Worker<br/>one Node process, pg-boss"]
+  end
+
+  S -->|"POST webhook"| R
+  U --> D
+  D -->|"sign-in"| C
+  R --> PB
+  D --> PB
+  T --> PB
+  PB --> P
+  W <-->|"own session, LISTEN/NOTIFY"| P
+  W -->|"POST event"| A
+  W -->|"POST event"| T
+  W -->|"alert email"| E
+```
+
+The receiver and the worker carry the events. Two more programs sit beside them: the dashboard, where the owner sees and re-sends events, and the test app, which stands in for a real server. All four are TypeScript on Node 22 in one pnpm workspace, and they share one `database` package (Prisma 7), so the schema and the rules live in one place. Postgres is the only store. The worker runs on Railway because it has to stay running, which a serverless function can't.
+
 ## An event's path
 
 ```mermaid
