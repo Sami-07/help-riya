@@ -56,7 +56,7 @@ The limit of this is 11 slow apps at the same moment. They fill all 33 places, a
 
 ## What breaks first at 100 times the traffic?
 
-I planned for 100 events in 10 seconds, which is 10 a second. 100 times that is 10,000 events in 10 seconds, or 1,000 a second. I measured it with a load test (`tests/load.ts`, run with `pnpm test:load`) on my laptop against a local Postgres. The live hosts will give other numbers.
+I planned for 100 events in 10 seconds. 100 times that is 10,000 events in 10 seconds. I measured it with a load test (`tests/load.ts`, run with `pnpm test:load`) on my laptop against a local Postgres. The live hosts will give other numbers.
 
 **The receiver broke first, between 100 and 200 events a second.** One receiver process kept a full processor core busy while Postgres mostly waited for it. The table shows how many events were accepted, with 11 apps that each answer in 200 ms.
 
