@@ -7,7 +7,7 @@
   },
   "scripts": {
     "dev": "node run-next.ts dev",
-    "build": "node run-next.ts build",
+    "build": "pnpm --filter database exec prisma generate && node run-next.ts build",
     "typecheck": "next typegen && tsc"
   },
   "dependencies": {
