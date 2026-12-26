@@ -10,6 +10,7 @@ import {
 } from "database/account";
 import { createPrisma, type SenderKind } from "database/client";
 import { updateApp } from "database/controls";
+import { demoAddresses } from "database/demo-logins";
 import { findEvent } from "database/event";
 import pg from "pg";
 import { createReceiver } from "receiver/receive";
@@ -61,6 +62,21 @@ test("the first sign-in makes the account, and later ones open the same one", as
 test("a login with a test address of Clerk has no real inbox", async () => {
   expect(await signIn("user_test", "riya+clerk_test@shop.in")).toMatchObject({
     hasRealInbox: false,
+  });
+});
+
+test("a ready-made login starts empty and has no real inbox", async () => {
+  expect(demoAddresses).toHaveLength(10);
+  for (const email of demoAddresses) {
+    const account = await signIn(undefined, email);
+    expect(account).toMatchObject({ email, hasRealInbox: false });
+    expect(await findSendersAndApps(prisma, account.id)).toEqual({
+      senders: [],
+      apps: [],
+    });
+  }
+  expect(await signIn(undefined, "sami@trycatchup.cloud")).toMatchObject({
+    hasRealInbox: true,
   });
 });
 

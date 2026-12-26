@@ -1,5 +1,6 @@
 import { randomInt } from "node:crypto";
 import { assertUrl } from "./app-url.ts";
+import { demoAddresses } from "./demo-logins.ts";
 import { firstFreeName, numberedName } from "./free-name.ts";
 import type { Prisma, PrismaClient, SenderKind } from "./generated/client.ts";
 import { tellNameTaken } from "./name-taken.ts";
@@ -33,13 +34,14 @@ export async function openAccount(
   // Two pages opened at once both get here. With an empty `update` Prisma reads and then inserts, and one would fail.
   return prisma.account.upsert({
     where: { clerkUserId },
-    create: { clerkUserId, email, hasRealInbox: !isTestAddress(email) },
+    create: { clerkUserId, email, hasRealInbox: !hasNoInbox(email) },
     update: { clerkUserId },
   });
 }
 
-// Clerk sends nothing to these, and an email to one would come back to Resend as undelivered.
-const isTestAddress = (email: string) => email.includes("+clerk_test@");
+// An email to a test address of Clerk or to a ready-made login would come back to Resend as undelivered.
+const hasNoInbox = (email: string) =>
+  email.includes("+clerk_test@") || demoAddresses.includes(email);
 
 export async function saveTimeZone(
   prisma: PrismaClient,
