@@ -6,6 +6,7 @@ import { findEventPanel } from "database/event-panel";
 import { findBesideInOutage, findOutages } from "database/outage";
 import { findOutagePanel } from "database/outage-panel";
 import { listReceipts } from "database/test-app";
+import { failingWord } from "database/words";
 import { cn } from "cn";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -355,7 +356,9 @@ function Status({
   const stoppedTrying = tellStoppedTrying(app);
   const stuck = countStuckToResend(app);
   const aboutMessage =
-    state === "failing" && !hasStopped && describeMessage(message, timeZone);
+    state === "failing" &&
+    !hasStopped &&
+    describeMessage(message, app.isRateLimited, timeZone);
   return (
     <section className="rounded-lg border p-3 text-sm">
       <h2 className="flex flex-wrap gap-x-3 font-medium">
@@ -423,8 +426,9 @@ function Status({
       {state === "failing" && (
         <p className="mt-3 text-muted-foreground">
           Try now sends one waiting event
-          {failing.length > 1 && " from each failing sender"} to see if the app
-          works again. Resume sends them all.
+          {failing.length > 1 &&
+            ` from each ${failingWord(failing.every(({ isRateLimited }) => isRateLimited))} sender`}{" "}
+          to see if the app works again. Resume sends them all.
         </p>
       )}
     </section>
@@ -447,19 +451,26 @@ function describeRoute(
   if (route.checkingStoppedAt)
     return { status: "Stopped trying", text: areSaved(route.waiting) };
   if (route.state === "paused")
-    return { status: "Failing", text: tryAgain(route.secondsBetweenChecks) };
+    return {
+      status: route.isRateLimited ? "Rate limited" : "Failing",
+      text: tryAgain(route, timeZone),
+    };
   return { status: route.isSendingAgain ? "Sending again" : "Working" };
 }
 
 /** When the owner of a failing app hears or heard about it. */
-function describeMessage(message: FailingMessage, timeZone: string | null) {
+function describeMessage(
+  message: FailingMessage,
+  isRateLimited: boolean,
+  timeZone: string | null,
+) {
   if (!message) return null;
   const { dueAt, sentAt, isEmailed } = message;
   if (sentAt)
     return `We ${isEmailed ? "emailed you" : "posted a message here"} ${happenedAt(sentAt, timeZone)}.`;
   // It goes out at the next look, a few seconds from now.
   if (dueAt <= new Date()) return null;
-  return `If it is still failing at ${when(dueAt, timeZone)}, we will ${isEmailed ? "email you" : "post a message here"}.`;
+  return `If it is still ${failingWord(isRateLimited)} at ${when(dueAt, timeZone)}, we will ${isEmailed ? "email you" : "post a message here"}.`;
 }
 
 const inFull = (number: number) => number.toLocaleString("en-IN");

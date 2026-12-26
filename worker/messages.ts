@@ -13,7 +13,7 @@ import {
 } from "database/message";
 import { findCodeLine } from "database/merge";
 import { findOutage } from "database/outage";
-import { secondsBetweenChecks } from "database/route";
+import { paceOf } from "database/route";
 import { rules } from "database/rules";
 import { findRecovery } from "./recovery.ts";
 import { askResend } from "./resend.ts";
@@ -271,7 +271,7 @@ async function findStillFailing(
   }
 
   const pace = {
-    secondsBetweenChecks: Math.min(...checked.map(secondsBetweenChecks)),
+    ...paceOf(checked),
     stillTried: checked.map(({ sender }) => sender.name),
     stopped: stopped.map(({ sender }) => sender.name),
   };

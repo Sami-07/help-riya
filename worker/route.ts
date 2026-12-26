@@ -107,6 +107,7 @@ export async function pause(
   route: Route,
   failuresInARow: number,
   firstFailedAt: Date,
+  askedToWaitUntil: Date | null,
 ) {
   // The next step of a catch-up that this pause ends.
   if (route.jobId)
@@ -134,7 +135,7 @@ export async function pause(
       startedAt: pausedAt,
     },
   });
-  await queueCheck(tx, boss, paused, pausedAt);
+  await queueCheck(tx, boss, paused, pausedAt, askedToWaitUntil);
   return paused;
 }
 
@@ -278,18 +279,28 @@ async function startsWaitAgain(
   return taken !== null && pausedToo === 0 && told === 0;
 }
 
-/** The time to the next check is counted from the start of the last one, not from its reply. */
+/**
+ * The time to the next check is counted from the start of the last one, not from its reply. It is longer when the app
+ * asked for that.
+ */
 export async function queueCheck(
   tx: Transaction,
   boss: PgBoss,
   route: Route,
   lastAt: Date,
+  askedToWaitUntil: Date | null = null,
 ) {
+  const usualAt = lastAt.getTime() + secondsBetweenChecks(route) * 1000;
+  const isLonger = Number(askedToWaitUntil) > usualAt;
+  await tx.route.update({
+    where: { id: route.id },
+    data: { askedToWaitUntil: isLonger ? askedToWaitUntil : null },
+  });
   await queueRouteJob(
     tx,
     boss,
     route,
     {},
-    secondsBetweenChecks(route) - (Date.now() - lastAt.getTime()) / 1000,
+    (Math.max(usualAt, Number(askedToWaitUntil)) - Date.now()) / 1000,
   );
 }

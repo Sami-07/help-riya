@@ -199,6 +199,9 @@ model Route {
   outage            Outage?      @relation(fields: [outageId], references: [id])
   /// Set when the owner started the checking again after it had stopped. Empty: it goes on since the pause.
   checkingSince     DateTime?    @db.Timestamptz(3)
+  /// Until when the app asked us to wait, with its failures in a row. Of a paused route it is when the next check goes out,
+  /// and empty when that is not later than usual.
+  askedToWaitUntil  DateTime?    @db.Timestamptz(3)
   /// The number of the newest delivery that was held when the last pause ended.
   heldUpTo          Int?
   /// When the last pause ended. Turning the route off empties both.

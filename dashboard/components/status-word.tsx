@@ -9,6 +9,7 @@ const LOOKS = {
   Recovered: { dot: "bg-good-dot", text: "text-good" },
   Ended: { dot: "bg-muted-foreground", text: "text-muted-foreground" },
   Failing: { dot: "bg-warn", text: "text-warn" },
+  "Rate limited": { dot: "bg-warn", text: "text-warn" },
   "Stopped trying": { dot: "bg-trouble", text: "text-trouble" },
   "Paused by you": { dot: "bg-trouble", text: "text-trouble" },
   Off: { dot: "bg-muted-foreground", text: "text-muted-foreground" },

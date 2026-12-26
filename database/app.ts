@@ -1,7 +1,13 @@
-import { Prisma, type PrismaClient, type Route } from "./generated/client.ts";
+import {
+  Prisma,
+  type PrismaClient,
+  type Route,
+  type TryOutcome,
+} from "./generated/client.ts";
 import { findLastOutage } from "./outage.ts";
-import { findOpenCheck, secondsBetweenChecks } from "./route.ts";
+import { findOpenCheck, secondsBetweenChecks, waitsUntil } from "./route.ts";
 import { rules } from "./rules.ts";
+import { isRateLimit } from "./words.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -39,21 +45,31 @@ export async function findApp(
     app.routes.map(async (route) => {
       const isFailing = route.state === "paused";
       const isPaused = isFailing || isPausedByOwner;
-      const [waiting, stuck, isSendingAgain, openCheck, reply, last24Hours] =
-        await Promise.all([
-          prisma.delivery.count({
-            where: { routeId: route.id, state: "waiting" },
-          }),
-          prisma.delivery.count({
-            where: { routeId: route.id, state: "stuck" },
-          }),
-          isPaused || !route.isOn || route.heldUpTo === null
-            ? false
-            : isHeldGoingOut(prisma, route),
-          findOpenCheck(prisma, route),
-          findLastReply(prisma, route.id),
-          countArrived(prisma, route.id, aDayAgo),
-        ]);
+      const isChecked =
+        isFailing && !isPausedByOwner && route.checkingStoppedAt === null;
+      const [
+        waiting,
+        stuck,
+        isSendingAgain,
+        openCheck,
+        reply,
+        last24Hours,
+        lastFailure,
+      ] = await Promise.all([
+        prisma.delivery.count({
+          where: { routeId: route.id, state: "waiting" },
+        }),
+        prisma.delivery.count({
+          where: { routeId: route.id, state: "stuck" },
+        }),
+        isPaused || !route.isOn || route.heldUpTo === null
+          ? false
+          : isHeldGoingOut(prisma, route),
+        findOpenCheck(prisma, route),
+        findLastReply(prisma, route.id),
+        countArrived(prisma, route.id, aDayAgo),
+        isFailing ? findLastReply(prisma, route.id, "failure") : null,
+      ]);
       return {
         ...route,
         waiting,
@@ -63,10 +79,10 @@ export async function findApp(
         isSendingAgain,
         isBeingChecked: openCheck !== null,
         /** How often we check it at this moment, or null when we do not. */
-        secondsBetweenChecks:
-          isFailing && !isPausedByOwner && route.checkingStoppedAt === null
-            ? secondsBetweenChecks(route)
-            : null,
+        secondsBetweenChecks: isChecked ? secondsBetweenChecks(route) : null,
+        /** When we check it next, while that waits longer than usual because the app asked for it. */
+        waitsUntil: isChecked ? waitsUntil(route) : null,
+        isRateLimited: isRateLimit(lastFailure),
         lastReply: reply,
         last24Hours,
       };
@@ -96,6 +112,8 @@ export async function findApp(
     ...own,
     routes,
     state,
+    /** Whether its last outage is told as rate limited and not as failing. */
+    isRateLimited: lastOutage?.isRateLimited ?? false,
     /** Since when it is paused, or fails. After a Resume it counts as failing until it answers. */
     since:
       app.pausedByOwnerAt ??
@@ -193,9 +211,13 @@ async function isHeldGoingOut(
   return found?.isGoingOut ?? false;
 }
 
-function findLastReply(prisma: PrismaClient, routeId: string) {
+function findLastReply(
+  prisma: PrismaClient,
+  routeId: string,
+  outcome?: TryOutcome,
+) {
   return prisma.try.findFirst({
-    where: { routeId, finishedAt: { not: null } },
+    where: { routeId, finishedAt: { not: null }, outcome },
     orderBy: { finishedAt: "desc" },
     select: {
       finishedAt: true,

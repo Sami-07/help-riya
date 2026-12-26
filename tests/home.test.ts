@@ -348,6 +348,7 @@ test("after Resume Home does not say that the app answers before it has", async 
       {
         kind: "trying_again",
         status: "Sending again",
+        isRateLimited: false,
         app: { id: owner.appId, name: "Orders app" },
         title: "Orders app",
         facts: [
@@ -618,6 +619,7 @@ test("a failing app says since when, how often we try and when the message goes 
     happeningNow: [
       {
         kind: "failing",
+        isRateLimited: false,
         app: { id: owner.appId, name: "Orders app" },
         title: "Orders app",
         facts: [
@@ -907,6 +909,7 @@ test("an outage that is over is one row with how long the app failed, whose even
       {
         kind: "sending_again",
         status: "Sending again",
+        isRateLimited: false,
         app: { id: owner.appId, name: "Orders app" },
         title: "Orders app",
         facts: [

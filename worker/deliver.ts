@@ -336,8 +336,11 @@ function finish(
   boss: PgBoss,
   job: Job<DeliveryJob | RouteJob>,
   { tryId, kind, pauseNumber, startedAt, delivery }: Started,
-  result: Awaited<ReturnType<typeof send>>,
+  { askedToWaitUntil, ...result }: Awaited<ReturnType<typeof send>>,
 ) {
+  /** The usual wait before the next try, or longer when the app asked for that. */
+  const waitAtLeast = (seconds: number) =>
+    Math.max(seconds, (Number(askedToWaitUntil) - Date.now()) / 1000);
   return prisma.$transaction(async (tx) => {
     const route = await lockRoute(tx, delivery.routeId);
     const { count } = await tx.try.updateMany({
@@ -362,7 +365,11 @@ function finish(
       else if (!isLate && route.failuresInARow > 0)
         await tx.route.update({
           where: { id: route.id },
-          data: { failuresInARow: 0, firstFailedAt: null },
+          data: {
+            failuresInARow: 0,
+            firstFailedAt: null,
+            askedToWaitUntil: null,
+          },
         });
       await endOutageIfOver(tx, outageId);
       return;
@@ -373,18 +380,30 @@ function finish(
       return;
     }
     if (kind === "check" && !isLate && route.state === "paused") {
-      await queueCheck(tx, boss, route, result.startedAt);
+      await queueCheck(tx, boss, route, result.startedAt, askedToWaitUntil);
       return;
     }
     // A check that is not late belongs to a pause that the owner has ended.
     if (isLate || kind === "check") {
       if (route.state === "paused") await hold(tx, delivery.id, route);
-      else await queueDelivery(tx, boss, delivery, rules.triesPerDelivery, 0);
+      else
+        await queueDelivery(
+          tx,
+          boss,
+          delivery,
+          rules.triesPerDelivery,
+          waitAtLeast(0),
+        );
       return;
     }
 
     const failuresInARow = route.failuresInARow + 1;
     const firstFailedAt = route.firstFailedAt ?? result.startedAt;
+    // The app may have asked for longer with an earlier one of these failures.
+    const routeWaitsUntil =
+      Number(route.askedToWaitUntil) > Number(askedToWaitUntil)
+        ? route.askedToWaitUntil
+        : askedToWaitUntil;
     if (failuresInARow >= rules.failuresInARowBeforePause) {
       const paused = await pause(
         tx,
@@ -392,6 +411,7 @@ function finish(
         route,
         failuresInARow,
         firstFailedAt,
+        routeWaitsUntil,
       );
       await hold(tx, delivery.id, paused);
       await tx.try.update({
@@ -402,7 +422,11 @@ function finish(
     }
     await tx.route.update({
       where: { id: route.id },
-      data: { failuresInARow, firstFailedAt },
+      data: {
+        failuresInARow,
+        firstFailedAt,
+        askedToWaitUntil: routeWaitsUntil,
+      },
     });
 
     const { triesLeft } = delivery;
@@ -414,6 +438,7 @@ function finish(
         data: { state: "stuck", finishedAt, jobId: null },
       });
       await endOutageIfOver(tx, outageId);
-    } else await queueDelivery(tx, boss, delivery, triesLeft, wait);
+    } else
+      await queueDelivery(tx, boss, delivery, triesLeft, waitAtLeast(wait));
   }, TRANSACTION);
 }

@@ -4,6 +4,7 @@ import type { Prisma, Route } from "./generated/client.ts";
 import { endOutageIfOver } from "./outage.ts";
 import { DELIVERY_QUEUE, type DeliveryJob, type RouteJob } from "./queue.ts";
 import { rules } from "./rules.ts";
+import { every, time } from "./words.ts";
 
 type Transaction = Prisma.TransactionClient;
 
@@ -57,6 +58,7 @@ export async function endPause(tx: Transaction, routeId: string) {
       lastCheckedNumber: null,
       checkingStoppedAt: null,
       checkingSince: null,
+      askedToWaitUntil: null,
     },
   });
   const endedAt = new Date();
@@ -195,6 +197,34 @@ export function secondsBetweenChecks(route: Route) {
   return secondsChecked(route) < rules.laterChecksAfterSeconds
     ? rules.secondsBetweenChecks
     : rules.secondsBetweenLaterChecks;
+}
+
+/** When the next check of a paused route goes out, while it waits longer than usual because the app asked for that. */
+export const waitsUntil = ({ askedToWaitUntil }: Route) =>
+  Number(askedToWaitUntil) > Date.now() ? askedToWaitUntil : null;
+
+/** Of senders that are not tried equally often it has the shortest time, and of those that all wait the first to go out. */
+export function paceOf(routes: Route[]) {
+  const paces = routes.map((route) => ({
+    seconds: secondsBetweenChecks(route),
+    until: waitsUntil(route),
+  }));
+  const usual = paces.filter(({ until }) => !until);
+  const asked = paces.flatMap(({ until }) => until ?? []);
+  return {
+    secondsBetweenChecks: Math.min(
+      ...(usual.length > 0 ? usual : paces).map(({ seconds }) => seconds),
+    ),
+    waitsUntil:
+      usual.length > 0 ? null : new Date(Math.min(...asked.map(Number))),
+  };
+}
+
+export function tellPace(routes: Route[], timeZone: string | null) {
+  const { secondsBetweenChecks, waitsUntil } = paceOf(routes);
+  return waitsUntil
+    ? `The app asked us to wait. We try again at ${time(waitsUntil, timeZone)}.`
+    : `We try again every ${every(secondsBetweenChecks)}.`;
 }
 
 /** The try of the last check of a paused route, while its reply is not here. */

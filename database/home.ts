@@ -6,19 +6,22 @@ import {
   countStillStuck,
   customersInWords,
   findOutages,
-  tellPace,
+  findRateLimited,
   tellReply,
   tellSince,
 } from "./outage.ts";
 import { findCodeLine } from "./merge.ts";
 import { findNextMessage } from "./outage-message.ts";
+import { tellPace } from "./route.ts";
 import { rules } from "./rules.ts";
 import {
   atClock,
   clock,
   count,
+  failingWord,
   fromTo,
   howLong,
+  isRateLimit,
   replyInWords,
 } from "./words.ts";
 
@@ -79,7 +82,7 @@ export async function findHome(
   const stopped = states.filter(is("stopped"));
   const failing = states.filter(is("failing"));
   const resumed = outages.flatMap((outage) => {
-    const { app, pausesEndedAt, recoveredAt, endedAt } = outage;
+    const { app, pausesEndedAt, recoveredAt, endedAt, isRateLimited } = outage;
     const isShown = states.some((row) => row.app.id === app.id);
     if (endedAt || !pausesEndedAt || isShown) return [];
     const { id: outageId, waited, delivered, stuck, waiting } = outage;
@@ -89,6 +92,7 @@ export async function findHome(
           ? ("sending_again" as const)
           : ("trying_again" as const),
         status: "Sending again" as const,
+        isRateLimited,
         app,
         title: app.name,
         facts: [
@@ -112,12 +116,16 @@ export async function findHome(
     needsYou.length === stuck.length
       ? [stuckEvents, "event"]
       : [needsYou.length, "thing"];
-  const areFailing = tellApps(failing, ["is failing", "are failing"]);
+  const areFailing = tellApps(failing, [
+    `is ${failingWordOf(failing)}`,
+    `are ${failingWordOf(failing)}`,
+  ]);
   const sentence =
     things > 0
       ? `${count(things, thing)} ${things === 1 ? "needs" : "need"} you.`
       : areFailing || "Nothing needs you.";
 
+  const tryingAgain = resumed.filter(({ kind }) => kind === "trying_again");
   const failures = handled.reduce((sum, row) => sum + row.outages.length, 0);
   const isOne = failures === 1;
   const became = handled.every(({ isWithoutYou }) => isWithoutYou)
@@ -128,13 +136,10 @@ export async function findHome(
       things === 0 && areFailing
         ? "You don't need to do anything yet."
         : areFailing,
-      tellApps(
-        resumed.filter(({ kind }) => kind === "trying_again"),
-        [
-          "was failing, and we are trying it again",
-          "were failing, and we are trying them again",
-        ],
-      ),
+      tellApps(tryingAgain, [
+        `was ${failingWordOf(tryingAgain)}, and we are trying it again`,
+        `were ${failingWordOf(tryingAgain)}, and we are trying them again`,
+      ]),
       tellApps(
         resumed.filter(({ kind }) => kind === "sending_again"),
         [
@@ -174,26 +179,40 @@ export async function findStatusLine(prisma: PrismaClient, accountId: string) {
   if (apps.length === 0)
     return { tone: "warn" as const, text: "No apps yet", events };
   const paused = apps.filter(({ pausedByOwnerAt }) => pausedByOwnerAt);
+  const rateLimited = await findRateLimited(
+    prisma,
+    apps.flatMap(({ routes }) =>
+      routes.flatMap(({ state, outageId }) =>
+        state === "paused" && outageId ? [outageId] : [],
+      ),
+    ),
+  );
   const down = apps.flatMap(({ name, pausedByOwnerAt, routes }) => {
     const held = routes.filter(({ state }) => state === "paused");
     if (pausedByOwnerAt || held.length === 0) return [];
     const stopped = held.filter(({ checkingStoppedAt }) => checkingStoppedAt);
     const isWhole = stopped.length === routes.length;
-    return [{ app: { name }, stopped, isWhole }];
+    const isRateLimited = held.some(
+      ({ outageId }) => outageId && rateLimited.has(outageId),
+    );
+    return [{ app: { name }, stopped, isWhole, isRateLimited }];
   });
   const needs = [
     ...(stuck > 0 ? [count(stuck, "stuck event")] : []),
     ...paused.map(({ name }) => `${name} paused by you`),
-    ...down.flatMap(({ app, stopped, isWhole }) => {
+    ...down.flatMap(({ app, stopped, isWhole, isRateLimited }) => {
       if (stopped.length === 0) return [];
       return isWhole
         ? `${app.name} has failed and we stopped trying`
-        : `${app.name} is failing and we stopped trying ${tellSenders(stopped)}`;
+        : `${app.name} is ${failingWord(isRateLimited)} and we stopped trying ${tellSenders(stopped)}`;
     }),
   ];
   if (needs.length > 0)
     return { tone: "trouble" as const, text: needs.join(", "), events };
-  const areFailing = tellApps(down, ["is failing", "are failing"]);
+  const areFailing = tellApps(down, [
+    `is ${failingWordOf(down)}`,
+    `are ${failingWordOf(down)}`,
+  ]);
   if (areFailing)
     return {
       tone: "warn" as const,
@@ -206,6 +225,10 @@ export async function findStatusLine(prisma: PrismaClient, accountId: string) {
 /** "Stripe" or "Stripe and GitHub" */
 export const tellSenders = (routes: { sender: { name: string } }[]) =>
   new Intl.ListFormat("en-GB").format(routes.map(({ sender }) => sender.name));
+
+/** All of them have to be rate limited to be called so. A 429 is a failure too. */
+const failingWordOf = (rows: { isRateLimited: boolean }[]) =>
+  failingWord(rows.every(({ isRateLimited }) => isRateLimited));
 
 /** "Orders app is failing." or "2 apps are failing." */
 function tellApps(
@@ -335,7 +358,9 @@ async function findStates(
       if (!found) return [];
       const { waiting, pausedByOwnerAt } = found;
       const row = { app: { id: app.id, name: app.name }, waiting };
-      const [outage] = found.outages;
+      const { isRateLimited } = found;
+      const [open] = found.outages;
+      const outage = open && { ...open, isRateLimited };
       const on = found.routes.filter(({ isOn }) => isOn);
       const down = on.filter(({ state }) => state === "paused");
       if (pausedByOwnerAt)
@@ -353,6 +378,7 @@ async function findStates(
                 {
                   ...row,
                   kind: "failing" as const,
+                  isRateLimited,
                   isTried: false,
                   title: app.name,
                   facts: [
@@ -411,15 +437,14 @@ async function findStates(
         {
           ...row,
           kind: "failing" as const,
+          isRateLimited,
           waiting: held,
           isTried: true,
           title: app.name,
           facts: [
             [
               tellSince(outage, timeZone),
-              tellPace(
-                failing.flatMap((route) => route.secondsBetweenChecks ?? []),
-              ),
+              tellPace(failing, timeZone),
               nextMessage,
             ]
               .filter(Boolean)
@@ -494,7 +519,7 @@ async function tellTryNow(
   const tried = new Set(since.map(({ routeId }) => routeId));
   const last = since.findLast(({ outcome }) => outcome === "failure");
   return last && since.length === tried.size
-    ? `You pressed Try now. ${tellReply(app, last)} Still failing.`
+    ? `You pressed Try now. ${tellReply(app, last)} Still ${failingWord(isRateLimit(last))}.`
     : "";
 }
 

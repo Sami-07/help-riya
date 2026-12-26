@@ -223,7 +223,13 @@ function HappeningNowRow({ row }: { row: HappeningNow }) {
   const { app, title, facts, outageId } = row;
   return (
     <Row
-      status={row.kind === "failing" ? "Failing" : row.status}
+      status={
+        row.kind !== "failing"
+          ? row.status
+          : row.isRateLimited
+            ? "Rate limited"
+            : "Failing"
+      }
       title={title}
       facts={facts}
       note={

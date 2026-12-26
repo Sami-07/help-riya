@@ -5,7 +5,14 @@ import {
   type SenderKind,
 } from "./generated/client.ts";
 import { rules } from "./rules.ts";
-import { clock, count, every, fromTo, howLong, replyInWords } from "./words.ts";
+import {
+  clock,
+  count,
+  fromTo,
+  howLong,
+  isRateLimit,
+  replyInWords,
+} from "./words.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WITH_APP = {
@@ -78,6 +85,7 @@ export async function findOutage(
     customers: tellCustomers(told.waited, customers),
     /** What the app answered while it failed, not the answer that ended the outage. */
     lastReply,
+    isRateLimited: isRateLimit(lastReply),
     events,
     steps: [
       ...tellSteps(outage, firstTry, tries, presses),
@@ -128,13 +136,10 @@ export const tellTimes = (
 
 /** Since the outage began, also when the sender that fails now joined it later. */
 export const tellSince = (
-  { startedAt }: { startedAt: Date },
+  { startedAt, isRateLimited }: { startedAt: Date; isRateLimited: boolean },
   timeZone: string | null,
-) => `Failing since ${clock(startedAt, timeZone)}.`;
-
-/** Of senders that are not tried equally often it tells the shortest time. */
-export const tellPace = (secondsBetweenChecks: number[]) =>
-  `We try again every ${every(Math.min(...secondsBetweenChecks))}.`;
+) =>
+  `${isRateLimited ? "Rate limited" : "Failing"} since ${clock(startedAt, timeZone)}.`;
 
 /** The open outages of the account's apps, or of one of them, and those that ended in the last 24 hours, the newest first. */
 export async function findOutages(
@@ -154,11 +159,29 @@ export async function findOutages(
     include: WITH_APP,
   });
   const ids = outages.map(({ id }) => id);
-  const [counts, answers] = await Promise.all([
+  const [counts, answers, rateLimited] = await Promise.all([
     countWaited(prisma, ids),
     findAnswers(prisma, ids),
+    findRateLimited(prisma, ids),
   ]);
-  return outages.map((outage) => tell(outage, counts, answers));
+  return outages.map((outage) => ({
+    ...tell(outage, counts, answers),
+    isRateLimited: rateLimited.has(outage.id),
+  }));
+}
+
+/** The IDs of those of these outages whose latest failed reply is a 429. */
+export async function findRateLimited(
+  prisma: PrismaClient,
+  outageIds: string[],
+) {
+  if (outageIds.length === 0) return new Set<string>();
+  const replies = await prisma.$queryRaw<
+    { outageId: string; replyCode: number | null }[]
+  >`
+    select distinct on ("outageId") "outageId", "replyCode" from "Try"
+    where "outageId" = any(${outageIds}::uuid[]) and outcome = 'failure' order by "outageId", "finishedAt" desc`;
+  return new Set(replies.filter(isRateLimit).map(({ outageId }) => outageId));
 }
 
 /** The newest outage of the app, however long ago, without what waited in it. */
@@ -169,7 +192,10 @@ export async function findLastOutage(prisma: PrismaClient, appId: string) {
     include: WITH_APP,
   });
   if (!outage) return null;
-  const answers = await findAnswers(prisma, [outage.id]);
+  const [answers, rateLimited] = await Promise.all([
+    findAnswers(prisma, [outage.id]),
+    findRateLimited(prisma, [outage.id]),
+  ]);
   const told = tell(outage, [], answers);
   // Nobody waits for an answer to a sender that is off, also while the last of its events are still being cleared.
   const isWaitedFor = answers.some(
@@ -177,6 +203,7 @@ export async function findLastOutage(prisma: PrismaClient, appId: string) {
   );
   return {
     ...told,
+    isRateLimited: rateLimited.has(outage.id),
     /** Since when nothing shows that the app fails, or null while something does. */
     worksSince:
       told.overAt ??

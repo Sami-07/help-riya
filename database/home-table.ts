@@ -27,7 +27,10 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
         url: true,
         pausedByOwnerAt: true,
         ownerPauses: { where: inTheDay, select: stretch },
-        outages: { where: { endedAt: null }, select: { startedAt: true } },
+        outages: {
+          where: { endedAt: null },
+          select: { id: true, startedAt: true },
+        },
         routes: {
           where: { isOn: true },
           orderBy: { senderId: "asc" },
@@ -100,6 +103,10 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
             : isFailing
               ? ("failing" as const)
               : ("working" as const),
+          /** Whether its open outage is told as rate limited and not as failing. */
+          isRateLimited: outages.some(
+            ({ id, isRateLimited }) => id === open?.id && isRateLimited,
+          ),
           since:
             pausedByOwnerAt ??
             (isFailing

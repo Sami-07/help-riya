@@ -53,6 +53,10 @@ const PUBLIC_ADDRESSES_ONLY = {
 const httpAgent = new RequestFilteringHttpAgent(PUBLIC_ADDRESSES_ONLY);
 const httpsAgent = new RequestFilteringHttpsAgent(PUBLIC_ADDRESSES_ONLY);
 
+// Its three forms in RFC 9110, section 5.6.7. The last one does not name its zone, which is GMT too.
+const HTTP_DATE =
+  /^(\w{3}, \d\d \w{3} \d{4} [\d:]{8} GMT|\w{6,9}, \d\d-\w{3}-\d\d [\d:]{8} GMT|\w{3} \w{3} [ \d]\d [\d:]{8} \d{4})$/;
+
 type SavedEvent = Pick<Event, "id" | "receivedAt" | "body" | "headers">;
 
 /** Sends the event to the app once and says how it went. It never throws. */
@@ -62,6 +66,8 @@ export async function send(event: SavedEvent, url: string) {
   try {
     const reply = await post(event, url, signal);
     const replyCode = reply.statusCode ?? 0;
+    const replyText = await readStart(decompress(reply));
+    const finishedAt = new Date();
     return {
       outcome:
         replyCode >= 200 && replyCode < 300
@@ -69,9 +75,10 @@ export async function send(event: SavedEvent, url: string) {
           : ("failure" as const),
       replyCode,
       reason: null,
-      replyText: await readStart(decompress(reply)),
+      replyText,
       startedAt,
-      finishedAt: new Date(),
+      finishedAt,
+      askedToWaitUntil: readRetryAfter(reply, finishedAt),
     };
   } catch (error) {
     return {
@@ -81,8 +88,23 @@ export async function send(event: SavedEvent, url: string) {
       replyText: null,
       startedAt,
       finishedAt: new Date(),
+      askedToWaitUntil: null,
     };
   }
+}
+
+/** Until when the app asks us to wait, or null. A wrong or hostile value must not hold an event back for days. */
+function readRetryAfter({ statusCode, headers }: IncomingMessage, now: Date) {
+  const asked = headers["retry-after"];
+  if (!asked || (statusCode !== 429 && statusCode !== 503)) return null;
+  const isSeconds = /^\d+$/.test(asked);
+  if (!isSeconds && !HTTP_DATE.test(asked)) return null;
+  const until = isSeconds
+    ? now.getTime() + Number(asked) * 1000
+    : Date.parse(asked.endsWith("GMT") ? asked : `${asked} GMT`);
+  if (Number.isNaN(until)) return null;
+  const longestWait = Math.max(0, ...rules.secondsBetweenTries) * 1000;
+  return new Date(Math.min(until, now.getTime() + longestWait));
 }
 
 // Not fetch: it sends an event again by itself after an answer of 421, and hides the code of a 407.

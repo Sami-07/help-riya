@@ -116,14 +116,16 @@ export function tryAppNow(
         continue;
       isTried = true;
       await dropJob(tx, boss, route);
-      if (
-        route.checkingStoppedAt ||
-        secondsChecked(route) >= rules.checkingStopsAfterSeconds
-      )
-        await tx.route.update({
-          where: { id: route.id },
-          data: { checkingStoppedAt: null, checkingSince: at },
-        });
+      const hasStopped =
+        route.checkingStoppedAt !== null ||
+        secondsChecked(route) >= rules.checkingStopsAfterSeconds;
+      await tx.route.update({
+        where: { id: route.id },
+        data: {
+          askedToWaitUntil: null,
+          ...(hasStopped && { checkingStoppedAt: null, checkingSince: at }),
+        },
+      });
       await queueRouteJob(tx, boss, route, {}, 0);
     }
     if (isTried)

@@ -9,13 +9,12 @@ import {
   countStillStuck,
   findOutage,
   findResendable,
-  tellPace,
   tellSince,
   tellTimes,
   type Step,
 } from "./outage.ts";
-import { secondsBetweenChecks } from "./route.ts";
-import { clock, count, howLong, replyInWords } from "./words.ts";
+import { tellPace } from "./route.ts";
+import { clock, count, failingWord, howLong, replyInWords } from "./words.ts";
 
 /** An outage of the account as its panel shows it, with the newest of the events that waited in it. */
 export async function findOutagePanel(
@@ -101,10 +100,11 @@ function tellState(
 ) {
   const { app, overAt, lastedMs, pausesEndedAt, isPausedByOwner } = outage;
   if (overAt) return `${app.name} failed for ${howLong(lastedMs)}.`;
+  const failing = failingWord(outage.isRateLimited);
   if (pausesEndedAt)
     return isPausedByOwner
-      ? `${app.name} was failing. You paused it, so we send it nothing until you press Resume.`
-      : `${app.name} was failing, and we are trying it again.`;
+      ? `${app.name} was ${failing}. You paused it, so we send it nothing until you press Resume.`
+      : `${app.name} was ${failing}, and we are trying it again.`;
   const since = tellSince(outage, timeZone);
   if (isPausedByOwner)
     return `${since} You paused it, so we don't try it until you press Resume.`;
@@ -115,7 +115,7 @@ function tellState(
     since,
     stopped.length > 0 &&
       `We have stopped trying${stopped.length < routes.length ? ` ${tellSenders(stopped)}` : ""}.`,
-    tried.length > 0 && tellPace(tried.map(secondsBetweenChecks)),
+    tried.length > 0 && tellPace(tried, timeZone),
   ]
     .filter(Boolean)
     .join(" ");

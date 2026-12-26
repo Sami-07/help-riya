@@ -92,6 +92,10 @@ _Avoid_: Disabled, deleted, paused
 An **App** that has at least one **Route** **Paused** by Catchup.
 _Avoid_: Down, dead, unhealthy
 
+**Rate limited**:
+What a **Failing** **App** is called while its latest failed reply is a 429 Too Many Requests. Only the word differs: it is **Paused**, checked and counted like any other **Failing** **App**.
+_Avoid_: Throttled, blocked
+
 **Outage**:
 One stretch of time in which an **App** was **Failing**, from the moment its first **Route** started failing until none is **Paused** by Catchup and everything that waited has been dealt with. Two **Routes** of one **App** failing at overlapping times are one **Outage**.
 _Avoid_: Incident, issue, downtime
