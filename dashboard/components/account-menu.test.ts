@@ -108,3 +108,14 @@ test.each(LAYOUTS)(
     expect(signOut).toHaveBeenCalledTimes(2);
   },
 );
+
+test("a long email wraps in the phone's menu, where no title can be read, and stays on one line on a wide screen", () => {
+  const classesOfEmail = (Account: typeof AccountMenu) => {
+    const html = renderToStaticMarkup(createElement(Account, { email: EMAIL }));
+    const [tag = ""] = /<[^>]*>(?=[^<]*@)/.exec(html) ?? [];
+    return /class="([^"]*)"/.exec(tag)?.[1]?.split(" ") ?? [];
+  };
+  expect(classesOfEmail(AccountMenu)).toContain("wrap-anywhere");
+  expect(classesOfEmail(AccountMenu)).not.toContain("truncate");
+  expect(classesOfEmail(AccountBlock)).toContain("truncate");
+});

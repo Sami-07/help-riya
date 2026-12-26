@@ -42,6 +42,8 @@ test("the page arrives with the account below the menu on a wide screen, and as 
   expect(classesOf(avatarButton)).toContain("md:hidden");
   expect(avatar.replace(/<[^>]+>/g, "")).toBe("R");
 
+  // As high as what is visible: 100vh ends below a mobile browser's toolbar, and takes the account with it.
+  expect(classesOf(menu)).toContain("md:h-dvh");
   expect(classesOf(below)).toEqual(
     expect.arrayContaining(["hidden", "md:flex"]),
   );
