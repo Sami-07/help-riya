@@ -33,6 +33,7 @@ import {
   countStuckToResend,
   hasStoppedTrying,
   isSendingAgain,
+  tellButtons,
   tellResume,
   tellState,
   tellStoppedTrying,
@@ -349,7 +350,6 @@ function Status({
   timeZone: string | null;
 }) {
   const { state, lastReply } = app;
-  const failing = app.routes.filter((route) => route.state === "paused");
   const isPaused = state === "paused_by_owner";
   const hasStopped = hasStoppedTrying(app);
   const stoppedTrying = tellStoppedTrying(app);
@@ -405,7 +405,7 @@ function Status({
           <ActionButton
             variant={state === "failing" && !hasStopped ? "outline" : "default"}
             action={resumeApp.bind(null, app.id)}
-            workingText="Resuming"
+            workingText={state === "failing" ? "Sending" : "Resuming"}
           >
             {tellResume(app)}
           </ActionButton>
@@ -421,11 +421,7 @@ function Status({
         )}
       </div>
       {state === "failing" && (
-        <p className="mt-3 text-muted-foreground">
-          Try now sends one waiting event
-          {failing.length > 1 && " from each failing sender"} to see if the app
-          works again. Resume sends them all.
-        </p>
+        <p className="mt-3 text-muted-foreground">{tellButtons(app)}</p>
       )}
     </section>
   );
