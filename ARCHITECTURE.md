@@ -6,7 +6,7 @@ Catchup sits between the services that send webhooks (Stripe, Shopify, GitHub) a
 
 ![The system: Stripe, Shopify and GitHub send webhooks to the receiver on Vercel, which saves them in Postgres on Supabase through the connection pooler. The worker on Railway takes its jobs from Postgres and sends each event to your server or the test app, and alert emails through Resend. The owner's browser opens the dashboard on Vercel and signs in with Clerk.](docs/system-design.png)
 
-The receiver and the worker carry the events. Two more programs sit beside them: the dashboard, where the owner sees and re-sends events, and the test app, which stands in for a real server. All four are TypeScript on Node 22 in one pnpm workspace, and they share one `database` package (Prisma 7), so the schema and the rules live in one place. Postgres is the only store. The worker runs on Railway because it has to stay running, which a serverless function can't.
+The receiver and the worker carry the events. They are deployed separately and never call each other. The queue in Postgres is the only link between them, so either one can be down without stopping the other. Two more programs sit beside them: the dashboard, where the owner sees and re-sends events, and the test app, which stands in for a real server. All four are TypeScript on Node 22 in one pnpm workspace, and they share one `database` package (Prisma 7), so the schema and the rules live in one place. Postgres is the only store. The worker runs on Railway because it has to stay running, which a serverless function can't.
 
 ## An event's path
 
@@ -56,11 +56,15 @@ The limit of this is 11 slow apps at the same moment. They fill all 33 places, a
 
 ## What breaks first at 100 times the traffic?
 
-I planned for 100 events in 10 seconds, so 100 times that is about 1,000 a second. There was no load test, so the numbers below are arithmetic.
+I planned for 100 events in 10 seconds, so 100 times that is about 1,000 a second. I wrote a load test (`tests/load.ts`, run it with `pnpm test:load`) that sends 100 to 1,000 events a second for 10 seconds each. I ran it on my laptop against a local Postgres. The live hosts will give other numbers.
 
-1. **The worker falls behind.** If apps answer in 200 ms, 33 open requests deliver at most 165 events a second. Accepted events are safe but arrive late. I would raise the limits and run several workers. The limit per app is counted in the worker's memory today, so that count has to move into Postgres first.
-2. **Database connections run out.** The receiver, dashboard and test app share 15. A save that can't finish in 4.5 seconds is answered with a 503, and the sender has to send again. I would first share each connection between requests (transaction pooling) and save several events in one transaction. A larger database comes after that.
-3. **Storage fills up.** Events are never deleted, and the current plan holds 500 MB. I would move old events to cheaper storage.
+**The receiver broke first, at about 200 events a second.** With one receiver and one app that answers at once, all 1,000 events were accepted at 100 a second. At 200 a second it accepted 1,064 of 2,000 (an earlier run took them all), and at 1,000 a second only 573 of 10,000. The rest got a 503 or no connection. Every accepted event was delivered exactly once. The receiver's one process kept a full processor core busy while Postgres mostly waited for it. With two receivers all 2,000 events were accepted at 200 a second, but at 250 a second only 2,042 of 2,500.
+
+1. **Database connections run out.** I expect this next on the live site, where Vercel starts more receivers by itself. I have not measured it there. The receiver, dashboard and test app already go through a connection pooler in transaction mode (like PgBouncer). A connection is held only while a transaction runs, so many requests share a few. The pool has 15. A save that can't finish in 4.5 seconds is answered with a 503, and the sender has to send again.
+2. **The worker falls behind.** With 11 apps that answer in 200 ms, one worker delivered at most 126 events a second. The 33 open requests alone would allow 165, and the database work around each one takes the rest. One such app gets 12 a second, because it has only 3 places. Accepted events are safe but arrive late. I would raise the limits and run several workers. The limit per app is counted in the worker's memory today, so that count has to move into Postgres first.
+3. **Storage fills up.** This one is not measured. Events are never deleted, and the current plan holds 500 MB. I would move old events to cheaper storage.
+
+To accept more events I would first save them in batches, several in one transaction, because today each event has its own transaction and commit. Next comes a larger database, which writes faster and allows a larger pool. A larger pool alone is no fix, because every connection still writes to the same Postgres. When one Postgres can't write fast enough at all, I would split the data by account across several databases (sharding), or put Kafka in front so that accepting an event is no longer a database write. That is the point where Kafka becomes worth it.
 
 I would not start with Kafka. Every delivery needs its own state, retry time and history, and those rows would still live in Postgres. Kafka becomes worth adding when a load test shows that Postgres itself is the limit, or when events must still be accepted while Postgres is down.
 
