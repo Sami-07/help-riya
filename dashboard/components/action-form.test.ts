@@ -59,6 +59,7 @@ test("a taken name is told once, right under the name field, and nothing says th
   expect(name).toContain(TAKEN);
   expect(rest).not.toContain('aria-invalid="true"');
   expect(html).not.toContain("Saved");
+  expect(await answered(undefined)).toContain("Saved");
 });
 
 test("any other problem is told above the button, and not at the name", async () => {

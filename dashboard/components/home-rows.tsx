@@ -137,6 +137,7 @@ function NeedsYouRow({ row, timeZone }: { row: NeedsYou; timeZone: string }) {
             <ResendSelected
               number={resendable}
               selection={{ filters: { state: "stuck", appId: app.id } }}
+              alwaysAsks
               size="default"
             >
               Re-send {isOne ? "it" : resendable === row.stuck && "all "}

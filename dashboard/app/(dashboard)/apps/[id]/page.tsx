@@ -396,6 +396,7 @@ function Status({
         <ResendSelected
           number={stuck}
           selection={{ filters: { state: "stuck", appId: app.id } }}
+          alwaysAsks
           size="lg"
         >
           Re-send {inFull(stuck)} stuck

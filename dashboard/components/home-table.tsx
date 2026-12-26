@@ -180,7 +180,6 @@ function statusOf({ id, state }: App, home: Home): Status {
 function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
   const pausesOver = app.ownerPauses.filter(({ endedAt }) => endedAt);
   const hasSince = status !== "Sending again";
-  const hadNoFailure = app.failures.length === 0 && !app.hasStuck;
   return (
     <div className="border-b last:border-b-0">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 bg-muted/40 px-3 py-2">
@@ -201,7 +200,8 @@ function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
           {hasSince && app.since && ` since ${clock(app.since, day.timeZone)}`}
           {status === "Working" &&
             !app.since &&
-            hadNoFailure &&
+            !app.hasFailedTry &&
+            !app.hasStuck &&
             ". No failed delivery in the last 24 hours"}
         </span>
         {app.kind === "test_app" && (

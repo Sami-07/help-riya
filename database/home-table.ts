@@ -1,3 +1,4 @@
+import { findAppsWithFailedTry } from "./app.ts";
 import type { PrismaClient, TryOutcome } from "./generated/client.ts";
 import { countStillStuck, findOutages, latest } from "./outage.ts";
 
@@ -15,7 +16,7 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
   const from = new Date(to.getTime() - DAY_MS);
   const inTheDay = { OR: [{ endedAt: null }, { endedAt: { gt: from } }] };
   const stretch = { startedAt: true, endedAt: true };
-  const [apps, outages, counts, lastReplies, stuck] = await Promise.all([
+  const [apps, outages, counts, replies, stuck, failed] = await Promise.all([
     prisma.app.findMany({
       where: { accountId },
       orderBy: { id: "asc" },
@@ -55,6 +56,7 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
       by: "appId",
       where: { state: "stuck", app: { accountId } },
     }),
+    findAppsWithFailedTry(prisma, accountId, from),
   ]);
   return {
     from,
@@ -77,7 +79,7 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
             waiting,
             stuck,
             /** The newest one, also when it is older than the 24 hours. */
-            lastReply: lastReplies.get(routeId) ?? null,
+            lastReply: replies.get(routeId) ?? null,
           };
         });
         const marked = new Set(
@@ -91,6 +93,8 @@ export async function findHomeTable(prisma: PrismaClient, accountId: string) {
           ...app,
           /** Also one from a sender that is off, which has no row. */
           hasStuck: stuck.some(({ appId }) => appId === app.id),
+          /** In these 24 hours, also from a sender that is off. */
+          hasFailedTry: failed.has(app.id),
           state: pausedByOwnerAt
             ? ("paused_by_owner" as const)
             : isFailing
