@@ -26,7 +26,7 @@ vi.mock("../dashboard/lib/account.ts", async () => {
   return {
     savePrisma: prisma,
     queue: openQueue(pool, "pgboss"),
-    getAccount: () => ({ id: login.accountId }),
+    getAccountToSave: () => ({ id: login.accountId }),
   };
 });
 // Next renews its pages only inside a request of its own.

@@ -7,7 +7,10 @@ const login = vi.hoisted(() => ({ accountId: "" }));
 // Clerk signs in only with its own servers. Everything after the sign-in is real.
 vi.mock("../dashboard/lib/account.ts", async () => {
   const { prisma } = await import("./event-path.ts");
-  return { savePrisma: prisma, getAccount: () => ({ id: login.accountId }) };
+  return {
+    savePrisma: prisma,
+    getAccountToSave: () => ({ id: login.accountId }),
+  };
 });
 // Next renews its pages only inside a request of its own.
 const { revalidatePath } = vi.hoisted(() => ({ revalidatePath: vi.fn() }));

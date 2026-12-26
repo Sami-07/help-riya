@@ -15,12 +15,12 @@ const schemas = schemasOf(databaseUrl);
 const pool = openPool(databaseUrl, {
   ...limits,
   max: 4,
-  // A large account's page can take all of them twice in a row, up to `query_timeout` each time.
-  connectionTimeoutMillis: 10_000,
+  // An app with five senders asks at least 20 questions at once: the 20th waits for four rounds of `query_timeout`.
+  connectionTimeoutMillis: 20_000,
 });
 attachDatabasePool(pool);
 export const prisma = createPrisma(pool, schemas.tables);
-// Saves have connections of their own, so that none waits for pages that are being read.
+// What an action or "Send" saves does not wait for pages. Only the question before a re-send does, to count the events.
 const savePool = openPool(databaseUrl, { ...limits, max: 2 });
 attachDatabasePool(savePool);
 export const savePrisma = createPrisma(savePool, schemas.tables);
@@ -40,16 +40,19 @@ const queuePool = openPool(databaseUrl, { ...limits, max: 1 });
 attachDatabasePool(queuePool);
 export const queue = openQueue(queuePool, schemas.queue);
 
-/** The account of whoever is signed in. A visitor who is not goes to sign-in. */
-export const getAccount = cache(async () => {
+async function openAccountWith(reader: typeof prisma) {
   const { userId } = await auth.protect();
-  // Every save asks for the account first.
-  return openAccount(savePrisma, userId, async () => {
+  return openAccount(reader, userId, async () => {
     const email = (await currentUser())?.primaryEmailAddress?.emailAddress;
     if (!email) throw new Error("The login has no email address");
     return email;
   });
-});
+}
+
+/** The account of whoever is signed in, for a page. A visitor who is not goes to sign-in. */
+export const getAccount = cache(() => openAccountWith(prisma));
+/** The same before a save, which must not wait for pages. */
+export const getAccountToSave = () => openAccountWith(savePrisma);
 
 export const getSendersAndApps = cache(async () =>
   findSendersAndApps(prisma, (await getAccount()).id),
