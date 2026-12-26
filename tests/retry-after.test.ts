@@ -825,7 +825,8 @@ test("the wait of a test app can be picked only while its switch is on Rate limi
     textOf(
       createElement(TestAppSwitch, { appId: "", position, waitSeconds: 180 }),
     );
-  const help = "The test app tells us to wait this long before we try again.";
+  const help =
+    "The test app refuses events for this long, then accepts them again by itself.";
   expect(show("rate_limited")).toContain(
     `${help} 90 seconds 3 minutes 10 minutes`,
   );
