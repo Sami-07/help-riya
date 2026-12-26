@@ -11,18 +11,21 @@ const newKeys = () => generateKeyPairSync("rsa", { modulusLength: 2048 });
 const keys = newKeys();
 
 // Plays the one address of Clerk that its code in the proxy asks here: the public keys that logins are signed with.
+let isClerkDown = false;
 const clerk = await serve(() =>
   Promise.resolve(
-    Response.json({
-      keys: [
-        {
-          ...keys.publicKey.export({ format: "jwk" }),
-          kid: KEY_ID,
-          alg: "RS256",
-          use: "sig",
-        },
-      ],
-    }),
+    isClerkDown
+      ? Response.json({ errors: [] }, { status: 500 })
+      : Response.json({
+          keys: [
+            {
+              ...keys.publicKey.export({ format: "jwk" }),
+              kid: KEY_ID,
+              alg: "RS256",
+              use: "sig",
+            },
+          ],
+        }),
   ),
 );
 afterAll(() => clerk.close());
@@ -38,11 +41,11 @@ const { default: proxy } = await vi.importActual<{
 }>("../dashboard/proxy.ts");
 
 /** The cookies of a browser whose short token was made this many seconds ago. Clerk makes each for 60 seconds. */
-function login(secondsAgo: number, { privateKey } = keys) {
+function login(secondsAgo: number, { privateKey } = keys, kid = KEY_ID) {
   const madeAt = Math.floor(Date.now() / 1000) - secondsAgo;
   const token = [
     // The kind of token, as Clerk marks the one of a login.
-    { alg: "RS256", cat: "cl_B7d4PD111AAA", kid: KEY_ID, typ: "JWT" },
+    { alg: "RS256", cat: "cl_B7d4PD111AAA", kid, typ: "JWT" },
     {
       azp: SITE,
       exp: madeAt + 60,
@@ -68,6 +71,8 @@ const BETWEEN_COOKIES = () =>
   login(5).replace("__clerk_db_jwt=dvb_played; ", "");
 const SIGNED_OUT = () => "__clerk_db_jwt=dvb_played; __client_uat=0";
 const FORGED = () => login(5, newKeys());
+/** Its key is not among those the proxy has loaded, so the proxy asks Clerk for it. */
+const UNKNOWN_KEY = () => login(5, keys, "ins_other");
 
 const FULL_LOAD = {
   Accept: "text/html,*/*;q=0.8",
@@ -75,6 +80,12 @@ const FULL_LOAD = {
 };
 const REFRESH = { Accept: "*/*", "Sec-Fetch-Dest": "empty" };
 const CLICK = { ...REFRESH, "Next-Url": "/" };
+/** What the sign-in form asks for when the browser still has a login. */
+const SENT_ON = {
+  ...REFRESH,
+  "Next-Url": "/sign-in",
+  Referer: `${SITE}/sign-in?redirect_url=${encodeURIComponent(`${SITE}/events`)}`,
+};
 
 async function ask(
   path: string,
@@ -127,12 +138,43 @@ test.each([
   },
 );
 
-test("a click of a visitor ends on the sign-in page", async () => {
-  expect(await ask("/events", CLICK, SIGNED_OUT())).toEqual(
-    LEADS_TO_A_FULL_LOAD,
-  );
-  const { goesTo } = await ask("/events", FULL_LOAD, SIGNED_OUT());
-  expect(goesTo?.pathname).toBe("/sign-in");
+const toSignIn = async (headers: Record<string, string>, cookie: string) => {
+  const { status, goesTo } = await ask("/events", headers, cookie);
+  return { status, goesTo: goesTo?.pathname };
+};
+const SIGN_IN = { status: 307, goesTo: "/sign-in" };
+
+test.each([
+  ["a visitor", SIGNED_OUT],
+  ["a forged login", FORGED],
+])("a click of %s goes to sign-in at once", async (_, cookieOf) => {
+  expect(await toSignIn(CLICK, cookieOf())).toEqual(SIGN_IN);
+});
+
+// The sign-in form sends a login that the browser still has back to the dashboard. A full load there would lead to sign-in again, without end.
+test("a login that cannot be checked while Clerk is down stays on the sign-in page", async () => {
+  isClerkDown = true;
+  try {
+    const cookie = UNKNOWN_KEY();
+    expect(await toSignIn(CLICK, cookie)).toEqual(SIGN_IN);
+    expect(await toSignIn(FULL_LOAD, cookie)).toEqual(SIGN_IN);
+    expect(await toSignIn(SENT_ON, cookie)).toEqual(SIGN_IN);
+  } finally {
+    isClerkDown = false;
+  }
+  // Clerk asks for its keys several times, with waits, before it gives up.
+}, 40_000);
+
+test.each([
+  ["signed with an unknown key", UNKNOWN_KEY],
+  ["that is still expired after it was renewed", EXPIRED],
+])("a login %s stays on the sign-in page", async (_, cookieOf) => {
+  const cookie = cookieOf();
+  // Clerk counts in this cookie how often it tried to renew the token, and gives up after 3.
+  expect(
+    await toSignIn(FULL_LOAD, `${cookie}; __clerk_redirect_count=3`),
+  ).toEqual(SIGN_IN);
+  expect(await toSignIn(SENT_ON, cookie)).toEqual(SIGN_IN);
 });
 
 test.each(PAGES)("%s sends a visitor to sign-in", async (page) => {
