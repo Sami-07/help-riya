@@ -1,7 +1,7 @@
 import { SampleEvent } from "database/client";
 import { sendSamples } from "database/test-batch";
 import { z } from "zod";
-import { getAccount, prisma } from "@/lib/account";
+import { getAccount, savePrisma } from "@/lib/account";
 import { getReceiverUrl } from "@/lib/receiver-url";
 
 const press = z.object({
@@ -19,7 +19,12 @@ export async function POST(request: Request) {
   const { id: accountId } = await getAccount();
   const { success, data } = press.safeParse(await request.json());
   if (!success) return new Response(null, { status: 400 });
-  const batch = await sendSamples(prisma, getReceiverUrl(), accountId, data);
+  const batch = await sendSamples(
+    savePrisma,
+    getReceiverUrl(),
+    accountId,
+    data,
+  );
   return new Response(null, { status: batch ? 204 : 409 });
 }
 

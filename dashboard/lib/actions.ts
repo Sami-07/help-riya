@@ -12,7 +12,7 @@ import * as testApp from "database/test-app";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
-import { getAccount, prisma, prismaFor, queue } from "./account";
+import { getAccount, prismaFor, queue, savePrisma as prisma } from "./account";
 import { getReceiverUrl } from "./receiver-url";
 
 const name = z

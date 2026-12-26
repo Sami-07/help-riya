@@ -16,7 +16,11 @@ export type {
 export { SampleEvent } from "./generated/client.ts";
 
 export function createPrisma(pool: pg.Pool, schema = "public") {
-  return new PrismaClient({ adapter: new PrismaPg(pool, { schema }) });
+  return new PrismaClient({
+    adapter: new PrismaPg(pool, { schema }),
+    // With Prisma's own 2 seconds a save fails while the saves before it wait for a lock.
+    transactionOptions: { maxWait: 5_000 },
+  });
 }
 
 /** Where our tables and pg-boss's are. `schema=` in the URL moves both, as it does for Prisma's command line. */
