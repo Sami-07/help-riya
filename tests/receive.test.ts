@@ -1,7 +1,12 @@
 import { exec } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { Agent, request as httpRequest, type IncomingMessage } from "node:http";
+import {
+  Agent,
+  type ClientRequest,
+  request as httpRequest,
+  type IncomingMessage,
+} from "node:http";
 import { connect, createServer, type Socket } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -43,6 +48,11 @@ const post = (
   body: string | Uint8Array<ArrayBuffer>,
   headers: Record<string, string> = {},
 ) => fetch(served.url + path, { method: "POST", body, headers });
+
+const answerTo = (upload: ClientRequest) =>
+  new Promise<IncomingMessage>((resolve, reject) => {
+    upload.on("response", resolve).on("error", reject);
+  });
 
 const eventsOf = (senderId: string) =>
   prisma.event.findMany({
@@ -232,15 +242,75 @@ test("a body that is not JSON, an event with no email and a repeated event are e
   ).toHaveLength(4);
 });
 
-test("the largest body that Vercel lets through is saved whole and in time", async () => {
+test.each([
+  ["one byte under", 4_499_999],
+  ["exactly at", 4_500_000],
+])("a body %s the limit is saved whole and in time", async (_where, bytes) => {
   const { sender } = await newRoute("other");
   // Random, because it is the most work for the search's index.
-  const body = randomBytes(3_375_000).toString("base64");
-  expect(body).toHaveLength(4_500_000);
+  const body = randomBytes(3_375_000).toString("base64").slice(0, bytes);
+  expect(body).toHaveLength(bytes);
   expect((await post(`/other/${sender.token}`, body)).status).toBe(200);
   const [event] = await eventsOf(sender.id);
   expect(event && Buffer.from(event.body).equals(Buffer.from(body))).toBe(true);
+  expect(event?.deliveries).toHaveLength(1);
 });
+
+test("a body one byte over the limit is refused with a 413 and nothing of it is saved", async () => {
+  const { sender } = await newRoute("other");
+  const before = await countRows();
+  const answer = await post(
+    `/other/${sender.token}`,
+    new Uint8Array(4_500_001),
+  );
+  expect([answer.status, await answer.text()]).toEqual([
+    413,
+    "This event is larger than 4.5 MB and was not saved.",
+  ]);
+  expect(await countRows()).toEqual(before);
+});
+
+test("a body that is said to be over the limit is refused before it arrives", async () => {
+  const { sender } = await newRoute("other");
+  const before = await countRows();
+  const upload = httpRequest(`${served.url}/other/${sender.token}`, {
+    method: "POST",
+    headers: { "Content-Length": 4_500_001 },
+  });
+  upload.flushHeaders();
+  const answer = await answerTo(upload);
+  upload.on("error", () => undefined).destroy();
+  expect(answer.statusCode).toBe(413);
+  expect(await countRows()).toEqual(before);
+});
+
+test.each([
+  ["no Content-Length", undefined],
+  ["a Content-Length that is not true", "2"],
+])(
+  "a body over the limit with %s is refused while it still arrives",
+  async (_which, claimed) => {
+    const { sender } = await newRoute("other");
+    const before = await countRows();
+    const host = await serve((request) => {
+      // Node itself cuts a body off at its Content-Length, so a false one can only come from the host.
+      if (claimed) request.headers.set("Content-Length", claimed);
+      return receiver.fetch(request);
+    });
+    try {
+      const upload = httpRequest(`${host.url}/other/${sender.token}`, {
+        method: "POST",
+      });
+      upload.write(Buffer.alloc(4_500_001));
+      const answer = await answerTo(upload);
+      upload.on("error", () => undefined).destroy();
+      expect(answer.statusCode).toBe(413);
+      expect(await countRows()).toEqual(before);
+    } finally {
+      await host.close();
+    }
+  },
+);
 
 test("an event whose sender's ID is very long is saved", async () => {
   const { sender } = await newRoute();
@@ -454,11 +524,8 @@ test("a body that arrives too slowly is answered with a 503 in under 5 seconds a
     headers: { "Content-Length": 2 },
   });
   const startedAt = performance.now();
-  const answered = new Promise<IncomingMessage>((resolve, reject) => {
-    upload.on("response", resolve).on("error", reject);
-  });
   upload.write("{");
-  const answer = await answered;
+  const answer = await answerTo(upload);
   expect(answer.statusCode).toBe(503);
   expect(performance.now() - startedAt).toBeLessThan(5_000);
 
@@ -496,22 +563,56 @@ test("Vercel is asked to keep the function alive until a save that was given up 
 test("a request with a large body that is refused does not break the next one on the same connection", async () => {
   const { sender } = await newRoute();
   const agent = new Agent({ keepAlive: true, maxSockets: 1 });
-  const send = (method: string, body: Buffer) =>
-    new Promise<number | undefined>((resolve, reject) => {
-      httpRequest(
-        `${served.url}/stripe/${sender.token}`,
-        { method, agent },
-        (answer) =>
-          answer.resume().on("end", () => {
-            resolve(answer.statusCode);
-          }),
-      )
-        .on("error", reject)
-        .end(body);
+  const ports = new Set<number | undefined>();
+  const send = async (method: string, body: Buffer, headers = {}) => {
+    const upload = httpRequest(`${served.url}/stripe/${sender.token}`, {
+      method,
+      agent,
+      headers,
     });
+    upload.end(body);
+    const answer = await answerTo(upload);
+    ports.add(answer.socket.localPort);
+    await once(answer.resume(), "end");
+    return answer.statusCode;
+  };
   expect(await send("PUT", Buffer.alloc(1_000_000))).toBe(405);
   expect(await send("POST", Buffer.from("{}"))).toBe(200);
+  expect(await send("POST", Buffer.alloc(12_000_000))).toBe(413);
+  expect(await send("POST", Buffer.from("{}"))).toBe(200);
+  const inChunks = { "Transfer-Encoding": "chunked" };
+  expect(await send("POST", Buffer.alloc(12_000_000), inChunks)).toBe(413);
+  expect(await send("POST", Buffer.from("{}"))).toBe(200);
+  expect(ports.size).toBe(1);
   agent.destroy();
+});
+
+test("a body that passes the limit only after the 503 does not break the next request on the same connection", async () => {
+  const { sender } = await newRoute();
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  const start = () =>
+    httpRequest(`${served.url}/stripe/${sender.token}`, {
+      method: "POST",
+      agent,
+    });
+  try {
+    const slow = start();
+    slow.write("{");
+    const late = await answerTo(slow);
+    expect(late.statusCode).toBe(503);
+    const port = late.socket.localPort;
+    late.resume();
+    slow.end(Buffer.alloc(12_000_000));
+
+    const next = start();
+    next.end("{}");
+    const answer = await answerTo(next);
+    expect(answer.statusCode).toBe(200);
+    expect(answer.socket.localPort).toBe(port);
+  } finally {
+    agent.destroy();
+  }
+  expect(await eventsOf(sender.id)).toMatchObject([{ bodyText: "{}" }]);
 });
 
 test.each([
