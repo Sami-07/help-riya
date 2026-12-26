@@ -4,6 +4,8 @@ const FORWARDED = [
   "x-forwarded-host",
   "x-forwarded-proto",
   "x-real-ip",
+  // Not on that page. Seen on a live event whose sender did not send it.
+  "x-invocation-id",
 ];
 
 /** Ours, on each request of the Send button: the test batch that the sample event belongs to. */
