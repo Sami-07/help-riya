@@ -14,9 +14,17 @@ Without a tool, Riya depends on each sender's own rules. Stripe retries for up t
 
 Hookdeck, Svix Ingest and Convoy save events and retry them. I tested Hookdeck on its default settings with a simulated 20-minute outage. It counts tries per event, so 9 of 31 events ran out of tries before the app came back and stayed failed until I pressed a button. It sent three emails in the first minute, then none when events got stuck or the outage ended. I only read the docs for Svix Ingest and Convoy.
 
-Catchup watches the app instead. After 3 failures in a row from one sender, it holds that sender's events for the app and checks the app regularly, for up to 3 days. When one event gets through, it sends the rest by itself.
+Catchup watches the app instead of counting tries per event. So during an outage events wait, and they don't run out of tries.
 
-By default, Riya hears about an outage only if the app is still failing after 30 minutes. She gets one email then, and another when it works again. If one event keeps failing while others get through, Catchup stops after 5 tries and tells her.
+## A short outage fixes itself
+
+Riya should not have to do anything after 20 minutes of downtime. Catchup saves every event before it tells the sender "received", so nothing is lost while her server is down.
+
+A delivery that fails is tried again after 10 seconds, then 1 minute, 5 minutes and 30 minutes. After 3 failures in a row from one sender, Catchup stops sending that sender's events to the app and holds them. It checks the app once a minute at first, for up to 3 days. When one event gets through, it sends the rest by itself, oldest first.
+
+So after last night, the customer's payment would have reached her server about a minute after it came back. Riya would open the dashboard to "Nothing needs you." and one line saying how many events waited and that all of them were delivered.
+
+By default, she hears about an outage only if the app is still failing after 30 minutes. She gets one email then, and another when it works again. If one event keeps failing while others get through, Catchup stops after 5 tries and tells her.
 
 ## What I added
 
@@ -39,6 +47,8 @@ The first AI-made version looked generic. It had the default font and greys, and
 
 ## What I would build next
 
-I would ask Stripe and GitHub for their own list of events and compare it with what Catchup saved. This closes a real gap: if Catchup itself is down when GitHub sends an event, GitHub does not try again. It worked if every missing event we find gets delivered without Riya doing anything.
+One gap is left. If Catchup itself is down when a sender calls, it can't save the event. Stripe and Shopify send it again later, but GitHub never does, so that event is lost.
 
-For the whole product, I would track the share of outages that end with every event delivered and no button pressed.
+Stripe and GitHub each keep their own list of what they sent, Stripe for 30 days and GitHub for 3. Next I would have Catchup read those lists, find every event it never saved, and fetch it. Riya would connect each account once with a read-only key.
+
+I would know it worked by a test. Take the receiver offline, send 10 GitHub events, bring it back, and see all 10 saved and delivered without anyone pressing a button.
