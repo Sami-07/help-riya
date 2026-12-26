@@ -47,15 +47,9 @@ export const tellResume = ({ state, held }: App) =>
       : "Resume";
 
 /** What the buttons of a failing app do. */
-export function tellButtons(app: App) {
-  const failing = app.routes.filter(({ state }) => state === "paused");
-  return [
-    `Try now sends one waiting event${failing.length > 1 ? " from each failing sender" : ""} to see if the app works again.`,
-    "Send all sends every waiting event now.",
-    !hasStoppedTrying(app) && "Pause stops the checks until you resume.",
-  ]
-    .filter(Boolean)
-    .join(" ");
+export function tellButtons({ routes }: App) {
+  const failing = routes.filter(({ state }) => state === "paused");
+  return `Try now sends one waiting event${failing.length > 1 ? " from each failing sender" : ""} to see if the app works again. Send all sends every waiting event now. Pause stops everything we send to this app until you resume.`;
 }
 
 /** How many of its stuck events can be re-sent. The app gets nothing from a sender that is off. */
