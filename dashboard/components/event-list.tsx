@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/table";
 import { countTicked } from "@/lib/actions";
 import { count } from "@/lib/count";
+import { opensRow } from "@/lib/opens-row";
 import {
   countRows,
   firstTarget,
@@ -53,14 +54,14 @@ const EVERY_APP = "every app";
 const NONE: Ticks<Row> = { isAll: false, rows: [] };
 
 /** Presses the row's link. One stretched over the row would lie over the whole table in Safari before its 2026 fix. */
-function openRow({ target, currentTarget }: MouseEvent<HTMLElement>) {
+function openRow(click: MouseEvent<HTMLElement>) {
+  const { target, currentTarget, ctrlKey, metaKey, shiftKey } = click;
   const isOnControl =
     target instanceof Element &&
-    target.closest("a, button, input, [role=checkbox]");
-  if (isOnControl) return;
-  // She has just marked text in the row by dragging.
-  if (getSelection()?.isCollapsed === false) return;
-  currentTarget.querySelector("a")?.click();
+    target.closest("a, button, input, [role=checkbox]") !== null;
+  const hasMarkedText = getSelection()?.isCollapsed === false;
+  if (opensRow({ isOnControl, hasMarkedText, ctrlKey, metaKey, shiftKey }))
+    currentTarget.querySelector("a")?.click();
 }
 
 /** On a phone each row stacks: the status words, then the event, then its facts. */

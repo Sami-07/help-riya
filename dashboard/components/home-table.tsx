@@ -201,6 +201,7 @@ function AppRows({ app, status, day }: { app: App; status: Status; day: Day }) {
           {status === "Working" &&
             !app.since &&
             !app.hasFailedTry &&
+            !app.hasStuck &&
             ". No failed delivery in the last 24 hours"}
         </span>
         {app.kind === "test_app" && (

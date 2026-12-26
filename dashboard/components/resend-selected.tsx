@@ -95,7 +95,7 @@ export function ResendSelected({
         if (typeof answer === "string") setProblem(answer);
         else {
           setQuestion(answer);
-          if (!alwaysAsks && goesWithoutQuestion(ticked, answer.apps))
+          if (goesWithoutQuestion(ticked, answer.apps, alwaysAsks))
             send(answer.id, 1);
           else setIsOpen(true);
         }

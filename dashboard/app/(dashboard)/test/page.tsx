@@ -41,8 +41,8 @@ export default keepLastGood(async function TestPage() {
       <h1 className="sr-only">Test</h1>
       <p className="text-muted-foreground">
         Try Catchup without setting anything up. A sender plays a service like
-        Stripe. A test app plays your own server: it gets every event, and you
-        choose how it answers.
+        Stripe. A test app plays your own server: it receives the events, and
+        you choose how it answers.
       </p>
       {first ? (
         <section className="max-w-xl space-y-4">

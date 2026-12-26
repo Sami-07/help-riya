@@ -94,6 +94,7 @@ export function OutagePanel({
               filters: { state: "stuck", appId: app.id },
               eventIds: resendable,
             }}
+            alwaysAsks
             size="default"
           >
             Re-send {resendable.length.toLocaleString("en-IN")} stuck

@@ -63,11 +63,15 @@ export const firstTarget = (
   apps: { id: string }[],
 ) => filters.appId ?? outageAppId ?? apps[0]?.id ?? "";
 
-/** One event to one app goes out at once. With more ticked, the question tells about the ones that are left out. */
+/**
+ * One event to one app goes out at once, unless its button always asks. With more ticked, the question tells about the
+ * ones that are left out.
+ */
 export const goesWithoutQuestion = (
   ticked: number,
   apps: { count: number }[],
-) => ticked === 1 && apps.length === 1 && apps[0]?.count === 1;
+  alwaysAsks = false,
+) => !alwaysAsks && ticked === 1 && apps.length === 1 && apps[0]?.count === 1;
 
 const list = new Intl.ListFormat("en-GB");
 
