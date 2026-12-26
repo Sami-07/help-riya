@@ -124,7 +124,7 @@ One main agent ran the whole build and never wrote code itself. It started a bui
 
 ## What I disagree with in Paxel's report
 
-The report is in `paxel-report.pdf`. I disagree with two things in it.
+The report is in `paxel-report.pdf` and online at https://paxel.ycombinator.com/results/saaqtssf. I disagree with two things in it.
 
 **It says none of my decisions had a good result.** The report found 61 decisions and says the tracked positive outcomes were 0 of 61. That can't be right. For example, I chose pg-boss over a hand-written queue and the prototype passed all 12 cases (section 4), and the fix to the retry rule (section 2) is in the product. I think the tool could not link my decisions to their results. The report itself says not to lean on these numbers: "the concrete corrections are stronger evidence than those outcome labels".
 
