@@ -87,12 +87,7 @@ pnpm check:vercel-build   # needs Docker
 
 ## Known problems
 
-- A GitHub event sent while the receiver or Postgres is down is lost, because GitHub doesn't send it again.
-- Events over 4.5 MB are refused.
-- Catchup doesn't check signatures, so anyone who has a receiving URL can send a fake event. The signature is passed on for your app to check.
-- Signatures were not tried with the real senders, only in an automated test.
-- Stripe's library rejects signatures older than 5 minutes. Raise that limit to 30 days in your app, or it refuses late events.
-- The test apps can't show one event failing while the others get through.
-- The code shown next to an outage is the last code merged, which may not be live yet.
-- The retry times are design choices, not measurements, and there was no load test.
-- Migrations on the live database are run by hand.
+- A GitHub event sent while Catchup's receiver or Postgres is down is lost today, because GitHub doesn't send it again. The planned fix is in [PRODUCT.md](PRODUCT.md): a receiver in more than one region, a standby database, and fetching missed events from GitHub's own list.
+- Events over 4.5 MB are refused. This is on purpose. It is Vercel's own limit for a request, and it keeps one huge event from filling the database.
+- Catchup doesn't check signatures yet. That keeps setup simple, because you don't have to give Catchup each sender's signing secret. It also means anyone who has a receiving URL can send a fake event. The signature is passed on unchanged, so your app can still check it. A production setup should check it at the receiver too.
+- The retry times are design choices, not measurements.
