@@ -1,6 +1,6 @@
 # Architecture
 
-Catchup sits between the services that send webhooks (Stripe, Shopify, GitHub) and the apps that need them. The **receiver**, a small Vercel function, saves each event in Postgres before it answers "received". The **worker**, one Node process on Railway, delivers it to each app. Events are still saved while the worker is down.
+Catchup sits between the services that send webhooks (Stripe, Shopify, GitHub) and the apps that need them, such as Riya's server. It is two programs. The **receiver**, a small Vercel function, takes each webhook and saves it in Postgres before it answers "received". The **worker**, one Node process on Railway, delivers the saved event to each app. Events are still saved while the worker is down.
 
 ## An event's path
 
@@ -27,7 +27,7 @@ A 2xx reply within 10 seconds means delivered. Anything else is retried with bac
 
 When an app answers 429 or 503 with a `Retry-After` header, the next try waits as long as the app asked, if that is longer than the usual wait and up to 30 minutes. After a 429 the pages say "Rate limited".
 
-If 3 tries in a row fail from one sender to one app, a circuit breaker pauses that route and holds its events. The worker keeps checking with one held event at a time, once a minute at first, for up to 3 days. When one gets through, all the others go out, oldest first.
+If 3 tries in a row fail from one sender to one app, Catchup stops sending on that route and holds its events. The worker keeps checking with one held event at a time, once a minute at first, for up to 3 days. When one gets through, all the others go out, oldest first.
 
 ## Data model
 
@@ -43,11 +43,11 @@ If 3 tries in a row fail from one sender to one app, a circuit breaker pauses th
 
 Every sender, app and event belongs to one `Account`.
 
-## What happens if it crashes in the middle of a delivery?
+## What happens if Catchup crashes in the middle of a delivery?
 
-If the receiver crashes before the commit, the transaction rolls back and the sender gets no 200. Stripe and Shopify then send the event again. GitHub doesn't, so that event is lost.
+If Catchup's receiver crashes before the commit, the transaction rolls back and the sender gets no 200. Stripe and Shopify then send the event again. GitHub doesn't, so that event is lost.
 
-If the worker crashes after sending, the try is already saved as started. pg-boss gives the job out again after 20 seconds, and the event is sent again. The lost try uses up one of the 5, so an event that crashes the worker can't loop forever.
+If Catchup's worker crashes after sending to the app, the try is already saved as started. pg-boss gives the job out again after 20 seconds, and the event is sent again. The lost try uses up one of the 5, so an event that crashes the worker can't loop forever.
 
 On a deploy the worker finishes its open requests before it stops (graceful shutdown). I redeployed it twice on the live site while 100 events were going to two slow apps, and each app got every event exactly once.
 
@@ -61,14 +61,16 @@ So the app's handler has to be idempotent. Its developer should save each event'
 
 The worker opens at most 3 requests to one app (a bulkhead) and 33 in total. An app with 100 events waiting still takes only 3 places, and the queue skips past it to the next app. An app that keeps failing is paused, which frees its places. No transaction is open while the worker waits for a reply.
 
-The limit of this is 11 slow apps at the same moment. They fill all 33 places, and a healthy app has to wait.
+The limit of this is 11 slow apps at the same moment. They fill all 33 places, and a healthy app has to wait. The fix is to raise the total. A request that waits for a reply costs the worker very little, so 33 is a cautious number. Past one worker I would run several, as described below.
 
 ## What breaks first at 100 times the traffic?
 
 I planned for 100 events in 10 seconds, so 100 times that is about 1,000 a second. There was no load test, so the numbers below are arithmetic.
 
 1. **The worker falls behind.** If apps answer in 200 ms, 33 open requests deliver at most 165 events a second. Accepted events are safe but arrive late. I would raise the limits and run several workers. The limit per app is counted in the worker's memory today, so that count has to move into Postgres first.
-2. **Database connections run out.** The receiver, dashboard and test app share 15. A save that can't finish in 4.5 seconds is answered with a 503, and the sender has to send again. I would move to a larger database.
+2. **Database connections run out.** The receiver, dashboard and test app share 15. A save that can't finish in 4.5 seconds is answered with a 503, and the sender has to send again. I would first share each connection between requests (transaction pooling) and save several events in one transaction. A larger database comes after that.
 3. **Storage fills up.** Events are never deleted, and the current plan holds 500 MB. I would move old events to cheaper storage.
 
 I would not start with Kafka. Every delivery needs its own state, retry time and history, and those rows would still live in Postgres. Kafka becomes worth adding when a load test shows that Postgres itself is the limit, or when events must still be accepted while Postgres is down.
+
+Kafka would sit right behind the receiver. The receiver appends each event to a Kafka topic and answers 200 once Kafka confirms. A consumer then copies the events into Postgres, and the worker delivers them as it does today. Accepting an event becomes an append to a log, which is faster than an insert and still works while Postgres is down. The cost is a delay before an event shows in the dashboard, and one more system to run.
