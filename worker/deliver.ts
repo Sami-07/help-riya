@@ -142,7 +142,9 @@ async function startNormal(
   const isOff = isOffFor(route, open?.startedAt);
   // A first try goes out at once: it is how we learn that the app is back.
   const askedToWaitUntil =
-    triesLeft < rules.triesPerDelivery ? waitsUntil(route) : null;
+    triesLeft < rules.triesPerDelivery
+      ? await retryWaitsUntil(tx, route, deliveryId, triesLeft, notSent?.id)
+      : null;
   const goesOut =
     !isOff && !isPaused && triesLeft > 0 && askedToWaitUntil === null;
   if (open && !(notSent && goesOut))
@@ -196,6 +198,31 @@ async function startNormal(
     { ...delivery, triesLeft: triesLeft - 1 },
     notSent?.id,
   );
+}
+
+/** Other events can move the time of the route on and on, so a next try is put off only so long after it was due. */
+async function retryWaitsUntil(
+  tx: Prisma.TransactionClient,
+  route: Route,
+  deliveryId: string,
+  triesLeft: number,
+  notSentId?: string,
+) {
+  const askedToWaitUntil = waitsUntil(route);
+  if (!askedToWaitUntil) return null;
+  const last = await tx.try.findFirstOrThrow({
+    where: { deliveryId, id: { not: notSentId } },
+    orderBy: { startedAt: "desc" },
+    select: { startedAt: true, finishedAt: true },
+  });
+  const { secondsBetweenTries } = rules;
+  const usualWait =
+    secondsBetweenTries[secondsBetweenTries.length - triesLeft] ?? 0;
+  const latest =
+    Number(last.finishedAt ?? last.startedAt) +
+    (usualWait + Math.max(...secondsBetweenTries)) * 1000;
+  if (latest <= Date.now()) return null;
+  return new Date(Math.min(latest, askedToWaitUntil.getTime()));
 }
 
 async function startRouteStep(

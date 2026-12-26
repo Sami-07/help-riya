@@ -93,13 +93,15 @@ export async function catchUp(
   route: Route,
   after: number,
 ) {
-  // One that was never tried and still has its job keeps that job. One that is on its way is left as it is.
+  // One that was never tried keeps its job, unless that waits for a time the app asked for. One that is on its way is
+  // left as it is.
+  const now = new Date();
   const held = await tx.$queryRaw<
     { id: string; number: number; jobId: string; oldJobId: string | null }[]
   >`
     with held as (
       select id, "jobId" as "oldJobId",
-        case when "triesLeft" = ${rules.triesPerDelivery} then "jobId" end as "keptJobId"
+        case when "triesLeft" = ${rules.triesPerDelivery} and "nextTryAt" <= ${now} then "jobId" end as "keptJobId"
       from "Delivery" delivery
       where "routeId" = ${route.id}::uuid and state = 'waiting' and number > ${after} and number <= ${route.heldUpTo ?? 0}
         and not exists (select from "Try" where "deliveryId" = delivery.id and outcome is null)
@@ -108,7 +110,7 @@ export async function catchUp(
     )
     update "Delivery" delivery
     set "jobId" = coalesce("keptJobId", gen_random_uuid()), "triesLeft" = ${rules.triesPerDelivery},
-      "nextTryAt" = ${new Date()},
+      "nextTryAt" = ${now},
       -- One that was re-sent after the pause ended was not held, however old it is.
       "outageId" = case when "resentAt"[cardinality("resentAt")] > ${route.pauseEndedAt} then "outageId"
         else coalesce(${route.outageId}::uuid, "outageId") end
