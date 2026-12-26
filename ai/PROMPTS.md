@@ -134,6 +134,10 @@ I disagree with two things in the report.
 
 **It calls me a night owl.** The report says "57% of commits between 10pm-2am". Only 11 of my 57 commits (19%) fall in that window in India time, which is where I work. Paxel's 57% matches 4 of the 7 commits I pushed directly, so it looks like it skipped the 50 that were merged through pull requests.
 
+## Hours spent
+
+Around 20 of my own time. Around 8 on research and planning the product, and around 12 on directing the build, reviewing and testing. Paxel shows 40 hours. I think it counts the whole time the sessions were running, which includes the agents building on their own and four waits on Claude rate limits.
+
 ## What is in `/ai/sessions`
 
 - **27 session files.** These are all the sessions I had while building this project, from 2026-12-23 to 2026-12-26, copied from `~/.claude/projects/`.
