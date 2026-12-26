@@ -23,7 +23,7 @@ vi.mock("next/navigation", async (importActual) => ({
   useSearchParams: () => new URLSearchParams(),
 }));
 
-test("the page arrives with the account's avatar, email and Sign out button below the menu, and only the logo above it", async () => {
+test("the page arrives with the account below the menu on a wide screen, and as an avatar beside the logo on a phone", async () => {
   const page = await DashboardLayout({ children: "The page" });
   const html = await new Response(
     await renderToReadableStream(createElement("div", null, page)),
@@ -31,16 +31,24 @@ test("the page arrives with the account's avatar, email and Sign out button belo
   const menu = /<aside.*<\/aside>/s.exec(html)?.[0] ?? "";
   const [top = "", rest = ""] = menu.split(/(?=<nav)/);
   const [, below = ""] = rest.split("</nav>");
+  const classesOf = (tag = "") =>
+    /class="([^"]*)"/.exec(tag)?.[1]?.split(" ") ?? [];
 
   expect(top).toContain('aria-label="Catchup"');
-  expect(top).not.toContain("<button");
-  expect(top).not.toContain('data-slot="avatar"');
+  expect(top.match(/<button/g)).toHaveLength(1);
+  const [avatar = "", avatarButton] =
+    /(<button[^>]*aria-label="Account"[^>]*>).*<\/button>/s.exec(top) ?? [];
+  expect(avatarButton).toContain('aria-haspopup="menu"');
+  expect(classesOf(avatarButton)).toContain("md:hidden");
+  expect(avatar.replace(/<[^>]+>/g, "")).toBe("R");
+
+  expect(classesOf(below)).toEqual(
+    expect.arrayContaining(["hidden", "md:flex"]),
+  );
   expect(below).toContain('data-slot="avatar"');
-  expect(below).not.toContain("aria-haspopup");
+  expect(below.match(/(?<=>)[^<]+/g)).toEqual(["R", "riya@shop.in"]);
   expect(below.match(/<button/g)).toHaveLength(1);
-  expect(below.match(/(?<=>)[^<]+/g)).toEqual([
-    "R",
-    "riya@shop.in",
-    "Sign out",
-  ]);
+  const [icon] =
+    /<button[^>]*aria-label="Sign out menu"[^>]*>/.exec(below) ?? [];
+  expect(icon).toContain('aria-haspopup="menu"');
 });
