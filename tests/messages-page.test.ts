@@ -153,6 +153,20 @@ test("each message is a short row that opens the whole email, and one line above
   expect(text).not.toContain(LIMIT_REACHED);
 }, 30_000);
 
+test("the message about an app that answers 429 says Rate limited", async () => {
+  const owner = await openAccount();
+  for (const app of apps.all())
+    app.answer = () =>
+      app.switch === "failing" ? { status: 429 } : { status: 200 };
+  await owner.fails();
+  const [message] = (await openPage(owner.failingAt)).rows;
+  expect(message?.short).toMatch(
+    /^Rate limited.*Orders app is rate limited\. 1 event is waiting/,
+  );
+  expect(message?.short).not.toContain("Failing");
+  await owner.worksAgain();
+}, 30_000);
+
 test("when only some were not emailed, those rows say so, the reason is in the message, and the limit has its banner", async () => {
   const owner = await openAccount();
   rules.emailsPerAccount = 1;
