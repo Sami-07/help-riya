@@ -9,7 +9,8 @@
     "./*": "./*.ts"
   },
   "scripts": {
-    "dev": "node --env-file=../.env.development dev.ts"
+    "dev": "node --env-file=../.env.development dev.ts",
+    "build": "pnpm --filter database exec prisma generate"
   },
   "dependencies": {
     "@vercel/functions": "4.0.8",
