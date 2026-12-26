@@ -160,7 +160,8 @@ const STILL_PAUSED = " and it is still paused";
 
 /** The paragraphs that ask the owner to do something, as the worker writes them. The other kinds ask in their first one. */
 const TO_DO = [
-  /^We have stopped trying .+\. (Its|Their) events are saved\. Press Resume when the app is fixed\.$/,
+  // Messages from before the button said "Send all" say "Resume".
+  /^We have stopped trying .+\. (Its|Their) events are saved\. Press (Send all|Resume) when the app is fixed\.$/,
   /^(The|Each) stuck event failed \d+ times and we stopped trying\. Re-send (it|them) in Catchup when the app is ready\.$/,
   /^The (event is|events are) saved\. Re-send (it|them) in Catchup when the app is ready\.$/,
 ];
