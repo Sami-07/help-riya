@@ -53,4 +53,4 @@ One gap is left. If Catchup itself is down when a sender calls, it can't save th
 
 Stripe and GitHub each keep their own list of what they sent, Stripe for 30 days and GitHub for 3. Next I would have Catchup read those lists, find every event it never saved, and fetch it. Riya would connect each account once with a read-only key.
 
-To check that it works, I would switch Catchup off, have GitHub send 10 events, and switch Catchup back on. It works if all 10 events then show up in Catchup and reach Riya's app, without anyone pressing a button.
+To check that it works, I would switch Catchup off, have GitHub send 10 events, and switch Catchup back on. GitHub will not send them again, so Catchup has to find them in GitHub's list and fetch them itself. It works if all 10 then reach Riya's app without anyone pressing a button.
