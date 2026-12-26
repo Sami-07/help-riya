@@ -1,7 +1,6 @@
 import { findEventPanel } from "database/event-panel";
 import {
   countEventsByState,
-  endOfSearch,
   findEvents,
   findNewerAndOlder,
   findPlace,
@@ -79,15 +78,14 @@ export default async function EventsPage({ searchParams }: Props) {
 }
 
 async function readList(address: EventsAddress) {
-  const searchUntil = endOfSearch();
   const { id: accountId } = await getAccount();
   const olderThan = address.olderThan
     ? await findPlace(prisma, accountId, address.olderThan)
     : null;
   const filters = { ...filtersOf(address), ...(olderThan && { olderThan }) };
   const reader = prismaFor(filters);
-  const inTime = { ...filters, searchUntil };
-  const prepared = await prepareSearch(reader, accountId, inTime);
+  // The time of a search starts here. Before this the page may have waited for a connection.
+  const prepared = await prepareSearch(reader, accountId, filters);
   const list = findEvents(reader, accountId, prepared, address.show);
   list.catch(() => undefined);
   return { olderThan, filters, reader, prepared, list };

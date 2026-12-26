@@ -11,10 +11,20 @@ if (!databaseUrl) throw new Error("DATABASE_URL is not set");
 
 const limits = { connectionTimeoutMillis: 5_000, query_timeout: 5_000 };
 const schemas = schemasOf(databaseUrl);
-const pool = openPool(databaseUrl, limits);
+// Few: each copy on Vercel opens its own, and Supabase's pooler has 15 for dashboard, receiver and test app together.
+const pool = openPool(databaseUrl, {
+  ...limits,
+  max: 4,
+  // An app with five senders asks at least 20 questions at once: the 20th waits for four rounds of `query_timeout`.
+  connectionTimeoutMillis: 20_000,
+});
 attachDatabasePool(pool);
 export const prisma = createPrisma(pool, schemas.tables);
-// Few: Supabase's pooler has 15 connections for the whole product, and slow searches must leave some for saving events.
+// What an action or "Send" saves does not wait for pages. Only the question before a re-send does, to count the events.
+const savePool = openPool(databaseUrl, { ...limits, max: 2 });
+attachDatabasePool(savePool);
+export const savePrisma = createPrisma(savePool, schemas.tables);
+// Few: these come out of the same 15, and slow searches must leave some for saving events.
 const searchPool = openPool(databaseUrl, {
   max: 4,
   connectionTimeoutMillis: 10_000,
@@ -30,15 +40,19 @@ const queuePool = openPool(databaseUrl, { ...limits, max: 1 });
 attachDatabasePool(queuePool);
 export const queue = openQueue(queuePool, schemas.queue);
 
-/** The account of whoever is signed in. A visitor who is not goes to sign-in. */
-export const getAccount = cache(async () => {
+async function openAccountWith(reader: typeof prisma) {
   const { userId } = await auth.protect();
-  return openAccount(prisma, userId, async () => {
+  return openAccount(reader, userId, async () => {
     const email = (await currentUser())?.primaryEmailAddress?.emailAddress;
     if (!email) throw new Error("The login has no email address");
     return email;
   });
-});
+}
+
+/** The account of whoever is signed in, for a page. A visitor who is not goes to sign-in. */
+export const getAccount = cache(() => openAccountWith(prisma));
+/** The same before a save, which must not wait for pages. */
+export const getAccountToSave = () => openAccountWith(savePrisma);
 
 export const getSendersAndApps = cache(async () =>
   findSendersAndApps(prisma, (await getAccount()).id),
