@@ -2,6 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { findSendersAndApps } from "database/account";
 import type { createPrisma } from "database/client";
 import { findEvents } from "database/events";
+import type { ReactNode } from "react";
 import { expect, test, vi } from "vitest";
 import {
   databaseUrl,
@@ -36,6 +37,14 @@ const { prisma, getSendersAndApps } = await vi.importActual<{
 const { addApp } = await vi.importActual<{
   addApp: (form: FormData) => Promise<unknown>;
 }>("../dashboard/lib/actions.ts");
+const { default: EventsPage } = await vi.importActual<{
+  default: (props: {
+    searchParams: Promise<Record<string, string>>;
+  }) => Promise<ReactNode>;
+}>("../dashboard/app/(dashboard)/events/page.tsx");
+const { renderToReadableStream } = await vi.importActual<{
+  renderToReadableStream: (page: ReactNode) => Promise<ReadableStream>;
+}>("../dashboard/node_modules/react-dom/server.js");
 
 async function signIn(accountId: string) {
   const { clerkUserId } = await testPrisma.account.findUniqueOrThrow({
@@ -166,3 +175,18 @@ test("the last of 20 queries of 3 seconds each is answered, with 4 connections",
     expect(answer).toMatchObject({ status: "fulfilled" });
   expect(page).toMatchObject({ status: "fulfilled", value: { count: 1 } });
 }, 25_000);
+
+test("a search has its 8 seconds although its page waited 9 for a connection first", async () => {
+  const { accountId, post } = await sendTo([]);
+  await signIn(accountId);
+  await post('{"type":"charge.failed","email":"asha@example.com"}');
+  const before = Promise.all(
+    Array.from({ length: 12 }, () => prisma.$executeRaw`select pg_sleep(3)`),
+  );
+  const searchParams = Promise.resolve({ search: "asha@example.com" });
+  const page = await renderToReadableStream(await EventsPage({ searchParams }));
+  const shown = await new Response(page).text();
+  await before;
+  expect(shown).not.toContain("Too many searches are running");
+  expect(shown).toContain("charge.failed");
+}, 30_000);
