@@ -1,40 +1,156 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import { findSendersAndApps } from "database/account";
 import type { createPrisma } from "database/client";
 import { findEvents } from "database/events";
 import { expect, test, vi } from "vitest";
-import { databaseUrl, pool, sendTo, until } from "./event-path.ts";
+import {
+  databaseUrl,
+  pool,
+  prisma as testPrisma,
+  sendTo,
+  until,
+} from "./event-path.ts";
+
+const login = vi.hoisted(() => ({ userId: "" }));
+
+// Clerk signs in only with its own servers. Everything after the sign-in is real, with the dashboard's own connections.
+vi.mock(
+  "../dashboard/node_modules/@clerk/nextjs/dist/esm/server/index.js",
+  () => ({
+    auth: { protect: () => Promise.resolve({ userId: login.userId }) },
+    currentUser: () => Promise.resolve(null),
+  }),
+);
+// Next renews its pages only inside a request of its own.
+vi.mock("../dashboard/node_modules/next/cache.js", () => ({
+  revalidatePath: vi.fn(),
+}));
 
 vi.stubEnv("DATABASE_URL", databaseUrl);
-// Not a plain import: the dashboard reads the setting above when it is loaded.
+vi.stubEnv("RECEIVER_URL", "https://receiver.example");
+// Not plain imports: the dashboard reads the settings above when it is loaded.
 const { prisma } = await vi.importActual<{
   prisma: ReturnType<typeof createPrisma>;
 }>("../dashboard/lib/account.ts");
+const { addApp } = await vi.importActual<{
+  addApp: (form: FormData) => Promise<unknown>;
+}>("../dashboard/lib/actions.ts");
+
+async function signIn(accountId: string) {
+  const { clerkUserId } = await testPrisma.account.findUniqueOrThrow({
+    where: { id: accountId },
+  });
+  login.userId = clerkUserId;
+}
+
+/** Presses "Add app". When it is saved, the page of the new app opens. */
+async function pressAddApp(name: string) {
+  const form = new FormData();
+  form.set("kind", "own_url");
+  form.set("name", name);
+  form.set("url", "https://orders.shop.in/");
+  await expect(addApp(form)).rejects.toThrow("NEXT_REDIRECT");
+}
+
+const namesOfApps = async (accountId: string) =>
+  (await findSendersAndApps(testPrisma, accountId)).apps.map(
+    ({ name }) => name,
+  );
+
+/** Takes a lock and gives back what lets go of it. */
+async function hold(lock: string, values: string[] = []) {
+  const client = await pool.connect();
+  await client.query("begin");
+  await client.query(lock, values);
+  return async () => {
+    await client.query("rollback");
+    client.release();
+  };
+}
+
+/** Whoever reads events has to wait for this one. */
+const holdEvents = () => hold('lock table "Event" in access exclusive mode');
+
+const waitingInPostgres = async () => {
+  const { rowCount } = await pool.query(
+    `select from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+  );
+  return rowCount ?? 0;
+};
 
 test("however many pages one copy of the dashboard reads at once, it takes 4 connections for them, and none is lost", async () => {
   const { accountId, post } = await sendTo([]);
   await post();
-  const slow = await pool.connect();
-  const reading = async () => {
-    // Not on `slow`: inside a transaction Postgres repeats its first answer.
-    const { rowCount } = await pool.query(
-      `select from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
-    );
-    return rowCount ?? 0;
-  };
-  // Whoever reads events has to wait for this one.
-  await slow.query('begin; lock table "Event" in access exclusive mode');
+  const letGo = await holdEvents();
   const answers = Promise.allSettled(
     Array.from({ length: 10 }, () => findEvents(prisma, accountId, {}, 50)),
   );
   try {
-    await until(async () => (await reading()) >= 4);
+    await until(async () => (await waitingInPostgres()) >= 4);
     await sleep(1_000);
-    expect(await reading()).toBe(4);
+    expect(await waitingInPostgres()).toBe(4);
   } finally {
-    await slow.query("rollback");
-    slow.release();
+    await letGo();
     await answers;
   }
   for (const answer of await answers)
     expect(answer).toMatchObject({ status: "fulfilled", value: { count: 1 } });
 });
+
+test("a new app is saved while slow pages take every connection that pages have", async () => {
+  const { accountId } = await sendTo([]);
+  await signIn(accountId);
+  const letGo = await holdEvents();
+  const answers = Promise.allSettled(
+    Array.from({ length: 10 }, () => findEvents(prisma, accountId, {}, 50)),
+  );
+  try {
+    await until(async () => (await waitingInPostgres()) >= 4);
+    await pressAddApp("Orders app");
+  } finally {
+    await letGo();
+    await answers;
+  }
+  expect(await namesOfApps(accountId)).toEqual(["Orders app"]);
+}, 20_000);
+
+test("five new apps at once are all saved when the account is busy for 3 seconds", async () => {
+  const { accountId } = await sendTo([]);
+  await signIn(accountId);
+  const letGo = await hold(
+    'select from "Account" where id = $1::uuid for update',
+    [accountId],
+  );
+  const names = [1, 2, 3, 4, 5].map((number) => `App ${String(number)}`);
+  const saves = Promise.allSettled(names.map(pressAddApp));
+  await sleep(3_000);
+  await letGo();
+  for (const save of await saves)
+    expect(save).toMatchObject({ status: "fulfilled" });
+  expect((await namesOfApps(accountId)).toSorted()).toEqual(names);
+}, 20_000);
+
+test("the page of one owner is read although the slow pages of another take every connection for 7 seconds", async () => {
+  const slow = await sendTo([]);
+  const other = await sendTo([]);
+  await other.post();
+  const letGoFirst = await holdEvents();
+  // Eight queries: four wait for the first lock, and the next four for the second one.
+  const slowPages = Promise.allSettled(
+    Array.from({ length: 4 }, () => findEvents(prisma, slow.accountId, {}, 50)),
+  );
+  await until(async () => (await waitingInPostgres()) >= 4);
+  const page = findEvents(prisma, other.accountId, {}, 50);
+  const read = Promise.allSettled([page]);
+  const second = holdEvents();
+  await sleep(3_500);
+  await letGoFirst();
+  const letGoSecond = await second;
+  await sleep(3_500);
+  await letGoSecond();
+  for (const answer of await slowPages)
+    expect(answer).toMatchObject({ status: "fulfilled" });
+  expect(await read).toMatchObject([
+    { status: "fulfilled", value: { count: 1 } },
+  ]);
+}, 20_000);
