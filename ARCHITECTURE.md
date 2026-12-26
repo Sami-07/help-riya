@@ -4,66 +4,13 @@ Catchup sits between the services that send webhooks (Stripe, Shopify, GitHub) a
 
 ## The system
 
-```mermaid
-flowchart TB
-  S["Senders<br/>Stripe, Shopify, GitHub"]
-  U["Owner's browser"]
-
-  subgraph V["Vercel, one region"]
-    R["Receiver<br/>serverless function"]
-    D["Dashboard<br/>Next.js 16, React 19, Tailwind"]
-  end
-
-  C["Clerk<br/>sign-in"]
-
-  subgraph DB["Supabase"]
-    PB["Connection pooler<br/>transaction mode"]
-    P[("Postgres<br/>events, tries and the<br/>pg-boss job queue")]
-  end
-
-  subgraph RW["Railway"]
-    W["Worker<br/>one Node process, pg-boss"]
-  end
-
-  subgraph AP["Apps that get the events"]
-    A["Your server<br/>such as Riya's"]
-    T["Test app<br/>on Vercel, plays your server"]
-  end
-
-  E["Resend<br/>email"]
-
-  S -->|"POST webhook"| R
-  U --> D
-  U -->|"sign-in"| C
-  R -->|"save, then 200"| PB
-  D --> PB
-  PB --> P
-  P -->|"jobs, woken by LISTEN/NOTIFY"| W
-  W -->|"POST event"| A
-  W -->|"POST event"| T
-  W -->|"alert email"| E
-```
+![The system: Stripe, Shopify and GitHub send webhooks to the receiver on Vercel, which saves them in Postgres on Supabase through the connection pooler. The worker on Railway takes its jobs from Postgres and sends each event to your server or the test app, and alert emails through Resend. The owner's browser opens the dashboard on Vercel and signs in with Clerk.](docs/system-design.png)
 
 The receiver and the worker carry the events. Two more programs sit beside them: the dashboard, where the owner sees and re-sends events, and the test app, which stands in for a real server. All four are TypeScript on Node 22 in one pnpm workspace, and they share one `database` package (Prisma 7), so the schema and the rules live in one place. Postgres is the only store. The worker runs on Railway because it has to stay running, which a serverless function can't.
 
 ## An event's path
 
-```mermaid
-sequenceDiagram
-  participant S as Sender
-  participant R as Receiver
-  participant P as Postgres
-  participant W as Worker
-  participant A as App
-  S->>R: POST the event
-  R->>P: Save event, deliveries and jobs in one transaction
-  R-->>S: 200, only after the commit
-  P-->>W: NOTIFY that a job is ready
-  W->>P: Save the try as started
-  W->>A: POST the same body
-  A-->>W: Reply, or nothing for 10 seconds
-  W->>P: Save the result and finish the job
-```
+![An event's path: the sender posts the event to the receiver, the receiver saves the event, its deliveries and its jobs in one transaction and answers 200 only after the commit. Postgres notifies the worker, the worker saves the try as started, posts the same body to the app, waits up to 10 seconds for a reply, then saves the result and finishes the job.](docs/event-path.png)
 
 The job queue is [pg-boss](https://github.com/timgit/pg-boss), which keeps its jobs in Postgres. So an event and its jobs are saved in the same transaction (a transactional outbox), and a crash can't leave an accepted event without its jobs. Postgres `LISTEN/NOTIFY` wakes the worker.
 
