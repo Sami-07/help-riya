@@ -22,7 +22,7 @@ Riya should not have to do anything after 20 minutes of downtime. Catchup commit
 
 A failed delivery is retried with backoff, after 10 seconds, 1 minute, 5 minutes and 30 minutes. After 3 failures in a row from one sender, Catchup stops sending that sender's events to the app and holds them. It checks the app once a minute at first, for up to 3 days. When one event gets through, it sends the rest by itself, oldest first.
 
-Take last night as the example. A customer paid while her server was down, so Catchup held that payment event. About a minute after her server was up again, Catchup delivered it and the order went through.
+Take last night as the example. A customer paid while her server was down, so Catchup held that payment event. Her server came back after 20 minutes. Within about a minute, Catchup delivered the event and the order went through.
 
 In the morning Riya opens the dashboard and reads "Nothing needs you." Below that, one line tells her how many events waited during the outage and that all of them were delivered.
 
