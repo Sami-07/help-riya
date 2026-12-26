@@ -27,6 +27,7 @@ const buttonOf = (row: NeedsYou) =>
           handled: [],
         },
         timeZone: "UTC",
+        hasGithubSender: false,
       }),
     ),
   )?.[1];
