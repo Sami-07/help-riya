@@ -41,6 +41,8 @@ These are the other ideas I weighed for the extra feature and did not pick:
 - **An alert when a sender goes quiet.** A shop is quiet at night, so any threshold would be a guess.
 - **Asking Stripe or GitHub for missed events.** It needs an API key to Riya's account, so nobody could try it without one.
 
+I also added rate limit handling. When an app answers 429 Too Many Requests and says how long to wait in a `Retry-After` header, Catchup waits that long, up to 30 minutes, instead of retrying into the limit. The dashboard and the email then say the app is rate limited, not failing, and show when the next try is. A test app can be switched to "Rate limited" to see this.
+
 ## Look and feel
 
 I wanted a screen Riya understands at first sight on a bad morning. So the UI is minimal. Each page has few words, and color is used only to encode state.
