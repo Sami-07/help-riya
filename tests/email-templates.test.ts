@@ -294,6 +294,25 @@ Open Orders app in Catchup`,
   },
 );
 
+test.each([100, 12_345])(
+  "the count %i stays on one line in the email",
+  async (count) => {
+    const { html } = await send(
+      "failing",
+      failingWords({ ...failing, waiting: waiting(count, 7, 0) }),
+    );
+    const cells = [...html.matchAll(/<td[^>]*>(\d+)<\/td>/g)];
+    expect(cells.map(([, text]) => text)).toEqual([String(count), "7"]);
+    for (const [cell] of cells) {
+      expect(cell).toContain("white-space:nowrap");
+      expect(cell).not.toContain("word-break:break-word");
+      // The smallest width there is, which the column outgrows to fit its widest number.
+      expect(cell).toContain(' width="1"');
+      expect(cell).not.toMatch(/[;"]width:/);
+    }
+  },
+);
+
 test("every colour in an email has another one for dark mode", async () => {
   const { html } = await send("failing", failingWords(failing));
   const [, dark = ""] =
