@@ -18,12 +18,14 @@ export function RepositoryPicker({
   labelledBy,
   repositoryId,
   repositories,
+  hasGithubSender,
   canRemove = false,
 }: {
   appId: string;
   labelledBy: string;
   repositoryId: string | null;
   repositories: { id: string; fullName: string }[];
+  hasGithubSender: boolean;
   canRemove?: boolean;
 }) {
   const [shown, setShown] = useOptimistic(repositoryId);
@@ -81,8 +83,9 @@ export function RepositoryPicker({
             )}
             {repositories.length === 0 && (
               <p className="max-w-64 px-1.5 py-1 text-sm text-muted-foreground">
-                Nothing to pick yet. Once GitHub is a sender, each repository
-                shows here from its first event.
+                {hasGithubSender
+                  ? "No repository yet. Each one shows here from its first GitHub event."
+                  : "Nothing to pick yet. Add GitHub as a sender, and each repository shows here from its first event."}
               </p>
             )}
           </SelectContent>

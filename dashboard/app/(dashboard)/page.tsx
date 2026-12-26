@@ -28,6 +28,7 @@ export default keepLastGood(async function Home({
   } = readHomeAddress(await searchParams);
   const { senders, apps } = await getSendersAndApps();
   if (senders.length === 0 && apps.length === 0) return <NothingSetUp />;
+  const hasGithubSender = senders.some(({ kind }) => kind === "github");
   const { id: accountId, timeZone: savedTimeZone } = await getAccount();
   // The browser's is saved the moment a new account first opens the dashboard.
   const timeZone = savedTimeZone ?? "UTC";
@@ -68,7 +69,11 @@ export default keepLastGood(async function Home({
           </Link>
         ))}
       <div className="mt-10 space-y-8">
-        <HomeRows home={home} timeZone={timeZone} />
+        <HomeRows
+          home={home}
+          hasGithubSender={hasGithubSender}
+          timeZone={timeZone}
+        />
         {table ? (
           <HomeTable table={table} home={home} timeZone={timeZone} />
         ) : (
@@ -80,6 +85,7 @@ export default keepLastGood(async function Home({
       {outage && !event && (
         <OutagePanel
           outage={outage}
+          hasGithubSender={hasGithubSender}
           timeZone={timeZone}
           show={show}
           tryNow={home.happeningNow

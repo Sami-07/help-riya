@@ -22,12 +22,14 @@ type Outage = NonNullable<Awaited<ReturnType<typeof findOutagePanel>>>;
 
 export function OutagePanel({
   outage,
+  hasGithubSender,
   timeZone,
   show,
   onPageOfApp,
   tryNow,
 }: {
   outage: Outage;
+  hasGithubSender: boolean;
   timeZone: string;
   show: number;
   /** The app whose page it is on. Without it the panel is on Home. */
@@ -81,7 +83,11 @@ export function OutagePanel({
             <p>{outage.waiting.toLocaleString("en-IN")} still waiting.</p>
           )}
           {outage.resentSince && <p>{outage.resentSince}</p>}
-          <CodeNote appId={app.id} code={outage.code} />
+          <CodeNote
+            appId={app.id}
+            code={outage.code}
+            hasGithubSender={hasGithubSender}
+          />
           {outage.lastReply && (
             <p>Last reply from the app: {outage.lastReply}.</p>
           )}

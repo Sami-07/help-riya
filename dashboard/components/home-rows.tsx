@@ -24,14 +24,30 @@ const LINE =
   "-mx-2 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 rounded-md px-2 py-1.5 text-sm hover:bg-muted/60";
 
 /** What needs her, what goes on now and what is over: one row for each thing, and no list that is empty. */
-export function HomeRows({ home, timeZone }: { home: Home; timeZone: string }) {
+export function HomeRows({
+  home,
+  hasGithubSender,
+  timeZone,
+}: {
+  home: Home;
+  hasGithubSender: boolean;
+  timeZone: string;
+}) {
   return (
     <KeepResendNote>
       <Group title="Needs you" rows={home.needsYou}>
-        {(row) => <NeedsYouRow row={row} timeZone={timeZone} />}
+        {(row) => (
+          <NeedsYouRow
+            row={row}
+            hasGithubSender={hasGithubSender}
+            timeZone={timeZone}
+          />
+        )}
       </Group>
       <Group title="Happening now" rows={home.happeningNow}>
-        {(row) => <HappeningNowRow row={row} />}
+        {(row) => (
+          <HappeningNowRow row={row} hasGithubSender={hasGithubSender} />
+        )}
       </Group>
       <Group
         title={
@@ -122,7 +138,15 @@ function Row({
   );
 }
 
-function NeedsYouRow({ row, timeZone }: { row: NeedsYou; timeZone: string }) {
+function NeedsYouRow({
+  row,
+  hasGithubSender,
+  timeZone,
+}: {
+  row: NeedsYou;
+  hasGithubSender: boolean;
+  timeZone: string;
+}) {
   const { app, title, facts } = row;
   if (row.kind === "stuck") {
     const { resendable } = row;
@@ -201,7 +225,13 @@ function NeedsYouRow({ row, timeZone }: { row: NeedsYou; timeZone: string }) {
       title={title}
       facts={facts}
       note={
-        row.kind === "stopped" && <CodeNote appId={app.id} code={row.code} />
+        row.kind === "stopped" && (
+          <CodeNote
+            appId={app.id}
+            code={row.code}
+            hasGithubSender={hasGithubSender}
+          />
+        )
       }
       side={
         <>
@@ -219,7 +249,13 @@ function NeedsYouRow({ row, timeZone }: { row: NeedsYou; timeZone: string }) {
   );
 }
 
-function HappeningNowRow({ row }: { row: HappeningNow }) {
+function HappeningNowRow({
+  row,
+  hasGithubSender,
+}: {
+  row: HappeningNow;
+  hasGithubSender: boolean;
+}) {
   const { app, title, facts, outageId } = row;
   return (
     <Row
@@ -227,7 +263,13 @@ function HappeningNowRow({ row }: { row: HappeningNow }) {
       title={title}
       facts={facts}
       note={
-        row.kind === "failing" && <CodeNote appId={app.id} code={row.code} />
+        row.kind === "failing" && (
+          <CodeNote
+            appId={app.id}
+            code={row.code}
+            hasGithubSender={hasGithubSender}
+          />
+        )
       }
       side={
         <>
